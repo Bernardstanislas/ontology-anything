@@ -1124,8 +1124,8 @@ impl Brace<'_> {
             if t[j].is(':') && !t.get(j + 1).is_some_and(|x| x.is(':')) {
                 j += 1;
                 while j < t.len() && !t[j].is('{') && !t[j].is(';') {
-                    if t[j].is('<') || t[j].is('(') {
-                        j = skip_group(t, j);
+                    if t[j].is(':') && t.get(j + 1).is_some_and(|x| x.is(':')) {
+                        j += 2;
                         continue;
                     }
                     if let Some(id) = t[j].id() {
@@ -1139,7 +1139,7 @@ impl Brace<'_> {
                             j += 1;
                             continue;
                         }
-                        let (name, k) = dotted(t, j, true);
+                        let (name, mut k) = dotted(t, j, true);
                         let parent = name
                             .rsplit("::")
                             .next()
@@ -1156,14 +1156,61 @@ impl Brace<'_> {
                                 line,
                             });
                         }
-                        j = k;
-                        continue;
+                        while k < t.len() && (t[k].is('<') || t[k].is('(')) {
+                            k = skip_group(t, k);
+                        }
+                        if t.get(k).is_some_and(|x| x.is_id("by")) {
+                            k += 1;
+                            while k < t.len()
+                                && !t[k].is(',')
+                                && !t[k].is('{')
+                                && !t[k].is(';')
+                                && !t[k].first
+                            {
+                                if t[k].is('<') || t[k].is('(') {
+                                    k = skip_group(t, k);
+                                    continue;
+                                }
+                                k += 1;
+                            }
+                        }
+                        if t.get(k).is_some_and(|x| x.is(',')) {
+                            j = k + 1;
+                            continue;
+                        }
+                        break;
                     }
-                    j += 1;
+                    break;
                 }
                 break;
             }
-            j += 1;
+            if t[j].is('@') {
+                j += 1;
+                if t.get(j).and_then(T::id).is_some() {
+                    j += 1;
+                    if t.get(j).is_some_and(|x| x.is('(')) {
+                        j = skip_group(t, j);
+                    }
+                }
+                continue;
+            }
+            if t[j].id().is_some_and(|id| {
+                matches!(
+                    id,
+                    "final"
+                        | "constructor"
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "internal"
+                        | "expect"
+                        | "actual"
+                )
+            }) {
+                j += 1;
+                continue;
+            }
+            break;
         }
     }
 
@@ -2164,5 +2211,40 @@ mod tests {
         let n = names(&g);
         assert!(!n.contains_key("com.acme.Billing.compute"), "{n:?}");
         assert!(!n.contains_key("com.acme.Billing.if"), "{n:?}");
+    }
+
+    #[test]
+    fn kotlin_swift_csharp_colon_heritage_boundaries() {
+        let kt = "data class User(val name: String)\n\
+                  class Child : Base()\n\
+                  class Repo(val id: Int) : Store(id), Closable {\n\
+                      fun load() {}\n\
+                  }\n";
+        let g = graph(kt, Lang::Kotlin, "a.kt");
+        assert!(!has_edge(&g, "EXTENDS", "a.User", "Base"));
+        assert!(!has_edge(&g, "EXTENDS", "a.User", "Store"));
+        assert!(has_edge(&g, "EXTENDS", "a.Child", "Base"));
+        assert!(!has_edge(&g, "EXTENDS", "a.Child", "Store"));
+        assert!(has_edge(&g, "EXTENDS", "a.Repo", "Store"));
+        assert!(has_edge(&g, "EXTENDS", "a.Repo", "Closable"));
+
+        let sw = "struct Point { let x: Int }\n\
+                  class Store<T>: Base, Codable where T: Hashable {\n\
+                      func save() {}\n\
+                  }\n";
+        let g = graph(sw, Lang::Swift, "a.swift");
+        assert!(!has_edge(&g, "EXTENDS", "a.Point", "Base"));
+        assert!(has_edge(&g, "EXTENDS", "a.Store", "Base"));
+        assert!(has_edge(&g, "EXTENDS", "a.Store", "Codable"));
+        assert!(!has_edge(&g, "EXTENDS", "a.Store", "Hashable"));
+
+        let cs = "public record User(string Name);\n\
+                  public class Repo(int id) : Base, IRepo {\n\
+                      public void Run() {}\n\
+                  }\n";
+        let g = graph(cs, Lang::CSharp, "a.cs");
+        assert!(!has_edge(&g, "EXTENDS", "a.User", "Base"));
+        assert!(has_edge(&g, "EXTENDS", "a.Repo", "Base"));
+        assert!(has_edge(&g, "EXTENDS", "a.Repo", "IRepo"));
     }
 }

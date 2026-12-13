@@ -8,16 +8,44 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches package versions
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VERSION" <<'PY'
+          import json, sys, tomllib
+
+          expected = sys.argv[1]
+          checks = [
+              ("Cargo.toml", tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]),
+              ("crates/oa-convert/Cargo.toml", tomllib.load(open("crates/oa-convert/Cargo.toml", "rb"))["package"]["version"]),
+              (".claude-plugin/plugin.json", json.load(open(".claude-plugin/plugin.json", encoding="utf-8"))["version"]),
+          ]
+          errors = [f"{path}: {ver} != {expected}" for path, ver in checks if ver != expected]
+          if errors:
+              print("Version mismatch:\n  " + "\n  ".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified all versions match tag v{expected}")
+          PY
+
   build:
     name: ${{ matrix.target }}
+    needs: verify
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-13 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
@@ -42,12 +70,53 @@ jobs:
             tar czf "$name.tar.gz" "$name"
             echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Extract release notes
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VERSION" <<'PY'
+          import re, sys
+
+          version = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          notes = match.group(1).strip() if match else ""
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              if notes:
+                  f.write(notes + "\n")
+          PY
       - uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.ASSET }}
+          files: dist/*
+          body_path: release_notes.md
           generate_release_notes: true
 
   docker:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
