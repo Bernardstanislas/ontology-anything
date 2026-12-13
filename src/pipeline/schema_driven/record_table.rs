@@ -49,6 +49,11 @@ enum Col {
         ty: String,
         rel: Option<(String, bool)>,
     },
+    /// A declared property of the referenced entity in column `owner_col` (wide row).
+    EntityProp {
+        owner_col: usize,
+        prop: String,
+    },
     /// Nothing in the schema; kept as an undeclared property outside strict mode.
     Extra(String),
 }
@@ -71,7 +76,8 @@ fn type_names(et: &EntityTypeDef) -> Vec<String> {
 /// The declared property (or key) of `et` that header `h` names.
 fn prop_of(et: &EntityTypeDef, h: &str) -> Option<String> {
     let f = fold(strip_unit(h));
-    if f.is_empty() {
+    let full = fold(h);
+    if f.is_empty() && full.is_empty() {
         return None;
     }
     let tf = fold(&et.name);
@@ -80,9 +86,33 @@ fn prop_of(et: &EntityTypeDef, h: &str) -> Option<String> {
         .chain(et.keys.iter())
         .find(|p| {
             let pf = fold(p);
-            pf == f || format!("{tf}{pf}") == f
+            pf == f || pf == full || format!("{tf}{pf}") == f || format!("{tf}{pf}") == full
         })
         .cloned()
+}
+
+/// True when a relation name (folded, e.g. `ownedby`, `withsupplier`, `signedby`)
+/// matches a column header base (e.g. `owner`, `supplier`, `signer`).
+fn rel_matches_header(rel_folded: &str, base: &str) -> bool {
+    if rel_folded.contains(base) {
+        return true;
+    }
+    if let Some(stem) = base
+        .strip_suffix("er")
+        .or_else(|| base.strip_suffix("or"))
+        .filter(|s| s.chars().count() >= 3)
+    {
+        return rel_folded.starts_with(stem) || rel_folded.contains(&format!("{stem}ed"));
+    }
+    false
+}
+
+/// Strips a trailing `name` or `id` suffix from a folded column header (`suppliername` -> `supplier`).
+fn strip_name_id_suffix(f: &str) -> &str {
+    f.strip_suffix("name")
+        .or_else(|| f.strip_suffix("id"))
+        .filter(|s| s.chars().count() >= 3)
+        .unwrap_or(f)
 }
 
 /// The entity type a header names (`company`, `company_name`, `supplier`), other than
@@ -91,11 +121,12 @@ fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<Col> {
     let f = fold(strip_unit(h));
     let named = schema.entity_types.iter().find(|et| {
         et.name != row_ty
-            && type_names(et)
-                .iter()
-                .any(|n| *n == f || format!("{n}name") == f || format!("{n}id") == f)
+            && type_names(et).iter().any(|n| {
+                *n == f || format!("{n}name") == f || format!("{n}id") == f || format!("{n}title") == f
+            })
     });
     let link = |ty: &str| -> Option<(String, bool)> {
+        let base = strip_name_id_suffix(&f);
         let cands: Vec<(String, bool)> = schema
             .relation_types
             .iter()
@@ -112,7 +143,10 @@ fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<Col> {
         match cands.len() {
             0 => None,
             1 => cands.into_iter().next(),
-            _ => cands.into_iter().find(|(r, _)| fold(r).contains(&f)),
+            _ => cands.into_iter().find(|(r, _)| {
+                let rf = fold(r);
+                rel_matches_header(&rf, &f) || rel_matches_header(&rf, base)
+            }),
         }
     };
     if let Some(et) = named {
@@ -121,19 +155,108 @@ fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<Col> {
             rel: link(&et.name),
         });
     }
-    // A relation from the row type named after the column: `supplier` -> WITH_SUPPLIER.
-    if f.chars().count() >= 4 {
-        let hits: Vec<_> = schema
+    // A relation from or to the row type named after the column:
+    // `supplier` / `supplier_name` -> WITH_SUPPLIER, `owner` -> OWNED_BY, `signer` -> SIGNED_BY.
+    let base = strip_name_id_suffix(&f);
+    if base.chars().count() >= 4 {
+        let hits: Vec<(String, String, bool)> = schema
             .relation_types
             .iter()
-            .filter(|r| r.source == row_ty && r.target != "*" && fold(&r.name).contains(&f))
+            .filter_map(|r| {
+                if !rel_matches_header(&fold(&r.name), base) {
+                    return None;
+                }
+                if r.source == row_ty && r.target != "*" {
+                    Some((r.target.clone(), r.name.clone(), true))
+                } else if r.target == row_ty && r.source != "*" {
+                    Some((r.source.clone(), r.name.clone(), false))
+                } else {
+                    None
+                }
+            })
             .collect();
         if hits.len() == 1 {
+            let (ty, rel, row_is_source) = hits.into_iter().next().unwrap();
             return Some(Col::Entity {
-                ty: hits[0].target.clone(),
-                rel: Some((hits[0].name.clone(), true)),
+                ty,
+                rel: Some((rel, row_is_source)),
             });
         }
+    }
+    None
+}
+
+/// Resolves an unmapped column in a wide row to a declared property of one of the row's
+/// referenced entity columns (either prefixed like `Supplier Country` -> `Company.country`,
+/// or uniquely owned by one referenced entity type like `language` -> `Project.language`).
+fn ref_entity_prop(
+    schema: &OntologySchema,
+    headers: &[String],
+    cols: &[Col],
+    col_idx: usize,
+) -> Option<Col> {
+    let h = &headers[col_idx];
+    let hf = fold(strip_unit(h));
+    if hf.is_empty() {
+        return None;
+    }
+    // 1. Prefixed with a referenced entity column's header or type name/synonym.
+    let mut prefixed: Vec<(usize, String)> = Vec::new();
+    for (i, col) in cols.iter().enumerate() {
+        let Col::Entity { ty, .. } = col else { continue };
+        let Some(et) = schema.entity_types.iter().find(|e| e.name == *ty) else {
+            continue;
+        };
+        let col_f = fold(strip_unit(&headers[i]));
+        let col_base = strip_name_id_suffix(&col_f);
+        let mut prefixes: Vec<String> = vec![col_f.clone()];
+        if col_base != col_f {
+            prefixes.push(col_base.to_string());
+        }
+        for tn in type_names(et) {
+            if !prefixes.contains(&tn) {
+                prefixes.push(tn);
+            }
+        }
+        // Prefer longer prefixes first to avoid accidental partial matches.
+        prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for prefix in &prefixes {
+            if prefix.is_empty() || hf.len() <= prefix.len() {
+                continue;
+            }
+            if let Some(rest) = hf.strip_prefix(prefix.as_str()) {
+                if let Some(prop) = et
+                    .properties
+                    .keys()
+                    .chain(et.keys.iter())
+                    .find(|p| fold(p) == rest && p.as_str() != "name")
+                {
+                    prefixed.push((i, prop.clone()));
+                    break;
+                }
+            }
+        }
+    }
+    if prefixed.len() == 1 {
+        let (owner_col, prop) = prefixed.into_iter().next().unwrap();
+        return Some(Col::EntityProp { owner_col, prop });
+    }
+    // 2. Unprefixed property declared on exactly one referenced entity column's type.
+    let mut unprefixed: Vec<(usize, String)> = Vec::new();
+    for (i, col) in cols.iter().enumerate() {
+        let Col::Entity { ty, .. } = col else { continue };
+        let Some(et) = schema.entity_types.iter().find(|e| e.name == *ty) else {
+            continue;
+        };
+        if let Some(prop) = prop_of(et, h) {
+            if prop != "name" {
+                unprefixed.push((i, prop));
+            }
+        }
+    }
+    if unprefixed.len() == 1 {
+        let (owner_col, prop) = unprefixed.into_iter().next().unwrap();
+        return Some(Col::EntityProp { owner_col, prop });
     }
     None
 }
@@ -150,7 +273,7 @@ fn map_columns(schema: &OntologySchema, headers: &[String]) -> Option<(String, V
     }
     let (et, _) = best?;
     let names = type_names(et);
-    let cols = headers
+    let mut cols: Vec<Col> = headers
         .iter()
         .map(|h| {
             let f = fold(strip_unit(h));
@@ -163,6 +286,14 @@ fn map_columns(schema: &OntologySchema, headers: &[String]) -> Option<(String, V
             entity_col(schema, &et.name, h).unwrap_or_else(|| Col::Extra(snake(h)))
         })
         .collect();
+    // Second pass: attach wide-row secondary columns to their referenced entity columns.
+    for j in 0..cols.len() {
+        if matches!(cols[j], Col::Extra(_)) {
+            if let Some(ep) = ref_entity_prop(schema, headers, &cols, j) {
+                cols[j] = ep;
+            }
+        }
+    }
     Some((et.name.clone(), cols))
 }
 
@@ -319,19 +450,85 @@ impl Builder<'_> {
             prov.evidence = row_prov(chars, &used).evidence;
             let row_id = self.entity(row_ty, raw, prov);
             rows += 1;
+            let mut ref_entities: Vec<(usize, &str, String, &Cell)> = Vec::new();
             for (i, col) in cols.iter().enumerate() {
                 let (Col::Entity { ty, rel }, Some(c)) = (col, cell(i)) else {
                     continue;
                 };
-                let other = self.named(ty, c);
+                // Collect wide-row properties owned by this referenced entity column.
+                let mut extra_props: Vec<(&str, &Cell)> = Vec::new();
+                for (j, other_col) in cols.iter().enumerate() {
+                    if let Col::EntityProp { owner_col, prop } = other_col {
+                        if *owner_col == i {
+                            if let Some(pc) = cell(j) {
+                                extra_props.push((prop.as_str(), pc));
+                            }
+                        }
+                    }
+                }
+                let other = if extra_props.is_empty() {
+                    self.named(ty, c)
+                } else {
+                    let mut ref_raw = Map::new();
+                    ref_raw.insert("name".into(), Value::String(c.value.clone()));
+                    if let Some(def) = self.idx.entity_type(ty) {
+                        if let [k] = def.keys.as_slice() {
+                            ref_raw.insert(k.clone(), Value::String(c.value.clone()));
+                        }
+                    }
+                    let mut ref_cells: Vec<&Cell> = vec![c];
+                    for (prop, pc) in extra_props {
+                        ref_raw.insert(prop.to_string(), Value::String(pc.value.clone()));
+                        ref_cells.push(pc);
+                    }
+                    let mut ref_prov = cell_prov(c);
+                    ref_prov.evidence = row_prov(chars, &ref_cells).evidence;
+                    self.entity(ty, ref_raw, ref_prov)
+                };
                 if let Some((rel, row_is_source)) = rel {
                     let prov = row_prov(chars, &[anchor, c]);
                     let (s, d) = if *row_is_source {
-                        (row_id.clone(), other)
+                        (row_id.clone(), other.clone())
                     } else {
-                        (other, row_id.clone())
+                        (other.clone(), row_id.clone())
                     };
                     self.relation(rel, s, d, prov);
+                }
+                ref_entities.push((i, ty.as_str(), other, c));
+            }
+            // Emit unambiguous relations between distinct referenced entity types in a wide row.
+            for a_idx in 0..ref_entities.len() {
+                for b_idx in (a_idx + 1)..ref_entities.len() {
+                    let (_, ty_a, ref id_a, cell_a) = ref_entities[a_idx];
+                    let (_, ty_b, ref id_b, cell_b) = ref_entities[b_idx];
+                    if ty_a == ty_b {
+                        continue;
+                    }
+                    let cands: Vec<(&str, bool)> = self
+                        .idx
+                        .schema
+                        .relation_types
+                        .iter()
+                        .filter_map(|r| {
+                            if r.source == ty_a && r.target == ty_b {
+                                Some((r.name.as_str(), true))
+                            } else if r.source == ty_b && r.target == ty_a {
+                                Some((r.name.as_str(), false))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if cands.len() == 1 {
+                        let (rel_name, a_is_source) = cands[0];
+                        let prov = row_prov(chars, &[cell_a, cell_b]);
+                        let (s, d) = if a_is_source {
+                            (id_a.clone(), id_b.clone())
+                        } else {
+                            (id_b.clone(), id_a.clone())
+                        };
+                        self.relation(rel_name, s, d, prov);
+                    }
                 }
             }
         }
@@ -469,6 +666,192 @@ fn is_pivot(t: &Table) -> bool {
     digit_heads * 2 > across.len() && all > 0 && num * 10 >= all * 8
 }
 
+fn same_headers(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| fold(strip_unit(x)) == fold(strip_unit(y)))
+}
+
+fn looks_like_data_row(cells: &[String]) -> bool {
+    cells.iter().any(|c| {
+        let t = c.trim();
+        !t.is_empty()
+            && (t.chars().any(|ch| ch.is_ascii_digit())
+                || t.starts_with('$')
+                || t.ends_with('%'))
+    })
+}
+
+/// Splits a PDF-layout pipe-delimited line (`A | B | C`) into cells with exact char offsets.
+fn split_pipe_row(line: &str, line_start: usize) -> Option<Vec<Option<Cell>>> {
+    if !line.contains(" | ") {
+        return None;
+    }
+    let mut cells: Vec<Option<Cell>> = Vec::new();
+    let mut byte_pos = 0usize;
+    let mut char_pos = line_start;
+    for part in line.split(" | ") {
+        let lead = part.chars().take_while(|c| c.is_whitespace()).count();
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            cells.push(None);
+        } else {
+            let cs = char_pos + lead;
+            let ce = cs + trimmed.chars().count();
+            cells.push(Some(Cell {
+                value: trimmed.to_string(),
+                char_start: cs,
+                char_end: ce,
+            }));
+        }
+        let part_chars = part.chars().count();
+        char_pos += part_chars + 3; // " | " is 3 chars
+        byte_pos += part.len() + 3;
+        let _ = byte_pos;
+    }
+    (cells.len() >= 2 && cells.iter().any(Option::is_some)).then_some(cells)
+}
+
+/// Parses pipe-delimited tables emitted by `oa-convert`'s PDF layout (`cell | cell`),
+/// stitching consecutive multi-page blocks (both repeated-header and headerless
+/// continuations) into one logical table while preserving each cell's original char offsets
+/// (and thus its original PDF page provenance via `LocatorMap`).
+fn parse_pipe_tables(
+    text: &str,
+    schema: &OntologySchema,
+) -> Option<(Vec<(Table, Vec<(usize, usize)>)>, Vec<(usize, usize)>)> {
+    let mut lines: Vec<(usize, &str, usize)> = Vec::new();
+    let mut offset = 0usize;
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let len = raw.chars().count();
+        lines.push((offset, line, offset + line.chars().count()));
+        offset += len + 1;
+    }
+
+    let mut tables: Vec<(Table, Vec<(usize, usize)>)> = Vec::new();
+    let mut prose: Vec<(usize, usize)> = Vec::new();
+    let mut prose_start: Option<usize> = None;
+    let mut prose_end: usize = 0;
+
+    let flush_prose = |ps: &mut Option<usize>, pe: usize, prose: &mut Vec<(usize, usize)>| {
+        if let Some(s) = ps.take() {
+            if pe > s {
+                prose.push((s, pe));
+            }
+        }
+    };
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (off, line, end) = lines[i];
+        if let Some(first_row) = split_pipe_row(line, off) {
+            let width = first_row.len();
+            let block_start = off;
+            let mut block_end = end;
+            let mut block_rows: Vec<Vec<Option<Cell>>> = vec![first_row];
+            let mut j = i + 1;
+            while j < lines.len() {
+                let (roff, rline, rend) = lines[j];
+                let Some(rcells) = split_pipe_row(rline, roff) else {
+                    break;
+                };
+                if rcells.len() != width {
+                    break;
+                }
+                block_end = rend;
+                block_rows.push(rcells);
+                j += 1;
+            }
+            let first_texts: Vec<String> = block_rows[0]
+                .iter()
+                .map(|c| c.as_ref().map(|x| x.value.clone()).unwrap_or_default())
+                .collect();
+
+            // Check if this pipe block continues the previous logical table across a page break.
+            let stitched = if let Some((prev, prev_spans)) = tables.last_mut() {
+                if prev.headers.len() == width {
+                    if same_headers(&prev.headers, &first_texts) {
+                        prev.rows.extend(block_rows.drain(1..));
+                        prev_spans.push((block_start, block_end));
+                        true
+                    } else if map_columns(schema, &first_texts).is_none()
+                        && looks_like_data_row(&first_texts)
+                    {
+                        prev.rows.extend(block_rows.drain(..));
+                        prev_spans.push((block_start, block_end));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if stitched {
+                flush_prose(&mut prose_start, prose_end, &mut prose);
+                i = j;
+                continue;
+            }
+
+            if block_rows.len() >= 2 {
+                flush_prose(&mut prose_start, prose_end, &mut prose);
+                let data_rows = block_rows.split_off(1);
+                tables.push((
+                    Table {
+                        headers: first_texts,
+                        rows: data_rows,
+                    },
+                    vec![(block_start, block_end)],
+                ));
+                i = j;
+                continue;
+            }
+            // A lone pipe line that does not continue a table stays prose.
+        }
+        if !line.trim().is_empty() {
+            prose_start.get_or_insert(off);
+            prose_end = end;
+        }
+        i += 1;
+    }
+    flush_prose(&mut prose_start, prose_end, &mut prose);
+    (!tables.is_empty()).then_some((tables, prose))
+}
+
+/// Stitches consecutive structured tables (e.g. Markdown tables split across pages)
+/// whose headers match after folding.
+fn stitch_tables(tables: Vec<Table>) -> Vec<(Table, Vec<(usize, usize)>)> {
+    let mut out: Vec<(Table, Vec<(usize, usize)>)> = Vec::new();
+    for t in tables {
+        let span = table_span(&t);
+        if let Some((prev, spans)) = out.last_mut() {
+            if same_headers(&prev.headers, &t.headers) {
+                prev.rows.extend(t.rows);
+                spans.push(span);
+                continue;
+            }
+        }
+        out.push((t, vec![span]));
+    }
+    out
+}
+
+fn parse_tables(
+    text: &str,
+    mime: &str,
+    schema: &OntologySchema,
+) -> Option<(Vec<(Table, Vec<(usize, usize)>)>, Vec<(usize, usize)>)> {
+    if let Some(parsed) = structured_ext::detect_and_parse_extended(text, mime) {
+        return Some((stitch_tables(parsed.tables), parsed.prose));
+    }
+    parse_pipe_tables(text, schema)
+}
+
 /// The record tables of `text`, or `None` when it has no table the schema maps (the
 /// caller then takes its usual route).
 pub(super) fn extract(
@@ -478,21 +861,19 @@ pub(super) fn extract(
     idx: &SchemaIndex,
     mode: SchemaMode,
 ) -> Option<TableFacts> {
-    let parsed = structured_ext::detect_and_parse_extended(text, mime)?;
-    let plans: Vec<Option<(String, Vec<Col>)>> = parsed
-        .tables
+    let (tables, mut prose) = parse_tables(text, mime, schema)?;
+    let plans: Vec<Option<(String, Vec<Col>)>> = tables
         .iter()
-        .map(|t| map_columns(schema, &t.headers))
+        .map(|(t, _)| map_columns(schema, &t.headers))
         .collect();
-    let pivots: Vec<bool> = parsed
-        .tables
+    let pivots: Vec<bool> = tables
         .iter()
         .zip(&plans)
-        .map(|(t, p)| p.is_none() && is_pivot(t))
+        .map(|((t, _), p)| p.is_none() && is_pivot(t))
         .collect();
     if plans.iter().all(Option::is_none) && !pivots.iter().any(|p| *p) {
         debug!(
-            tables = parsed.tables.len(),
+            tables = tables.len(),
             "no table maps to one entity type; usual table route"
         );
         return None;
@@ -504,9 +885,8 @@ pub(super) fn extract(
         out: TableFacts::default(),
         next: 0,
     };
-    let mut prose = parsed.prose.clone();
-    for ((t, plan), pivot) in parsed.tables.iter().zip(&plans).zip(&pivots) {
-        let span = table_span(t);
+    for (((t, spans), plan), pivot) in tables.iter().zip(&plans).zip(&pivots) {
+        let span = spans.first().copied().unwrap_or_else(|| table_span(t));
         match plan {
             Some((ty, cols)) => {
                 b.record_table(t, ty, cols, &chars);
@@ -528,7 +908,7 @@ pub(super) fn extract(
             }
             None => {
                 debug!(headers = ?t.headers, "table maps to no entity type; read as prose");
-                prose.push(span);
+                prose.extend(spans.iter().copied());
             }
         }
     }
@@ -547,13 +927,12 @@ fn table_span(t: &Table) -> (usize, usize) {
 
 /// True when `text` holds a table this module reads (a record table or a pivot table).
 pub fn applies(text: &str, mime: &str, schema: &OntologySchema) -> bool {
-    let Some(parsed) = structured_ext::detect_and_parse_extended(text, mime) else {
+    let Some((tables, _)) = parse_tables(text, mime, schema) else {
         return false;
     };
-    parsed
-        .tables
+    tables
         .iter()
-        .any(|t| map_columns(schema, &t.headers).is_some() || is_pivot(t))
+        .any(|(t, _)| map_columns(schema, &t.headers).is_some() || is_pivot(t))
 }
 
 #[cfg(test)]
@@ -569,5 +948,154 @@ mod tests {
         assert!(is_total_label("합계"));
         assert!(!is_total_label("Totalenergies Holdings Group"));
         assert_eq!(snake("Stock status"), "stock_status");
+    }
+
+    #[test]
+    fn multipage_table_stitches_repeated_headers_and_continuations() {
+        let schema: OntologySchema = serde_yaml::from_str(
+            r#"
+entity_types:
+  - name: Contract
+    properties:
+      contract_id: { type: string, required: true }
+      value_usd: { type: number }
+      signed_on: { type: date }
+    keys: [contract_id]
+  - name: Company
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+relation_types:
+  - { name: WITH_SUPPLIER, source: Contract, target: Company }
+"#,
+        )
+        .unwrap();
+        let idx = SchemaIndex::new(&schema);
+
+        // Simulated multi-page PDF text joined with "\n\n" between pages:
+        // Page 1 has the table header + 2 rows, page 2 repeats the header + 1 row,
+        // page 3 continues without repeating the header + 1 row and trailing prose.
+        let page1 = "Supplier contracts 2024\n\nContract ID | Supplier | Value (USD) | Signed on\nC-3001 | Borealis Metals | 480,000 | 2024-07-02\nC-3002 | Cobalt Freight | 125,000 | 2024-08-15";
+        let page2 = "Contract ID | Supplier | Value (USD) | Signed on\nC-3003 | Delta Polymers | 92,500 | 2024-09-01";
+        let page3 = "C-3004 | Ember Logistics | 310,000 | 2024-10-20\n\nContract C-3004 was signed by Tom Becker.";
+        let text = format!("{page1}\n\n{page2}\n\n{page3}");
+        let page2_start = page1.chars().count() + 2;
+        let page3_start = page2_start + page2.chars().count() + 2;
+
+        let facts = extract(&text, "application/pdf", &schema, &idx, SchemaMode::Strict)
+            .expect("multipage PDF pipe table should be extracted");
+        assert_eq!(facts.tables_mapped, 1, "all three pages stitch into one logical table");
+
+        let contracts: Vec<&Entity> = facts
+            .entities
+            .iter()
+            .filter(|e| e.entity_type == "Contract")
+            .collect();
+        assert_eq!(contracts.len(), 4, "repeated header must not become an entity");
+        assert_eq!(facts.relations.len(), 4);
+        assert!(facts.relations.iter().all(|r| r.relation_type == "WITH_SUPPLIER"));
+
+        let pos = |cid: &str| {
+            contracts
+                .iter()
+                .find(|e| e.properties.get("contract_id") == Some(&Value::String(cid.into())))
+                .and_then(|e| e.provenance.first())
+                .and_then(|p| p.char_start)
+                .unwrap()
+        };
+        assert!(pos("C-3001") < page2_start);
+        assert!(pos("C-3002") < page2_start);
+        assert!(pos("C-3003") >= page2_start && pos("C-3003") < page3_start);
+        assert!(pos("C-3004") >= page3_start);
+        assert!(!facts.prose.is_empty(), "surrounding prose must be preserved");
+    }
+
+    #[test]
+    fn wide_row_decomposes_entities_properties_and_relations() {
+        let schema: OntologySchema = serde_yaml::from_str(
+            r#"
+entity_types:
+  - name: Contract
+    properties:
+      contract_id: { type: string, required: true }
+      title: { type: string }
+      value_usd: { type: number }
+      signed_on: { type: date }
+      status: { type: string }
+    keys: [contract_id]
+  - name: Company
+    properties:
+      name: { type: string, required: true }
+      country: { type: string }
+      industry: { type: string }
+    keys: [name]
+  - name: Person
+    properties:
+      name: { type: string, required: true }
+      role: { type: string }
+      email: { type: string }
+    keys: [name]
+relation_types:
+  - { name: WITH_SUPPLIER, source: Contract, target: Company }
+  - { name: OWNED_BY, source: Contract, target: Person }
+  - { name: WORKS_FOR, source: Person, target: Company }
+"#,
+        )
+        .unwrap();
+        let idx = SchemaIndex::new(&schema);
+
+        let csv = "\
+Contract ID,Title,Value (USD),Signed On,Status,Supplier,Supplier Country,Supplier Industry,Owner,Owner Role,Owner Email
+C-5001,Alloy Supply,480000,2024-07-02,Active,Borealis Metals,Sweden,Mining,Elena Vance,VP Procurement,elena@borealis.se
+C-5002,Freight SLA,125000,2024-08-15,Pending,Cobalt Freight,Germany,Logistics,Jonas Lind,Director,jonas@cobalt.de
+";
+        let facts = extract(csv, "text/csv", &schema, &idx, SchemaMode::Strict)
+            .expect("wide row CSV should be extracted");
+        assert_eq!(facts.tables_mapped, 1);
+
+        let c1 = facts
+            .entities
+            .iter()
+            .find(|e| {
+                e.entity_type == "Contract"
+                    && e.properties.get("contract_id") == Some(&Value::String("C-5001".into()))
+            })
+            .expect("C-5001 contract");
+        assert_eq!(c1.properties.get("title"), Some(&Value::String("Alloy Supply".into())));
+        assert_eq!(c1.properties.get("status"), Some(&Value::String("Active".into())));
+        assert!(c1.properties.get("value_usd").is_some_and(Value::is_number));
+        assert!(!c1.properties.contains_key("supplier_country"));
+        assert!(!c1.properties.contains_key("owner_email"));
+
+        let company = facts
+            .entities
+            .iter()
+            .find(|e| {
+                e.entity_type == "Company"
+                    && e.properties.get("name") == Some(&Value::String("Borealis Metals".into()))
+            })
+            .expect("Borealis Metals company");
+        assert_eq!(company.properties.get("country"), Some(&Value::String("Sweden".into())));
+        assert_eq!(company.properties.get("industry"), Some(&Value::String("Mining".into())));
+
+        let person = facts
+            .entities
+            .iter()
+            .find(|e| {
+                e.entity_type == "Person"
+                    && e.properties.get("name") == Some(&Value::String("Elena Vance".into()))
+            })
+            .expect("Elena Vance person");
+        assert_eq!(person.properties.get("role"), Some(&Value::String("VP Procurement".into())));
+        assert_eq!(person.properties.get("email"), Some(&Value::String("elena@borealis.se".into())));
+
+        let rel_types: Vec<&str> = facts
+            .relations
+            .iter()
+            .map(|r| r.relation_type.as_str())
+            .collect();
+        assert_eq!(rel_types.iter().filter(|&&t| t == "WITH_SUPPLIER").count(), 2);
+        assert_eq!(rel_types.iter().filter(|&&t| t == "OWNED_BY").count(), 2);
+        assert_eq!(rel_types.iter().filter(|&&t| t == "WORKS_FOR").count(), 2);
     }
 }

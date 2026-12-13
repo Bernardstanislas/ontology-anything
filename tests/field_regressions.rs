@@ -812,6 +812,43 @@ fn provenance_pdf_table_continues_over_the_page_break() {
     );
 }
 
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn multipage_table_pdf_offline_preserves_page_provenance() {
+    let out = run(
+        &offline_engine(),
+        "span.pdf",
+        &read("span.pdf"),
+        opts(schema("biz.schema.yaml"), SchemaMode::Strict),
+    )
+    .await;
+    let contract_page = |cid: &str| {
+        entities(&out)
+            .into_iter()
+            .find(|e| e["properties"]["contract_id"] == cid)
+            .map(|e| e["provenance"][0]["page"].clone())
+    };
+    assert_eq!(contract_page("C-3001"), Some(json!(1)), "{}", out["entities"]);
+    assert_eq!(contract_page("C-3002"), Some(json!(1)), "{}", out["entities"]);
+    assert_eq!(contract_page("C-3003"), Some(json!(2)), "{}", out["entities"]);
+    assert_eq!(contract_page("C-3004"), Some(json!(2)), "{}", out["entities"]);
+
+    let suppliers: Vec<String> = names_of(&out, "Company");
+    for s in [
+        "Borealis Metals",
+        "Cobalt Freight",
+        "Delta Polymers",
+        "Ember Logistics",
+    ] {
+        assert!(suppliers.contains(&s.to_string()), "missing {s} in {suppliers:?}");
+    }
+    let rels: Vec<_> = relations(&out)
+        .into_iter()
+        .filter(|r| r["type"] == "WITH_SUPPLIER")
+        .collect();
+    assert_eq!(rels.len(), 4, "{rels:?}");
+}
+
 #[tokio::test]
 async fn provenance_relation_quote_must_be_in_the_source_and_name_both_ends() {
     for mode in [SchemaMode::Strict, SchemaMode::Hybrid] {

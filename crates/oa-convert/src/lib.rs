@@ -356,6 +356,81 @@ pub struct Document {
     pub warnings: Vec<String>,
 }
 
+/// One data row of a logical table, keeping the original page provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TableRow {
+    pub cells: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+/// A logical table stitched across one or more consecutive pages (with repeated
+/// headers deduplicated and headerless continuations aligned by column count).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogicalTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<TableRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_page: Option<u32>,
+}
+
+fn fold_header_cell(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn same_headers(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| fold_header_cell(x) == fold_header_cell(y))
+}
+
+fn split_pipe_line(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Markdown pipe row (`| a | b |`) or PDF layout pipe row (`a | b`).
+    let cells: Vec<String> = if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1]
+            .split('|')
+            .map(|c| c.trim().to_string())
+            .collect()
+    } else if trimmed.contains(" | ") {
+        trimmed
+            .split(" | ")
+            .map(|c| c.trim().to_string())
+            .collect()
+    } else {
+        return None;
+    };
+    (cells.len() >= 2 && cells.iter().any(|c| !c.is_empty())).then_some(cells)
+}
+
+fn is_md_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.contains('-') && t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+        })
+}
+
+/// Heuristic: true when a pipe row looks like a new table header rather than a data row.
+fn looks_like_data_row(cells: &[String]) -> bool {
+    cells.iter().any(|c| {
+        let t = c.trim();
+        !t.is_empty()
+            && (t.chars().any(|ch| ch.is_ascii_digit())
+                || t.starts_with('$')
+                || t.ends_with('%'))
+    })
+}
+
 impl Document {
     pub(crate) fn new(format: Format) -> Self {
         Document {
@@ -369,6 +444,85 @@ impl Document {
     pub(crate) fn warn(&mut self, msg: String) {
         tracing::warn!(format = ?self.format, "{msg}");
         self.warnings.push(msg);
+    }
+
+    /// Reconstructs logical tables across consecutive segments (such as multi-page PDF
+    /// tables with repeated headers or matching column counts), keeping each row's
+    /// original `page` provenance.
+    pub fn tables(&self) -> Vec<LogicalTable> {
+        let mut out: Vec<LogicalTable> = Vec::new();
+        for seg in &self.segments {
+            let Some(text) = seg.as_text() else {
+                continue;
+            };
+            let page = seg.locator.page;
+            let mut block: Vec<Vec<String>> = Vec::new();
+            let flush = |block: &mut Vec<Vec<String>>, out: &mut Vec<LogicalTable>| {
+                if block.is_empty() {
+                    return;
+                }
+                let rows = std::mem::take(block);
+                let width = rows[0].len();
+                let mut rows: Vec<Vec<String>> = rows
+                    .into_iter()
+                    .filter(|r| !is_md_separator(r))
+                    .collect();
+                if rows.is_empty() {
+                    return;
+                }
+                let can_continue = out.last().is_some_and(|prev| {
+                    prev.headers.len() == width
+                        && match (prev.end_page, page) {
+                            (Some(p), Some(cur)) => cur == p + 1,
+                            _ => false,
+                        }
+                });
+                if can_continue {
+                    let prev = out.last_mut().unwrap();
+                    if same_headers(&prev.headers, &rows[0]) {
+                        // Repeated header on the next page: skip row 0 and append data rows.
+                        for cells in rows.into_iter().skip(1) {
+                            prev.rows.push(TableRow { cells, page });
+                        }
+                        prev.end_page = page;
+                        return;
+                    }
+                    if looks_like_data_row(&rows[0]) {
+                        // Headerless continuation aligned with the previous page's columns.
+                        for cells in rows {
+                            prev.rows.push(TableRow { cells, page });
+                        }
+                        prev.end_page = page;
+                        return;
+                    }
+                }
+                if rows.len() >= 2 {
+                    let headers = rows.remove(0);
+                    let data_rows = rows
+                        .into_iter()
+                        .map(|cells| TableRow { cells, page })
+                        .collect();
+                    out.push(LogicalTable {
+                        headers,
+                        rows: data_rows,
+                        start_page: page,
+                        end_page: page,
+                    });
+                }
+            };
+            for line in text.lines() {
+                if let Some(cells) = split_pipe_line(line) {
+                    if !block.is_empty() && block[0].len() != cells.len() {
+                        flush(&mut block, &mut out);
+                    }
+                    block.push(cells);
+                } else {
+                    flush(&mut block, &mut out);
+                }
+            }
+            flush(&mut block, &mut out);
+        }
+        out
     }
 }
 
@@ -462,4 +616,59 @@ pub fn convert_as(data: &[u8], format: Format) -> Result<Document> {
         "document converted"
     );
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipage_table_stitches_repeated_headers_and_headerless_continuations() {
+        let mut doc = Document::new(Format::Pdf);
+        doc.segments.push(Segment::text(
+            Role::Body,
+            Locator {
+                page: Some(1),
+                ..Locator::default()
+            },
+            "Supplier contracts 2024\n\nContract ID | Supplier | Value (USD) | Signed on\nC-3001 | Borealis Metals | 480,000 | 2024-07-02\nC-3002 | Cobalt Freight | 125,000 | 2024-08-15",
+        ));
+        // Page 2 repeats the header row.
+        doc.segments.push(Segment::text(
+            Role::Body,
+            Locator {
+                page: Some(2),
+                ..Locator::default()
+            },
+            "Contract ID | Supplier | Value (USD) | Signed on\nC-3003 | Delta Polymers | 92,500 | 2024-09-01",
+        ));
+        // Page 3 continues without repeating the header.
+        doc.segments.push(Segment::text(
+            Role::Body,
+            Locator {
+                page: Some(3),
+                ..Locator::default()
+            },
+            "C-3004 | Ember Logistics | 310,000 | 2024-10-20\n\nClosing remarks.",
+        ));
+
+        let tables = doc.tables();
+        assert_eq!(tables.len(), 1, "three pages should stitch into one logical table");
+        let t = &tables[0];
+        assert_eq!(
+            t.headers,
+            vec!["Contract ID", "Supplier", "Value (USD)", "Signed on"]
+        );
+        assert_eq!(t.start_page, Some(1));
+        assert_eq!(t.end_page, Some(3));
+        assert_eq!(t.rows.len(), 4);
+        assert_eq!(t.rows[0].cells[0], "C-3001");
+        assert_eq!(t.rows[0].page, Some(1));
+        assert_eq!(t.rows[1].cells[0], "C-3002");
+        assert_eq!(t.rows[1].page, Some(1));
+        assert_eq!(t.rows[2].cells[0], "C-3003");
+        assert_eq!(t.rows[2].page, Some(2));
+        assert_eq!(t.rows[3].cells[0], "C-3004");
+        assert_eq!(t.rows[3].page, Some(3));
+    }
 }

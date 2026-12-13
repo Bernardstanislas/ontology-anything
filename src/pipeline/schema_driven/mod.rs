@@ -123,15 +123,19 @@ pub fn handles(
     let offline = ctx.provider.name() == crate::provider::offline::OFFLINE_PROVIDER;
     if input.modality == Modality::Text {
         let text = borrow_full_text(input);
+        let has_record_table = options
+            .ontology_schema
+            .as_ref()
+            .is_some_and(|s| record_table::applies(&text, &input.detected_mime, s));
         if structured_ext::detect_and_parse_extended(&text, &input.detected_mime).is_some() {
             // A table whose columns are one entity type's properties (or a pivot table) is
             // read here, with no model call; other tables keep the tuned table route.
-            let records = options
-                .ontology_schema
-                .as_ref()
-                .is_some_and(|s| record_table::applies(&text, &input.detected_mime, s));
-            debug!(file = %ctx.filename, records, "table input routed");
-            return records;
+            debug!(file = %ctx.filename, records = has_record_table, "table input routed");
+            return has_record_table;
+        }
+        if offline && has_record_table {
+            debug!(file = %ctx.filename, "pipe table routed to schema_driven offline");
+            return true;
         }
     }
     !offline
