@@ -6,11 +6,17 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-13
-
 ### Added
 - `--schema` reads nine ontology and schema formats, told apart by content (the extension only settles what the content leaves open): Turtle, N-Triples, RDF/XML, JSON-LD, OWL/XML, OWL 2 Functional Syntax, Manchester OWL Syntax, SQL DDL and JSON Schema, besides this engine's JSON / YAML and auto-ontology-mcp exports. All readers are written in this crate with no new dependency and fill the same rules as the Turtle reader (`subclass_of`, `disjoint_with`, domain and range, cardinality, `enum_values`, `keys`, `unit`, `same_as`, `iri`, `constraints`). A `.owl` file in RDF/XML (pizza.owl, wine.owl) no longer fails in the Turtle parser. SQL DDL: tables become entity types, columns typed properties, `PRIMARY KEY` the keys, `FOREIGN KEY ... REFERENCES` a `many_to_one` relation named after the column (`employer_id` -> `EMPLOYER`), `CHECK (col IN (...))`, MySQL `ENUM` and PostgreSQL `CREATE TYPE ... AS ENUM` enums, `CHECK (col >= n)` a range, `UNIQUE` / `NOT NULL` constraints, and PostgreSQL `INHERITS` a subtype. JSON Schema (draft-07, 2020-12): `$defs` / `definitions` objects become entity types, `$ref` and `items.$ref` relations (`one_to_many` for arrays), `allOf` with a `$ref` the parent, `not` with a `$ref` a disjoint type, `required` constraints and `x-key` the keys. Rules a format states that the schema cannot hold (`owl:inverseOf`, class expressions, SQL triggers and views, JSON Schema `oneOf`) go to stderr and `meta.warnings` by kind and count. HTTP and gRPC accept the same formats as text in `ontology_schema`. The `schema loaded` log names the format. `tests/schema_formats.rs` checks one ontology written in all nine formats against the Turtle copy. `meta.contract_version` stays `1.2`.
 - Schema files that name a class or property the same way in two vocabularies (`org:Organization` and `foaf:Organization`) or give `owl:Thing` as a domain or range now load: the first name wins and the other IRI becomes its `same_as`, and `owl:Thing` reads as any type.
+
+### Fixed
+- `scripts/release.sh` finishes a pre-release (`0.2.0-rc.1`): the `oa-convert` requirement pins the full pre-release version, which Cargo's `^0.2` never matched, and a run that fails before the release commit restores every file it edited.
+- Kotlin, Swift and C# code: a class declared without `{` or `;` (Kotlin `class User(val name: String)`) no longer takes the parent of the next declaration as its own.
+
+## [0.1.0] - 2026-12-13
+
+### Added
 
 - `--schema` keeps every rule an auto-ontology-mcp export or an OWL / Turtle schema states that the schema can hold, and `property_graph` writes them under `schema`: `subclass_of`, `disjoint_with` (new on entity types), `cardinality`, `enum_values`, `keys`, `unit` (new on properties), `constraints`, `iri` and `same_as`. Rules it cannot hold are printed on stderr as well as listed in `meta.warnings`. The new keys appear only when the schema states them, so `meta.contract_version` stays `1.2`.
 - `--mode open` (alias `unconstrained`): reads and checks the `--schema` file but never shows it to the strategy, so entities, relations and their quotes come out in `property_graph` as the source states them. Set beside a `strict` run of the same input, a relation type whose ends the schema swapped shows up as the same quote with its ends reversed.
@@ -78,8 +84,6 @@ All notable changes to this project are listed here. The format follows
 - When the header-mapping model call fails, `grounded_v2` keeps the columns Rust could map instead of failing the whole document.
 
 ### Fixed
-- `scripts/release.sh` finishes a pre-release (`0.2.0-rc.1`): the `oa-convert` requirement pins the full pre-release version, which Cargo's `^0.2` never matched, and a run that fails before the release commit restores every file it edited.
-- Kotlin, Swift and C# code: a class declared without `{` or `;` (Kotlin `class User(val name: String)`) no longer takes the parent of the next declaration as its own.
 - Auto mode (no `--schema`) returned entities with empty `properties`: the structured-output schema never asked for `name`, so models dropped it. Every entity now carries `name`.
 - Schema induction accepts the shapes models commonly reply with (`properties` as a list, bare type strings, a `schema` wrapper, `entities`/`relations` keys, code fences). Before, a CSV without `--schema` could fail with `schema induction returned invalid JSON`, and the schema-driven path silently fell back to no schema.
 - `--offline` reads a YAML file holding a single record (wrapped in a key or a bare mapping) and a single-column CSV/TSV, as it already did for JSON.
