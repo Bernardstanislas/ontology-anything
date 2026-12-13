@@ -1,0 +1,272 @@
+//! Reads an OWL / RDFS ontology written as JSON-LD (`.jsonld`) into RDF triples for
+//! [`super::turtle::schema_from_triples`]. Covers what ontology exports use: an inline
+//! `@context` (prefixes, term definitions with `@id`, `@type: @id`, `@container: @list`,
+//! `@vocab`, `@base`), `@graph`, `@id`, `@type`, `@value`, `@list`, `@set` and nested node
+//! objects. A remote context (a URL) is not fetched; compact IRIs still expand with the
+//! well-known `rdf`, `rdfs`, `owl` and `xsd` prefixes.
+
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+use super::rdfxml::resolve;
+use super::turtle::{Term, Triple, OWL, RDF, RDFS, XSD};
+
+#[derive(Clone, Default)]
+struct Ctx {
+    /// term or prefix -> (IRI, `@type` of its values, list container)
+    terms: HashMap<String, (String, Option<String>, bool)>,
+    vocab: Option<String>,
+    base: String,
+}
+
+/// Predicates whose plain-string values name a class or property, not a literal.
+const IRI_VALUED: &[&str] = &[
+    "subClassOf",
+    "subPropertyOf",
+    "domain",
+    "range",
+    "disjointWith",
+    "equivalentClass",
+    "equivalentProperty",
+    "sameAs",
+    "inverseOf",
+    "onProperty",
+    "someValuesFrom",
+    "allValuesFrom",
+    "onClass",
+    "onDataRange",
+    "propertyDisjointWith",
+];
+
+/// True when `v` looks like JSON-LD: it has `@context` or `@graph`, or is a list of node
+/// objects with `@id`.
+pub(crate) fn looks_like_jsonld(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.contains_key("@context") || m.contains_key("@graph"),
+        Value::Array(a) => !a.is_empty() && a.iter().all(|x| x.get("@id").is_some()),
+        _ => false,
+    }
+}
+
+impl Ctx {
+    fn with_defaults() -> Self {
+        let mut c = Ctx::default();
+        for (p, ns) in [("rdf", RDF), ("rdfs", RDFS), ("owl", OWL), ("xsd", XSD)] {
+            c.terms.insert(p.into(), (ns.into(), None, false));
+        }
+        c
+    }
+
+    fn merge(&mut self, ctx: &Value) {
+        match ctx {
+            Value::Array(a) => a.iter().for_each(|c| self.merge(c)),
+            Value::Object(m) => {
+                if let Some(v) = m.get("@vocab").and_then(Value::as_str) {
+                    self.vocab = Some(v.to_string());
+                }
+                if let Some(b) = m.get("@base").and_then(Value::as_str) {
+                    self.base = b.to_string();
+                }
+                // Prefixes first, so term definitions written with them expand.
+                for (k, v) in m {
+                    if let Value::String(iri) = v {
+                        if !k.starts_with('@') {
+                            self.terms.insert(k.clone(), (iri.clone(), None, false));
+                        }
+                    }
+                }
+                for (k, v) in m {
+                    if let Value::Object(d) = v {
+                        let id = d
+                            .get("@id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| k.clone());
+                        let ty = d.get("@type").and_then(Value::as_str).map(str::to_string);
+                        let list = d.get("@container").and_then(Value::as_str) == Some("@list");
+                        self.terms.insert(k.clone(), (id, ty, list));
+                    }
+                }
+                // Expand definitions that use a prefix.
+                let snapshot = self.clone();
+                for (iri, ..) in self.terms.values_mut() {
+                    *iri = snapshot.compact(iri, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn compact(&self, s: &str, depth: usize) -> String {
+        if depth > 8 || s.contains("://") || s.starts_with("urn:") || s.starts_with("_:") {
+            return s.to_string();
+        }
+        if let Some((p, l)) = s.split_once(':') {
+            if let Some((ns, ..)) = self.terms.get(p) {
+                return format!("{}{l}", self.compact(ns, depth + 1));
+            }
+            return s.to_string();
+        }
+        s.to_string()
+    }
+
+    /// A key or `@type` value as an IRI (terms, compact IRIs, then `@vocab`).
+    fn vocab_iri(&self, s: &str) -> Option<String> {
+        if let Some((iri, ..)) = self.terms.get(s) {
+            return Some(self.compact(iri, 0));
+        }
+        if s.contains(':') {
+            return Some(self.compact(s, 0));
+        }
+        self.vocab.as_ref().map(|v| format!("{v}{s}"))
+    }
+
+    /// An `@id` value as an IRI (compact IRIs, then relative to `@base`).
+    fn id_iri(&self, s: &str) -> String {
+        let c = self.compact(s, 0);
+        if c != s || s.contains("://") || s.starts_with("urn:") {
+            return c;
+        }
+        resolve(&self.base, s)
+    }
+}
+
+struct Reader {
+    triples: Vec<Triple>,
+    blanks: usize,
+}
+
+impl Reader {
+    fn blank(&mut self) -> Term {
+        self.blanks += 1;
+        Term::Blank(format!("j{}", self.blanks))
+    }
+
+    fn node(&mut self, m: &Map<String, Value>, ctx: &Ctx) -> Term {
+        let mut ctx = ctx.clone();
+        if let Some(c) = m.get("@context") {
+            ctx.merge(c);
+        }
+        let subject = match m.get("@id").and_then(Value::as_str) {
+            Some(id) if id.starts_with("_:") => Term::Blank(format!("j{}", &id[2..])),
+            Some(id) => Term::Iri(ctx.id_iri(id)),
+            None => self.blank(),
+        };
+        if let Some(g) = m.get("@graph") {
+            self.values(g, &ctx);
+        }
+        let types: Vec<&Value> = match m.get("@type") {
+            Some(Value::Array(a)) => a.iter().collect(),
+            Some(v) => vec![v],
+            None => Vec::new(),
+        };
+        for t in types.into_iter().filter_map(Value::as_str) {
+            if let Some(i) = ctx.vocab_iri(t) {
+                self.triples
+                    .push((subject.clone(), format!("{RDF}type"), Term::Iri(i)));
+            }
+        }
+        for (k, v) in m {
+            if k.starts_with('@') {
+                continue;
+            }
+            let Some(pred) = ctx.vocab_iri(k) else {
+                continue;
+            };
+            let (ty, list) = ctx
+                .terms
+                .get(k)
+                .map(|(_, t, l)| (t.clone(), *l))
+                .unwrap_or((None, false));
+            let iri_valued = matches!(ty.as_deref(), Some("@id") | Some("@vocab"))
+                || ((pred.starts_with(RDFS) || pred.starts_with(OWL))
+                    && IRI_VALUED.contains(&super::turtle::local_name(&pred).as_str()))
+                || pred == format!("{RDF}type");
+            let items: Vec<&Value> = match v {
+                Value::Array(a) => a.iter().collect(),
+                other => vec![other],
+            };
+            if list {
+                let terms: Vec<Term> = items
+                    .iter()
+                    .map(|x| self.object(x, &ctx, iri_valued))
+                    .collect();
+                let l = self.list(terms);
+                self.triples.push((subject.clone(), pred, l));
+                continue;
+            }
+            for x in items {
+                let o = self.object(x, &ctx, iri_valued);
+                self.triples.push((subject.clone(), pred.clone(), o));
+            }
+        }
+        subject
+    }
+
+    fn list(&mut self, items: Vec<Term>) -> Term {
+        let mut rest = Term::Iri(format!("{RDF}nil"));
+        for item in items.into_iter().rev() {
+            let cell = self.blank();
+            self.triples
+                .push((cell.clone(), format!("{RDF}first"), item));
+            self.triples
+                .push((cell.clone(), format!("{RDF}rest"), rest));
+            rest = cell;
+        }
+        rest
+    }
+
+    fn object(&mut self, v: &Value, ctx: &Ctx, iri_valued: bool) -> Term {
+        match v {
+            Value::String(s) if iri_valued => {
+                Term::Iri(ctx.vocab_iri(s).unwrap_or_else(|| ctx.id_iri(s)))
+            }
+            Value::String(s) => Term::Literal(s.clone()),
+            Value::Object(m) if m.contains_key("@value") => Term::Literal(match &m["@value"] {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
+            Value::Object(m) if m.contains_key("@list") => {
+                let items: Vec<Term> = match &m["@list"] {
+                    Value::Array(a) => a.iter().map(|x| self.object(x, ctx, iri_valued)).collect(),
+                    other => vec![self.object(other, ctx, iri_valued)],
+                };
+                self.list(items)
+            }
+            Value::Object(m) if m.contains_key("@set") => self.object(&m["@set"], ctx, iri_valued),
+            Value::Object(m) => self.node(m, ctx),
+            Value::Null => Term::Literal(String::new()),
+            other => Term::Literal(other.to_string()),
+        }
+    }
+
+    fn values(&mut self, v: &Value, ctx: &Ctx) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| self.values(x, ctx)),
+            Value::Object(m) => {
+                self.node(m, ctx);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every triple of a JSON-LD document.
+pub(crate) fn parse_terms(v: &Value) -> Result<Vec<Triple>, String> {
+    let mut ctx = Ctx::with_defaults();
+    let mut r = Reader {
+        triples: Vec::new(),
+        blanks: 0,
+    };
+    match v {
+        Value::Object(m) if m.contains_key("@graph") && !m.contains_key("@id") => {
+            if let Some(c) = m.get("@context") {
+                ctx.merge(c);
+            }
+            r.values(&m["@graph"], &ctx);
+        }
+        Value::Object(_) | Value::Array(_) => r.values(v, &ctx),
+        _ => return Err("JSON-LD: expected an object or a list".into()),
+    }
+    Ok(r.triples)
+}

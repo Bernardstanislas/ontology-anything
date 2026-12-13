@@ -1,0 +1,30 @@
+Prefix(:=<http://example.org/biz#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(<http://example.org/biz>
+    Declaration(Class(:Party))
+    Declaration(Class(:Person))
+    Declaration(Class(:Company))
+    Declaration(Class(:City))
+    Declaration(DataProperty(:email))
+    Declaration(DataProperty(:status))
+    Declaration(ObjectProperty(:worksFor))
+    Declaration(ObjectProperty(:locatedIn))
+
+    SubClassOf(:Person :Party)
+    SubClassOf(:Company :Party)
+    DisjointClasses(:Person :Company)
+    HasKey(:Person () (:email))
+
+    DataPropertyDomain(:email :Person)
+    DataPropertyRange(:email xsd:string)
+    DataPropertyDomain(:status :Company)
+    DataPropertyRange(:status DataOneOf("active" "closed"))
+
+    FunctionalObjectProperty(:worksFor)
+    ObjectPropertyDomain(:worksFor :Person)
+    ObjectPropertyRange(:worksFor :Company)
+    FunctionalObjectProperty(:locatedIn)
+    ObjectPropertyDomain(:locatedIn :Company)
+    ObjectPropertyRange(:locatedIn :City)
+)

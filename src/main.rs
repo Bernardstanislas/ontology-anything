@@ -145,7 +145,10 @@ struct ExtractArgs {
     /// (without `-o`, one JSON object holding the files)
     #[arg(short, long, value_enum, default_value_t = Format::PropertyGraph)]
     format: Format,
-    /// Ontology schema (JSON or YAML). Defaults the mode to `hybrid`
+    /// Ontology schema: this engine's JSON or YAML, an auto-ontology-mcp export, or an
+    /// ontology in Turtle, N-Triples, RDF/XML (.owl/.rdf), JSON-LD, OWL/XML (.owx), OWL
+    /// Functional (.ofn), Manchester (.omn), SQL DDL (.sql) or JSON Schema, told apart by
+    /// content. Defaults the mode to `hybrid`
     #[arg(short, long)]
     schema: Option<PathBuf>,
     /// Schema mode [default: hybrid with --schema, auto without]. `open` extracts free of
@@ -873,7 +876,11 @@ async fn extract_dir_merged(
         merged.meta.warnings.extend(warnings);
     }
     if args.title.is_none() {
-        if let Some(dir_name) = args.file.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        if let Some(dir_name) = args
+            .file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        {
             if !dir_name.is_empty() {
                 merged.source.title = dir_name;
             }

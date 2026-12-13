@@ -1,0 +1,308 @@
+//! `--schema` reads nine formats into the same schema. `tests/fixtures/schema_formats/`
+//! holds one small ontology (Party, Person and Company under Party, City; Person and
+//! Company disjoint; WORKS_FOR and LOCATED_IN, both many-to-one; a `status` enum; Person
+//! keyed by `email`) written as Turtle (the reference), N-Triples, RDF/XML (`.owl`),
+//! JSON-LD, OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, SQL DDL and JSON
+//! Schema. Each must give the reference's entity types, relation types, `subclass_of`,
+//! `disjoint_with`, keys and enums, and the same `schema` in a `property_graph` output.
+//! Rules a format states that the schema cannot hold come back as one warning per kind.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ontology_engine::cli::load_schema_with_warnings;
+use ontology_engine::schema::load::{detect, schema_from_text, SchemaFormat};
+use ontology_engine::schema::OntologySchema;
+
+const DIR: &str = "tests/fixtures/schema_formats";
+const REFERENCE: &str = "company.ttl";
+
+/// Every fixture with the format it must be detected as.
+const FIXTURES: &[(&str, SchemaFormat)] = &[
+    ("company.ttl", SchemaFormat::Turtle),
+    ("company.nt", SchemaFormat::NTriples),
+    ("company.owl", SchemaFormat::RdfXml),
+    ("company.jsonld", SchemaFormat::JsonLd),
+    ("company.owx", SchemaFormat::OwlXml),
+    ("company.ofn", SchemaFormat::OwlFunctional),
+    ("company.omn", SchemaFormat::Manchester),
+    ("company.sql", SchemaFormat::SqlDdl),
+    ("company.schema.json", SchemaFormat::JsonSchema),
+];
+
+fn path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(DIR).join(name)
+}
+
+/// The parts every format can state, in a stable order: entity types with their
+/// properties (name, type, enum), keys, parent and disjoint types; relation types with
+/// their ends and cardinality.
+fn shape(s: &OntologySchema) -> Value {
+    let mut ets: Vec<Value> = s
+        .entity_types
+        .iter()
+        .map(|e| {
+            let mut keys = e.keys.clone();
+            keys.sort();
+            let mut disjoint = e.disjoint_with.clone();
+            disjoint.sort();
+            let props: Vec<Value> = e
+                .properties
+                .iter()
+                .map(|(k, p)| serde_json::json!([k, p.prop_type, p.enum_values]))
+                .collect();
+            serde_json::json!({
+                "name": e.name, "keys": keys, "subclass_of": e.subclass_of,
+                "disjoint_with": disjoint, "properties": props,
+            })
+        })
+        .collect();
+    ets.sort_by_key(|v| v["name"].as_str().unwrap_or_default().to_string());
+    let mut rts: Vec<Value> = s
+        .relation_types
+        .iter()
+        .map(|r| serde_json::json!([r.name, r.source, r.target, r.cardinality]))
+        .collect();
+    rts.sort_by_key(|v| v.to_string());
+    serde_json::json!({ "entity_types": ets, "relation_types": rts })
+}
+
+#[test]
+fn nine_formats_read_as_the_turtle_reference() {
+    let (reference, w) = load_schema_with_warnings(&path(REFERENCE)).unwrap();
+    assert!(w.is_empty(), "reference warnings: {w:?}");
+    let want = shape(&reference);
+    // The reference itself states every rule the fixtures must agree on.
+    let ets = want["entity_types"].as_array().unwrap();
+    assert!(ets.len() >= 3);
+    let person = ets.iter().find(|e| e["name"] == "Person").unwrap();
+    assert_eq!(person["subclass_of"], "Party");
+    assert_eq!(person["disjoint_with"], serde_json::json!(["Company"]));
+    assert!(person["keys"].as_array().unwrap().contains(&"email".into()));
+    let company = ets.iter().find(|e| e["name"] == "Company").unwrap();
+    assert!(company["properties"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!([
+            "status",
+            "string",
+            ["active", "closed"]
+        ])));
+    assert_eq!(want["relation_types"].as_array().unwrap().len(), 2);
+
+    for (name, format) in FIXTURES {
+        let raw = std::fs::read_to_string(path(name)).unwrap();
+        let ext = name.rsplit('.').next().unwrap();
+        assert_eq!(detect(&raw, ext), *format, "{name} detected as");
+        let (schema, w) =
+            load_schema_with_warnings(&path(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(w.is_empty(), "{name} warnings: {w:?}");
+        assert_eq!(
+            shape(&schema),
+            want,
+            "{name} differs from {REFERENCE}:\n{}",
+            serde_json::to_string_pretty(&shape(&schema)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn rdf_xml_owl_file_is_not_sent_to_the_turtle_parser() {
+    let raw = std::fs::read_to_string(path("company.owl")).unwrap();
+    assert!(raw.trim_start().starts_with("<?xml"));
+    let (s, _) = load_schema_with_warnings(&path("company.owl")).unwrap();
+    assert!(s.entity_types.iter().any(|e| e.name == "Person"));
+    // A `.owl` file in Turtle still reads as Turtle.
+    let dir = std::env::temp_dir().join(format!("oa-owl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ttl_owl = dir.join("turtle.owl");
+    std::fs::copy(path(REFERENCE), &ttl_owl).unwrap();
+    let (t, _) = load_schema_with_warnings(&ttl_owl).unwrap();
+    assert_eq!(shape(&t), shape(&s));
+    // A broken RDF/XML `.owl` names RDF/XML, not Turtle.
+    let broken = dir.join("broken.owl");
+    std::fs::write(&broken, raw.replace("</rdf:RDF>", "")).unwrap();
+    let err = load_schema_with_warnings(&broken).unwrap_err().to_string();
+    assert!(err.contains("RDF/XML") && !err.contains("Turtle"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// One rule each format states that the schema cannot hold, and the warning it must give.
+const UNREAD: &[(&str, &str, &str)] = &[
+    (
+        "ttl",
+        "@prefix : <http://ex.org/o#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+:A a owl:Class . :p a owl:ObjectProperty ; owl:inverseOf :q .",
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "nt",
+        "<http://ex.org/o#A> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://ex.org/o#p> <http://www.w3.org/2002/07/owl#inverseOf> <http://ex.org/o#q> .",
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "owl",
+        r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#">
+<owl:Class rdf:about="http://ex.org/o#A"/>
+<owl:ObjectProperty rdf:about="http://ex.org/o#p"><owl:inverseOf rdf:resource="http://ex.org/o#q"/></owl:ObjectProperty>
+</rdf:RDF>"#,
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "jsonld",
+        r#"{"@context": {"ex": "http://ex.org/o#"}, "@graph": [
+{"@id": "ex:A", "@type": "owl:Class"},
+{"@id": "ex:p", "@type": "owl:ObjectProperty", "owl:inverseOf": {"@id": "ex:q"}}]}"#,
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "owx",
+        r##"<Ontology xmlns="http://www.w3.org/2002/07/owl#" ontologyIRI="http://ex.org/o">
+<Declaration><Class IRI="#A"/></Declaration>
+<SubClassOf><Class IRI="#A"/><ObjectUnionOf><Class IRI="#B"/><Class IRI="#C"/></ObjectUnionOf></SubClassOf>
+</Ontology>"##,
+        "owl:unionOf not read (1)",
+    ),
+    (
+        "ofn",
+        "Prefix(:=<http://ex.org/o#>)
+Ontology(<http://ex.org/o> Declaration(Class(:A)) InverseObjectProperties(:p :q))",
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "omn",
+        "Prefix: : <http://ex.org/o#>
+Class: A
+ObjectProperty: p
+    InverseOf: q",
+        "owl:inverseOf not read (1)",
+    ),
+    (
+        "sql",
+        "CREATE TABLE a (id INT PRIMARY KEY);
+CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN SELECT 1; END;",
+        "CREATE TRIGGER not read (1)",
+    ),
+    (
+        "json",
+        r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": {"A": {"type": "object",
+"properties": {"id": {"type": "string"}, "contact": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}}}}"##,
+        "JSON Schema oneOf not read (1)",
+    ),
+];
+
+#[test]
+fn each_format_reports_what_it_could_not_read() {
+    for (ext, text, want) in UNREAD {
+        let (_, w, format) = schema_from_text(text, ext).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(
+            w.iter().any(|w| w.contains(want)),
+            "{ext} ({}): expected a warning with `{want}`, got {w:?}",
+            format.as_str()
+        );
+    }
+}
+
+fn extract(schema: &Path) -> (Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .args(["extract", "examples/team.csv", "--offline", "-m", "strict"])
+        .args(["-f", "property_graph", "--schema"])
+        .arg(schema)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{}: {stderr}", schema.display());
+    (serde_json::from_slice(&out.stdout).unwrap(), stderr)
+}
+
+/// Drops what only a source can say (IRIs, descriptions) and sorts the type lists.
+fn normalized(mut v: Value) -> Value {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove("iri");
+                m.remove("iri_source");
+                m.remove("description");
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut v);
+    for key in ["entity_types", "relation_types"] {
+        if let Some(a) = v.get_mut(key).and_then(Value::as_array_mut) {
+            a.sort_by_key(|x| x["name"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    v
+}
+
+#[test]
+fn property_graph_schema_is_the_same_for_every_format() {
+    let (reference, _) = extract(&path(REFERENCE));
+    let want = normalized(reference["schema"].clone());
+    assert!(want["entity_types"]
+        .as_array()
+        .is_some_and(|a| a.len() >= 3));
+    for (name, _) in FIXTURES {
+        let (out, _) = extract(&path(name));
+        assert_eq!(
+            normalized(out["schema"].clone()),
+            want,
+            "{name}: property_graph schema differs from {REFERENCE}"
+        );
+    }
+}
+
+#[test]
+fn unread_rules_reach_stderr_and_meta_warnings() {
+    let dir = std::env::temp_dir().join(format!("oa-unread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("rules.sql");
+    let sql = std::fs::read_to_string(path("company.sql")).unwrap()
+        + "\nCREATE TRIGGER audit AFTER UPDATE ON person FOR EACH ROW EXECUTE FUNCTION log_it();\n";
+    std::fs::write(&f, sql).unwrap();
+    let (out, stderr) = extract(&f);
+    assert!(stderr.contains("CREATE TRIGGER not read (1)"), "{stderr}");
+    let warnings = out["meta"]["warnings"].to_string();
+    assert!(
+        warnings.contains("CREATE TRIGGER not read (1)"),
+        "{warnings}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// HTTP and gRPC take `options` JSON: `ontology_schema` may be schema text in any of the
+/// nine formats (or a JSON-LD / JSON Schema object), read by the same loader as the CLI.
+#[test]
+fn request_options_read_schema_text_with_the_same_loader() {
+    use ontology_engine::schema::ExtractionOptions;
+    let want = shape(&load_schema_with_warnings(&path(REFERENCE)).unwrap().0);
+    for (name, _) in FIXTURES {
+        let raw = std::fs::read_to_string(path(name)).unwrap();
+        let opts = serde_json::json!({ "schema_mode": "strict", "ontology_schema": raw });
+        let o =
+            ExtractionOptions::parse(&opts.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let s = o.ontology_schema.expect("schema read");
+        assert_eq!(shape(&s), want, "{name} over HTTP/gRPC options");
+    }
+    // A JSON Schema given as an object, and the warnings of what it could not read.
+    let js: Value = serde_json::from_str(UNREAD[8].1).unwrap();
+    let opts = serde_json::json!({ "ontology_schema": js });
+    let o = ExtractionOptions::parse(&opts.to_string()).unwrap();
+    assert!(
+        o.schema_warnings
+            .iter()
+            .any(|w| w.contains("JSON Schema oneOf not read (1)")),
+        "{:?}",
+        o.schema_warnings
+    );
+}

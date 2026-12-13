@@ -46,6 +46,19 @@ if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
   die "tag ${tag} already exists"
 fi
 
+# Until the release commit exists, a failure puts every edited file back, so a failed
+# run never leaves a half-bumped tree behind.
+release_files=(Cargo.toml crates/oa-convert/Cargo.toml .claude-plugin/plugin.json Cargo.lock CHANGELOG.md)
+committed=0
+restore() {
+  local rc=$?
+  if [[ "$committed" -eq 0 && "$rc" -ne 0 ]]; then
+    echo "release: failed (exit $rc); restoring ${release_files[*]}" >&2
+    git checkout -- "${release_files[@]}" 2>/dev/null || true
+  fi
+}
+trap restore EXIT
+
 python3 - "$version" "$today" <<'PY'
 import json
 import re
@@ -53,7 +66,10 @@ import sys
 from pathlib import Path
 
 version, today = sys.argv[1], sys.argv[2]
-major_minor = ".".join(version.split(".")[:2])
+# The oa-convert requirement: `^major.minor` for a normal release. Cargo never matches a
+# pre-release (`0.2.0-rc.1`) against `^0.2`, so a pre-release pins its full version.
+core = version.split("+", 1)[0]
+dep_req = core if "-" in core else ".".join(core.split(".")[:2])
 
 
 def update_cargo_toml(path: Path, update_oa_convert_dep: bool = False) -> None:
@@ -67,7 +83,7 @@ def update_cargo_toml(path: Path, update_oa_convert_dep: bool = False) -> None:
             r'^(oa-convert\s*=\s*\{\s*path\s*=\s*"crates/oa-convert",\s*version\s*=\s*")([^"]+)(")',
             re.MULTILINE,
         )
-        new_text = dep_pat.sub(rf"\g<1>{major_minor}\g<3>", new_text, count=1)
+        new_text = dep_pat.sub(rf"\g<1>{dep_req}\g<3>", new_text, count=1)
     path.write_text(new_text, encoding="utf-8")
 
 
@@ -119,6 +135,7 @@ cargo update --workspace --offline || cargo update --workspace
 
 git add Cargo.toml crates/oa-convert/Cargo.toml .claude-plugin/plugin.json Cargo.lock CHANGELOG.md
 git commit -m "chore(release): ${tag}"
+committed=1
 git tag -a "${tag}" -m "Release ${tag}"
 
 echo "release: created commit and annotated tag ${tag}"
