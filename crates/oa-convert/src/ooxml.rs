@@ -163,8 +163,10 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
     Ok(doc)
 }
 
+type DrawingTables = Vec<Vec<Vec<String>>>;
+
 /// Slide content: paragraphs outside tables, plus any `<a:tbl>` tables as row lists.
-fn drawing_content(xml: &str) -> Result<(Vec<String>, Vec<Vec<Vec<String>>>), String> {
+fn drawing_content(xml: &str) -> Result<(Vec<String>, DrawingTables), String> {
     let mut paras = Vec::new();
     let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
     let mut para = String::new();

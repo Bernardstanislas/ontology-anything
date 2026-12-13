@@ -1792,3 +1792,134 @@ fn holdout_shares_no_text_with_the_open_benchmark() {
         );
     }
 }
+
+#[tokio::test]
+async fn schema_subtype_relation_count_disjoint_and_unique_are_held_with_orphans() {
+    let s: OntologySchema = serde_json::from_value(json!({
+        "entity_types": [
+            {"name": "Agent", "disjoint_with": ["Organization"], "properties": {
+                "name": {"type": "string", "required": true},
+                "email": {"type": "string"}
+            }},
+            {"name": "Employee", "subclass_of": "Agent"},
+            {"name": "Contractor", "subclass_of": "Agent"},
+            {"name": "Organization", "properties": {
+                "name": {"type": "string", "required": true}
+            }},
+            {"name": "Team", "properties": {
+                "name": {"type": "string", "required": true}
+            }}
+        ],
+        "relation_types": [
+            {"name": "MEMBER_OF", "source": "Agent", "target": "Team"},
+            {"name": "PARTNERS_WITH", "source": "Organization", "target": "Team"}
+        ],
+        "constraints": [
+            {"kind": "unique", "target": "Agent.email"},
+            {"kind": "relation_count", "target": "Agent", "params": {"relation": "MEMBER_OF", "max": 1}}
+        ]
+    }))
+    .unwrap();
+
+    let text = "Alice (alice@co.io) is an Employee in Core and in Ops. \
+                Bob (alice@co.io) is a Contractor in Ops. \
+                Alice as Organization partners with Core.";
+    let (engine, _seen) = engine_with(
+        move |_| {
+            facts(
+                vec![
+                    ent(
+                        "e1",
+                        "Employee",
+                        "Alice",
+                        json!({"email": "alice@co.io"}),
+                        "Alice (alice@co.io) is an Employee",
+                    ),
+                    ent(
+                        "e2",
+                        "Contractor",
+                        "Bob",
+                        json!({"email": "alice@co.io"}),
+                        "Bob (alice@co.io) is a Contractor",
+                    ),
+                    ent(
+                        "o1",
+                        "Organization",
+                        "Alice",
+                        json!({}),
+                        "Alice as Organization",
+                    ),
+                    ent("t1", "Team", "Core", json!({}), "Core"),
+                    ent("t2", "Team", "Ops", json!({}), "Ops"),
+                ],
+                vec![
+                    rel("MEMBER_OF", "e1", "t1", "Alice (alice@co.io) is an Employee in Core", json!({})),
+                    rel("MEMBER_OF", "e1", "t2", "in Core and in Ops", json!({})),
+                    rel("MEMBER_OF", "e2", "t2", "Bob (alice@co.io) is a Contractor in Ops", json!({})),
+                    rel("PARTNERS_WITH", "o1", "t1", "Alice as Organization partners with Core", json!({})),
+                ],
+            )
+        },
+        None,
+    );
+
+    let out = run(&engine, "hr.txt", text.as_bytes(), opts(s, SchemaMode::Strict)).await;
+
+    // Kept entities: Employee Alice, Team Core, Team Ops (Contractor Bob held for unique, Org Alice held for disjoint).
+    let kept_names: Vec<(String, String)> = entities(&out)
+        .into_iter()
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap().to_string(),
+                e["properties"]["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(kept_names.contains(&("Employee".into(), "Alice".into())), "{kept_names:?}");
+    assert!(!kept_names.iter().any(|(t, _)| t == "Organization"), "{kept_names:?}");
+    assert!(!kept_names.iter().any(|(t, _)| t == "Contractor"), "{kept_names:?}");
+
+    // Employee Alice had 2 MEMBER_OF edges; inherited Agent relation_count.max=1 keeps only 1.
+    let kept_rels = relations(&out);
+    assert_eq!(kept_rels.len(), 1, "{kept_rels:#?}");
+    assert_eq!(kept_rels[0]["type"], "MEMBER_OF");
+
+    // 1) Disjoint entity (Organization Alice) held as type_conflict with partner type & name in detail,
+    //    and its orphan PARTNERS_WITH relation held with HeldEnds.
+    let tc = held(&out, "type_conflict");
+    let disjoint_ent = tc
+        .iter()
+        .find(|h| h["kind"] == "entity" && h["type"] == "Organization" && h["name"] == "Alice")
+        .unwrap_or_else(|| panic!("expected disjoint Organization Alice in type_conflict: {tc:#?}"));
+    assert_eq!(disjoint_ent["detail"]["disjoint_with"], "Employee");
+    assert_eq!(disjoint_ent["detail"]["conflicts_with"], "Alice");
+    let orphan_partner = tc
+        .iter()
+        .find(|h| h["kind"] == "relation" && h["type"] == "PARTNERS_WITH")
+        .unwrap_or_else(|| panic!("expected orphan PARTNERS_WITH in type_conflict: {tc:#?}"));
+    assert_eq!(orphan_partner["source_type"], "Organization");
+    assert_eq!(orphan_partner["target_type"], "Team");
+
+    // 2) Unique violation (Contractor Bob sharing email with Employee Alice) held as conflict with
+    //    property & conflicting entity in detail, and its orphan MEMBER_OF relation held with HeldEnds.
+    let conflicts = held(&out, "conflict");
+    let dup_ent = conflicts
+        .iter()
+        .find(|h| h["kind"] == "entity" && h["type"] == "Contractor" && h["name"] == "Bob")
+        .unwrap_or_else(|| panic!("expected duplicate Contractor Bob in conflict: {conflicts:#?}"));
+    assert_eq!(dup_ent["detail"]["property"], "email");
+    assert_eq!(dup_ent["detail"]["conflicts_with"], "Alice");
+    let orphan_member = conflicts
+        .iter()
+        .find(|h| h["kind"] == "relation" && h["type"] == "MEMBER_OF")
+        .unwrap_or_else(|| panic!("expected orphan MEMBER_OF in conflict: {conflicts:#?}"));
+    assert_eq!(orphan_member["source_type"], "Contractor");
+    assert_eq!(orphan_member["target_type"], "Team");
+
+    // 3) Excess subtype relation_count.max edge held as schema_violation.
+    let sv = held(&out, "schema_violation");
+    assert!(
+        sv.iter().any(|h| h["kind"] == "relation" && h["type"] == "MEMBER_OF"),
+        "expected excess MEMBER_OF in schema_violation: {sv:#?}"
+    );
+}

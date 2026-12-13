@@ -715,14 +715,14 @@ fn split_pipe_row(line: &str, line_start: usize) -> Option<Vec<Option<Cell>>> {
     (cells.len() >= 2 && cells.iter().any(Option::is_some)).then_some(cells)
 }
 
+type TableSpans = Vec<(usize, usize)>;
+type ParsedTables = (Vec<(Table, TableSpans)>, TableSpans);
+
 /// Parses pipe-delimited tables emitted by `oa-convert`'s PDF layout (`cell | cell`),
 /// stitching consecutive multi-page blocks (both repeated-header and headerless
 /// continuations) into one logical table while preserving each cell's original char offsets
 /// (and thus its original PDF page provenance via `LocatorMap`).
-fn parse_pipe_tables(
-    text: &str,
-    schema: &OntologySchema,
-) -> Option<(Vec<(Table, Vec<(usize, usize)>)>, Vec<(usize, usize)>)> {
+fn parse_pipe_tables(text: &str, schema: &OntologySchema) -> Option<ParsedTables> {
     let mut lines: Vec<(usize, &str, usize)> = Vec::new();
     let mut offset = 0usize;
     for raw in text.split('\n') {
@@ -781,7 +781,7 @@ fn parse_pipe_tables(
                     } else if map_columns(schema, &first_texts).is_none()
                         && looks_like_data_row(&first_texts)
                     {
-                        prev.rows.extend(block_rows.drain(..));
+                        prev.rows.append(&mut block_rows);
                         prev_spans.push((block_start, block_end));
                         true
                     } else {
@@ -843,11 +843,7 @@ fn stitch_tables(tables: Vec<Table>) -> Vec<(Table, Vec<(usize, usize)>)> {
     out
 }
 
-fn parse_tables(
-    text: &str,
-    mime: &str,
-    schema: &OntologySchema,
-) -> Option<(Vec<(Table, Vec<(usize, usize)>)>, Vec<(usize, usize)>)> {
+fn parse_tables(text: &str, mime: &str, schema: &OntologySchema) -> Option<ParsedTables> {
     if let Some(parsed) = structured_ext::detect_and_parse_extended(text, mime) {
         return Some((stitch_tables(parsed.tables), parsed.prose));
     }

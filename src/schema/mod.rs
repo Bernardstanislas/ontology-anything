@@ -622,6 +622,44 @@ impl OntologySchema {
         false
     }
 
+    fn ancestors<'a>(&'a self, ty: &'a str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut cur = Some(ty);
+        let mut hops = 0;
+        while let Some(t) = cur {
+            if out.contains(&t) {
+                break;
+            }
+            out.push(t);
+            hops += 1;
+            if hops > self.entity_types.len() {
+                break;
+            }
+            cur = self
+                .entity_types
+                .iter()
+                .find(|e| e.name == t)
+                .and_then(|e| e.subclass_of.as_deref());
+        }
+        out
+    }
+
+    /// True when `a` and `b` are declared disjoint — directly or via any `subclass_of`
+    /// ancestor on either side (symmetric and inherited).
+    pub fn are_disjoint(&self, a: &str, b: &str) -> bool {
+        let anc_a = self.ancestors(a);
+        let anc_b = self.ancestors(b);
+        let listed = |src: &[&str], dst: &[&str]| {
+            src.iter().any(|&ty| {
+                self.entity_types
+                    .iter()
+                    .find(|e| e.name == ty)
+                    .is_some_and(|e| e.disjoint_with.iter().any(|d| dst.contains(&d.as_str())))
+            })
+        };
+        listed(&anc_a, &anc_b) || listed(&anc_b, &anc_a)
+    }
+
     /// Copies each parent's properties and keys into its subtypes (a subtype's own
     /// definitions win). Relation ends accept subtypes through [`Self::is_a`].
     pub fn expand_inheritance(&mut self) {

@@ -137,12 +137,209 @@ pub fn validate_graph(
         }
     }
 
+    check_disjoint(schema, entities, &mut violations);
     check_cardinality(schema, relations, &mut violations);
     for c in &schema.constraints {
-        check_constraint(c, entities, relations, &mut violations);
+        check_constraint(schema, c, entities, relations, &mut violations);
     }
 
     violations
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DisjointConflict {
+    pub entity_id: String,
+    pub conflicts_with_id: String,
+    pub conflicts_with_type: String,
+    pub conflicts_with_name: String,
+    pub matched_on: String,
+}
+
+fn norm_display_name(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn schema_non_name_keys<'a>(schema: &'a OntologySchema, ty: &str) -> Vec<&'a str> {
+    let mut keys = Vec::new();
+    let mut cur = Some(ty);
+    let mut hops = 0;
+    while let Some(t) = cur {
+        hops += 1;
+        if hops > schema.entity_types.len() {
+            break;
+        }
+        let Some(def) = schema.entity_types.iter().find(|e| e.name == t) else {
+            break;
+        };
+        for k in &def.keys {
+            if k != "name" && !keys.contains(&k.as_str()) {
+                keys.push(k.as_str());
+            }
+        }
+        cur = def.subclass_of.as_deref();
+    }
+    keys
+}
+
+/// Finds entities whose normalized display name or non-name schema key matches an
+/// earlier entity of a `disjoint_with` type (direct or inherited via `subclass_of`).
+pub(crate) fn find_disjoint_conflicts(
+    schema: &OntologySchema,
+    entities: &[Entity],
+) -> Vec<DisjointConflict> {
+    if !schema
+        .entity_types
+        .iter()
+        .any(|et| !et.disjoint_with.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut conflicts = Vec::new();
+
+    for (idx, ent) in entities.iter().enumerate() {
+        let norm_name = ent
+            .display_name()
+            .map(|n| norm_display_name(&n))
+            .filter(|n| !n.is_empty());
+        let key_vals: Vec<(String, String)> = schema_non_name_keys(schema, &ent.entity_type)
+            .into_iter()
+            .filter_map(|k| {
+                let v = ent.properties.get(k).filter(|v| !v.is_null())?;
+                if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                    return None;
+                }
+                Some((k.to_string(), unique_key(v)))
+            })
+            .collect();
+
+        let mut hit: Option<(usize, String)> = None;
+        if let Some(ref nm) = norm_name {
+            if let Some(prevs) = by_name.get(nm) {
+                if let Some(&prev_idx) = prevs
+                    .iter()
+                    .find(|&&p| schema.are_disjoint(&entities[p].entity_type, &ent.entity_type))
+                {
+                    hit = Some((prev_idx, "name".to_string()));
+                }
+            }
+        }
+        if hit.is_none() {
+            for kv in &key_vals {
+                if let Some(prevs) = by_key.get(kv) {
+                    if let Some(&prev_idx) = prevs
+                        .iter()
+                        .find(|&&p| schema.are_disjoint(&entities[p].entity_type, &ent.entity_type))
+                    {
+                        hit = Some((prev_idx, kv.0.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((prev_idx, matched_on)) = hit {
+            let prev = &entities[prev_idx];
+            conflicts.push(DisjointConflict {
+                entity_id: ent.id.clone(),
+                conflicts_with_id: prev.id.clone(),
+                conflicts_with_type: prev.entity_type.clone(),
+                conflicts_with_name: prev.display_name().unwrap_or_else(|| prev.id.clone()),
+                matched_on,
+            });
+            continue;
+        }
+
+        if let Some(nm) = norm_name {
+            by_name.entry(nm).or_default().push(idx);
+        }
+        for kv in key_vals {
+            by_key.entry(kv).or_default().push(idx);
+        }
+    }
+
+    conflicts
+}
+
+fn check_disjoint(
+    schema: &OntologySchema,
+    entities: &[Entity],
+    out: &mut Vec<ValidationViolation>,
+) {
+    for c in find_disjoint_conflicts(schema, entities) {
+        let ty = entities
+            .iter()
+            .find(|e| e.id == c.entity_id)
+            .map(|e| e.entity_type.as_str())
+            .unwrap_or("");
+        out.push(violation(
+            "entity",
+            &c.entity_id,
+            "DISJOINT_TYPE_CONFLICT",
+            format!(
+                "entity '{}' of type '{ty}' conflicts with disjoint entity '{}' of type '{}' (matched on '{}')",
+                c.entity_id, c.conflicts_with_id, c.conflicts_with_type, c.matched_on
+            ),
+        ));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UniqueConflict {
+    pub item_kind: &'static str,
+    pub item_id: String,
+    pub property: String,
+    pub value: Value,
+    pub first_id: String,
+    pub first_name: Option<String>,
+}
+
+/// Finds entities and relations that violate any `unique` constraint (including subtypes).
+pub(crate) fn find_unique_conflicts(
+    schema: &OntologySchema,
+    entities: &[Entity],
+    relations: &[Relation],
+) -> Vec<UniqueConflict> {
+    let mut out = Vec::new();
+    for c in &schema.constraints {
+        if ConstraintKind::parse(&c.kind) != Some(ConstraintKind::Unique) {
+            continue;
+        }
+        let (ty, _) = c.split_target();
+        let Some(p) = c.property() else { continue };
+        let mut seen: HashMap<String, (&str, Option<String>)> = HashMap::new();
+        for (k, id, props) in items_of(schema, ty, entities, relations) {
+            let Some(v) = props.get(p).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let key = unique_key(v);
+            if let Some((first_id, first_name)) = seen.get(&key) {
+                out.push(UniqueConflict {
+                    item_kind: k,
+                    item_id: id.to_string(),
+                    property: p.to_string(),
+                    value: v.clone(),
+                    first_id: (*first_id).to_string(),
+                    first_name: first_name.clone(),
+                });
+            } else {
+                let first_name = if k == "entity" {
+                    entities
+                        .iter()
+                        .find(|e| e.id == id)
+                        .and_then(Entity::display_name)
+                } else {
+                    None
+                };
+                seen.insert(key, (id, first_name));
+            }
+        }
+    }
+    out
 }
 
 fn check_properties(
@@ -215,7 +412,15 @@ fn check_cardinality(
     // (relation type, source) -> distinct targets; (relation type, target) -> distinct sources
     let mut by_source: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
     let mut by_target: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
+    let ended = |r: &Relation| {
+        r.properties
+            .get("valid_until")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    };
     for rel in relations {
+        if ended(rel) {
+            continue;
+        }
         let card = *cards
             .entry(rel.relation_type.as_str())
             .or_insert_with(|| schema.cardinality_of(&rel.relation_type));
@@ -269,13 +474,14 @@ fn check_cardinality(
 
 /// Items an entity/relation constraint applies to: `(kind, id, properties)`.
 fn items_of<'a>(
+    schema: &OntologySchema,
     ty: &str,
     entities: &'a [Entity],
     relations: &'a [Relation],
 ) -> Vec<(&'static str, &'a str, &'a BTreeMap<String, Value>)> {
     let mut v: Vec<(&'static str, &'a str, &'a BTreeMap<String, Value>)> = entities
         .iter()
-        .filter(|e| e.entity_type == ty)
+        .filter(|e| schema.is_a(&e.entity_type, ty))
         .map(|e| ("entity", e.id.as_str(), &e.properties))
         .collect();
     v.extend(
@@ -288,6 +494,7 @@ fn items_of<'a>(
 }
 
 fn check_constraint(
+    schema: &OntologySchema,
     c: &SchemaConstraint,
     entities: &[Entity],
     relations: &[Relation],
@@ -302,7 +509,7 @@ fn check_constraint(
         ConstraintKind::Unique => {
             let Some(p) = prop else { return };
             let mut seen: HashMap<String, &str> = HashMap::new();
-            for (k, id, props) in items_of(ty, entities, relations) {
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
                 let Some(v) = props.get(p).filter(|v| !v.is_null()) else {
                     continue;
                 };
@@ -321,7 +528,7 @@ fn check_constraint(
         }
         ConstraintKind::Required => {
             let Some(p) = prop else { return };
-            for (k, id, props) in items_of(ty, entities, relations) {
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
                 if props.get(p).is_none_or(Value::is_null) {
                     out.push(violation(
                         k,
@@ -348,7 +555,7 @@ fn check_constraint(
                         .collect()
                 })
                 .unwrap_or_default();
-            for (k, id, props) in items_of(ty, entities, relations) {
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
                 if let Some(v) = props.get(p).filter(|v| !v.is_null()) {
                     if !enum_allows(&allowed, v) {
                         out.push(violation(
@@ -363,7 +570,7 @@ fn check_constraint(
         }
         ConstraintKind::Range => {
             let Some(p) = prop else { return };
-            for (k, id, props) in items_of(ty, entities, relations) {
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
                 if let Some(v) = props.get(p).filter(|v| !v.is_null()) {
                     if !in_range(v, c.params.get("min"), c.params.get("max")) {
                         out.push(violation(
@@ -390,7 +597,7 @@ fn check_constraint(
             else {
                 return;
             };
-            for (k, id, props) in items_of(ty, entities, relations) {
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
                 if let Some(v) = props.get(p).filter(|v| !v.is_null()) {
                     let s = v
                         .as_str()
@@ -436,7 +643,7 @@ fn check_constraint(
                 let end = if incoming { &r.target_id } else { &r.source_id };
                 *counts.entry(end.as_str()).or_default() += 1;
             }
-            for e in entities.iter().filter(|e| e.entity_type == ty) {
+            for e in entities.iter().filter(|e| schema.is_a(&e.entity_type, ty)) {
                 let n = counts.get(e.id.as_str()).copied().unwrap_or(0);
                 let low = min.is_some_and(|m| n < m);
                 let high = max.is_some_and(|m| n > m);
@@ -694,5 +901,126 @@ mod tests {
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
         assert_eq!(codes(&v), vec!["CARDINALITY_VIOLATION"]);
         assert_eq!(v[0].item_id, "r2");
+    }
+
+    #[test]
+    fn parent_constraints_apply_to_subtypes() {
+        let mut s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Agent", "properties": {
+                    "name": {"type": "string"},
+                    "email": {"type": "string"},
+                    "code": {"type": "string"},
+                    "score": {"type": "number"},
+                    "tier": {"type": "string"}
+                }},
+                {"name": "Employee", "subclass_of": "Agent"},
+                {"name": "Department", "properties": {"name": {"type": "string"}}}
+            ],
+            "relation_types": [
+                {"name": "MEMBER_OF", "source": "Agent", "target": "Department"}
+            ],
+            "constraints": [
+                {"kind": "unique", "target": "Agent.email"},
+                {"kind": "required", "target": "Agent.name"},
+                {"kind": "enum", "target": "Agent.tier", "params": {"values": ["gold", "silver"]}},
+                {"kind": "range", "target": "Agent.score", "params": {"min": 0, "max": 100}},
+                {"kind": "pattern", "target": "Agent.code", "params": {"pattern": "^AG-\\d+$"}},
+                {"kind": "relation_count", "target": "Agent", "params": {"relation": "MEMBER_OF", "min": 1, "max": 1}}
+            ]
+        }))
+        .unwrap();
+        s.expand_inheritance();
+
+        let ents = vec![
+            ent(
+                "e1",
+                "Employee",
+                json!({"name": "Alice", "email": "dup@co.io", "code": "AG-1", "score": 50, "tier": "gold"}),
+            ),
+            ent(
+                "e2",
+                "Employee",
+                json!({"email": "DUP@CO.IO", "code": "BAD", "score": 150, "tier": "bronze"}),
+            ),
+            ent("d1", "Department", json!({"name": "Core"})),
+            ent("d2", "Department", json!({"name": "Ops"})),
+        ];
+        let rels = vec![
+            rel("r1", "MEMBER_OF", "e1", "d1", json!({})),
+            rel("r2", "MEMBER_OF", "e1", "d2", json!({})),
+        ];
+
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
+        assert_eq!(
+            codes(&v),
+            vec![
+                "CONSTRAINT_ENUM",
+                "CONSTRAINT_PATTERN",
+                "CONSTRAINT_RANGE",
+                "CONSTRAINT_RELATION_COUNT",
+                "CONSTRAINT_RELATION_COUNT",
+                "CONSTRAINT_REQUIRED",
+                "CONSTRAINT_UNIQUE",
+            ],
+            "{v:#?}"
+        );
+    }
+
+    #[test]
+    fn disjoint_with_flags_direct_and_inherited_conflicts() {
+        let mut s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person", "disjoint_with": ["Organization"], "keys": ["tax_id"]},
+                {"name": "Employee", "subclass_of": "Person"},
+                {"name": "Organization", "keys": ["tax_id"]},
+                {"name": "Company", "subclass_of": "Organization"}
+            ]
+        }))
+        .unwrap();
+        s.expand_inheritance();
+
+        assert!(s.are_disjoint("Person", "Organization"));
+        assert!(s.are_disjoint("Organization", "Person"));
+        assert!(s.are_disjoint("Employee", "Organization"));
+        assert!(s.are_disjoint("Employee", "Company"));
+        assert!(!s.are_disjoint("Employee", "Person"));
+
+        // Direct disjoint conflict via display name + inherited disjoint conflict via non-name key.
+        let ents = vec![
+            ent("p1", "Person", json!({"name": "Acme"})),
+            ent("o1", "Organization", json!({"name": "  acme  "})),
+            ent("e1", "Employee", json!({"name": "Jane", "tax_id": "TX-9"})),
+            ent("c1", "Company", json!({"name": "Jane LLC", "tax_id": "tx-9"})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &[]);
+        let ids: Vec<&str> = v
+            .iter()
+            .filter(|x| x.code == "DISJOINT_TYPE_CONFLICT")
+            .map(|x| x.item_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["o1", "c1"], "{v:#?}");
+    }
+
+    #[test]
+    fn check_cardinality_ignores_past_relations_with_valid_until() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}, {"name": "Company"}],
+            "relation_types": [
+                {"name": "CEO_OF", "source": "Person", "target": "Company", "cardinality": "one_to_one"}
+            ]
+        }))
+        .unwrap();
+        let ents = vec![
+            ent("p1", "Person", json!({"name": "Former"})),
+            ent("p2", "Person", json!({"name": "Current"})),
+            ent("c1", "Company", json!({"name": "Acme"})),
+        ];
+        let rels = vec![
+            rel("r1", "CEO_OF", "p1", "c1", json!({"valid_until": "2024-01-01"})),
+            rel("r2", "CEO_OF", "p2", "c1", json!({})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
+        assert!(v.is_empty(), "{v:#?}");
     }
 }

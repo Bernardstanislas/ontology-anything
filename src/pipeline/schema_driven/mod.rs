@@ -40,14 +40,17 @@ use tracing::{debug, info, warn};
 use crate::bench::prices::PriceTable;
 use crate::error::{EngineError, Result};
 use crate::ir::{
-    Entity, ExtractionMeta, GlossaryItem, HeldFact, HeldReason, Modality, OntologyIR, Passage,
-    ProposedEntityType, ProposedExtensions, ProposedRelationType, Provenance, Relation,
+    Entity, ExtractionMeta, GlossaryItem, HeldEnds, HeldFact, HeldReason, Modality, OntologyIR,
+    Passage, ProposedEntityType, ProposedExtensions, ProposedRelationType, Provenance, Relation,
     SourceMetadata,
 };
 use crate::pipeline::backbone;
 use crate::pipeline::grounded_v3::structured_ext;
 use crate::pipeline::grounded_v5::borrow_full_text;
-use crate::pipeline::validator::{in_range, validate_graph};
+use crate::pipeline::validator::{
+    find_disjoint_conflicts, find_unique_conflicts, in_range, validate_graph, DisjointConflict,
+    UniqueConflict,
+};
 use crate::pipeline::PipelineContext;
 use crate::preprocess::{MultimodalChunk, PreprocessedInput};
 use crate::provider::{
@@ -255,6 +258,12 @@ pub fn render_schema_guide(schema: &OntologySchema, mode: SchemaMode) -> String 
     }
     for et in &schema.entity_types {
         g.push_str(&format!("- {}", et.name));
+        if let Some(ref parent) = et.subclass_of {
+            g.push_str(&format!(" (subtype of {parent})"));
+        }
+        if !et.disjoint_with.is_empty() {
+            g.push_str(&format!(" (disjoint with: {})", et.disjoint_with.join(", ")));
+        }
         if let Some(ref d) = et.description {
             g.push_str(&format!(": {d}"));
         }
@@ -1641,6 +1650,29 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn hold_relation_with(
+        &mut self,
+        r: &Relation,
+        entities: &[Entity],
+        reason: HeldReason,
+        detail: Option<Value>,
+        ctx: &PipelineContext,
+    ) {
+        let label = rel_label(entities, r);
+        self.hold_with(
+            "relation",
+            &r.relation_type,
+            label,
+            reason,
+            r.provenance.first().cloned(),
+            detail,
+            ctx,
+        );
+        if let Some(h) = self.held.last_mut() {
+            h.ends = HeldEnds::of(r, entities);
+        }
+    }
+
     /// Property values the source states twice with different values.
     fn hold_conflicts(&mut self, conflicts: Vec<PropConflict>, ctx: &PipelineContext) {
         for c in conflicts {
@@ -2530,7 +2562,10 @@ impl<'a> Run<'a> {
                 } else {
                     &r.source_id
                 };
-                if type_of.get(end) != Some(ety) {
+                if !type_of
+                    .get(end)
+                    .is_some_and(|t| self.idx.schema.is_a(t, ety))
+                {
                     continue;
                 }
                 let map = if *incoming { &in_count } else { &out_count };
@@ -3208,6 +3243,106 @@ pub async fn extract(
                 }
             }
         }
+
+        // Hold entities that clash on `disjoint_with` (direct or inherited via `subclass_of`).
+        let disjoint = find_disjoint_conflicts(&schema_for_run, &run.entities);
+        if !disjoint.is_empty() {
+            let by_id: HashMap<&str, &DisjointConflict> = disjoint
+                .iter()
+                .map(|c| (c.entity_id.as_str(), c))
+                .collect();
+            let prev_ents = std::mem::take(&mut run.entities);
+            let mut kept = Vec::with_capacity(prev_ents.len());
+            for e in &prev_ents {
+                if let Some(c) = by_id.get(e.id.as_str()) {
+                    let name = e.display_name().unwrap_or_else(|| e.id.clone());
+                    let detail = json!({
+                        "disjoint_with": c.conflicts_with_type,
+                        "conflicts_with": c.conflicts_with_name,
+                        "conflicts_with_id": c.conflicts_with_id,
+                        "matched_on": c.matched_on,
+                    });
+                    run.hold_with(
+                        "entity",
+                        &e.entity_type,
+                        name,
+                        HeldReason::TypeConflict,
+                        e.provenance.first().cloned(),
+                        Some(detail),
+                        ctx,
+                    );
+                } else {
+                    kept.push(e.clone());
+                }
+            }
+            run.entities = kept;
+            let live: HashSet<String> = run.entities.iter().map(|e| e.id.clone()).collect();
+            let rels = std::mem::take(&mut run.relations);
+            for r in rels {
+                if !live.contains(&r.source_id) || !live.contains(&r.target_id) {
+                    run.hold_relation_with(&r, &prev_ents, HeldReason::TypeConflict, None, ctx);
+                } else {
+                    run.relations.push(r);
+                }
+            }
+        }
+
+        // Hold duplicate entities/relations that still break a `unique` constraint.
+        let uniques = find_unique_conflicts(&schema_for_run, &run.entities, &run.relations);
+        if !uniques.is_empty() {
+            let mut bad_e: HashMap<&str, &UniqueConflict> = HashMap::new();
+            let mut bad_r: HashMap<&str, &UniqueConflict> = HashMap::new();
+            for u in &uniques {
+                if u.item_kind == "entity" {
+                    bad_e.entry(u.item_id.as_str()).or_insert(u);
+                } else {
+                    bad_r.entry(u.item_id.as_str()).or_insert(u);
+                }
+            }
+            let prev_ents = std::mem::take(&mut run.entities);
+            let mut kept = Vec::with_capacity(prev_ents.len());
+            for e in &prev_ents {
+                if let Some(u) = bad_e.get(e.id.as_str()) {
+                    let name = e.display_name().unwrap_or_else(|| e.id.clone());
+                    let detail = json!({
+                        "constraint": "unique",
+                        "property": u.property,
+                        "value": u.value,
+                        "conflicts_with": u.first_name.as_deref().unwrap_or(&u.first_id),
+                        "conflicts_with_id": u.first_id,
+                    });
+                    run.hold_with(
+                        "entity",
+                        &e.entity_type,
+                        name,
+                        HeldReason::Conflict,
+                        e.provenance.first().cloned(),
+                        Some(detail),
+                        ctx,
+                    );
+                } else {
+                    kept.push(e.clone());
+                }
+            }
+            run.entities = kept;
+            let live: HashSet<String> = run.entities.iter().map(|e| e.id.clone()).collect();
+            let rels = std::mem::take(&mut run.relations);
+            for r in rels {
+                if let Some(u) = bad_r.get(r.id.as_str()) {
+                    let detail = json!({
+                        "constraint": "unique",
+                        "property": u.property,
+                        "value": u.value,
+                        "conflicts_with_id": u.first_id,
+                    });
+                    run.hold_relation_with(&r, &prev_ents, HeldReason::Conflict, Some(detail), ctx);
+                } else if !live.contains(&r.source_id) || !live.contains(&r.target_id) {
+                    run.hold_relation_with(&r, &prev_ents, HeldReason::Conflict, None, ctx);
+                } else {
+                    run.relations.push(r);
+                }
+            }
+        }
     }
 
     // Auto mode: the output schema also describes the types it discovered.
@@ -3580,5 +3715,28 @@ mod tests {
         );
         assert_eq!(added, 1);
         assert_eq!(reply["relations"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn render_schema_guide_includes_subclass_of_and_disjoint_with() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Agent", "disjoint_with": ["Asset"]},
+                {"name": "Employee", "subclass_of": "Agent", "disjoint_with": ["Organization", "Bot"]},
+                {"name": "Organization"},
+                {"name": "Bot"},
+                {"name": "Asset"}
+            ]
+        }))
+        .unwrap();
+        let guide = render_schema_guide(&s, SchemaMode::Strict);
+        assert!(
+            guide.contains("- Agent (disjoint with: Asset)"),
+            "missing disjoint_with on Agent:\n{guide}"
+        );
+        assert!(
+            guide.contains("- Employee (subtype of Agent) (disjoint with: Organization, Bot)"),
+            "missing subclass_of / disjoint_with on Employee:\n{guide}"
+        );
     }
 }

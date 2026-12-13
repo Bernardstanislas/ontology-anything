@@ -228,7 +228,7 @@ pub fn unpack_tar(data: &[u8], limits: &ZipLimits, budget: &mut Budget) -> crate
         let raw_size = parse_tar_octal(&hdr[124..136])
             .ok_or_else(|| crate::malformed("tar", "invalid entry size"))?;
         let size = pax_size.take().unwrap_or(raw_size);
-        let padded = ((size as usize).checked_add(511).unwrap_or(usize::MAX)) & !511;
+        let padded = (size as usize).saturating_add(511) & !511;
         let payload_end = pos.saturating_add(size as usize);
         if payload_end > data.len() {
             return Err(crate::malformed("tar", "truncated archive entry"));
