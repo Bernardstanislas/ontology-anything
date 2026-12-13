@@ -78,6 +78,7 @@ All notable changes to this project are listed here. The format follows
 - When the header-mapping model call fails, `grounded_v2` keeps the columns Rust could map instead of failing the whole document.
 
 ### Fixed
+- `scripts/release.sh` finishes a pre-release (`0.2.0-rc.1`): the `oa-convert` requirement pins the full pre-release version, which Cargo's `^0.2` never matched, and a run that fails before the release commit restores every file it edited.
 - Kotlin, Swift and C# code: a class declared without `{` or `;` (Kotlin `class User(val name: String)`) no longer takes the parent of the next declaration as its own.
 - Auto mode (no `--schema`) returned entities with empty `properties`: the structured-output schema never asked for `name`, so models dropped it. Every entity now carries `name`.
 - Schema induction accepts the shapes models commonly reply with (`properties` as a list, bare type strings, a `schema` wrapper, `entities`/`relations` keys, code fences). Before, a CSV without `--schema` could fail with `schema induction returned invalid JSON`, and the schema-driven path silently fell back to no schema.
