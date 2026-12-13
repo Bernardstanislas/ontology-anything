@@ -49,7 +49,7 @@ An ontology gives a domain one shared model: what kinds of things exist, how the
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/trilogy/ontology-anything/trilogy-dark.svg">
-  <img alt="The Ontology Trilogy, chapter I of III. I Ontology Anything extracts, II Meta Ontology Lean verifies, III auto-ontology-mcp serves. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I." src="docs/trilogy/ontology-anything/trilogy-light.svg" width="100%">
+  <img alt="The Ontology Trilogy, chapter I of III. I Ontology Anything extracts, II Meta Ontology Lean verifies, III Auto Ontology MCP serves. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I." src="docs/trilogy/ontology-anything/trilogy-light.svg" width="100%">
 </picture>
 
 Ontology Anything is chapter I of the Ontology Trilogy: three open projects that take a group's raw data to knowledge an AI assistant can query and cite. Each works on its own, and each reads what the others write, so together they run as one loop.
@@ -58,7 +58,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 |:-:|---|---|---|
 | I | **Ontology Anything** (this repository) | Turns any file into an ontology, with the source of every fact | `property_graph` to II, `auto_ontology_mcp` records to III |
 | II | [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) | Checks the mappings between groups' ontologies, with Lean as the judge | checked mappings to III |
-| III | [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) | Keeps ontologies and facts in a store an AI assistant queries with checked SQL and search | schemas and known keys back to I |
+| III | [Auto Ontology MCP](https://github.com/gogoymh/auto-ontology-mcp) | Keeps ontologies and facts in a store an AI assistant queries with checked SQL and search | schemas and known keys back to I |
 <!-- ontology-trilogy:end -->
 
 ## Highlights
@@ -232,7 +232,7 @@ for seg in &doc.segments {
 <!-- ontology-trilogy-figure:start -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/trilogy/ontology-anything/how-dark.svg">
-  <img alt="How Ontology Anything works: any file (documents, slides, sheets, images, audio, video, tables, code, chats) is read by the cheapest path first (tables and plain sentences with zero AI calls, prose by a model, media confirmed by two hearings). A fact is kept with its page, cell or time only when its quote is found in the source, and held with a reason otherwise. One flag writes any format, including property_graph for Meta Ontology Lean and auto_ontology_mcp for auto-ontology-mcp." src="docs/trilogy/ontology-anything/how-light.svg" width="100%">
+  <img alt="How Ontology Anything works: any file (documents, slides, sheets, images, audio, video, tables, code, chats) is read by the cheapest path first (tables and plain sentences with zero AI calls, prose by a model, media confirmed by two hearings). A fact is kept with its page, cell or time only when its quote is found in the source, and held with a reason otherwise. One flag writes any format, including property_graph for Meta Ontology Lean and auto_ontology_mcp for Auto Ontology MCP." src="docs/trilogy/ontology-anything/how-light.svg" width="100%">
 </picture>
 <!-- ontology-trilogy-figure:end -->
 
