@@ -735,7 +735,8 @@ fn finish(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
 fn names_file(mime: &str) -> bool {
     #[cfg(feature = "documents")]
     {
-        mime == crate::preprocess::structured::ZIP_MIME
+        crate::preprocess::structured::is_archive_mime(mime)
+            || mime == crate::preprocess::structured::SQLITE_MIME
             || oa_convert::Kind::from_mime(mime).is_some()
     }
     #[cfg(not(feature = "documents"))]

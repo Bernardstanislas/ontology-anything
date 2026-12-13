@@ -727,40 +727,155 @@ fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> O
     }
 }
 
-/// Merges the results of a document's parts (its text, each sheet, its page images)
-/// into one graph. Entities with the same type and name become one entity that keeps
-/// every provenance; ids that clash get a `_p<N>` suffix. One part is returned as is.
+/// Unique identity keys for cross-file/cross-part entity linking: normalized
+/// `(entity_type, kind, value)` tuples derived from display name, aliases, unique
+/// properties (`email`, `doi`, `uid`) and declared schema `keys`.
+fn merge_keys(e: &Entity, schema: &OntologySchema) -> Vec<(String, String, String)> {
+    let ty = e.entity_type.clone();
+    let mut keys = Vec::new();
+    let mut push = |kind: &str, raw: &str| {
+        let v = raw.trim().to_lowercase();
+        if !v.is_empty() {
+            keys.push((ty.clone(), kind.to_string(), v));
+        }
+    };
+    if let Some(name) = e.display_name() {
+        push("name", &name);
+        if name.contains('@') && !name.contains(' ') {
+            push("email", &name);
+        }
+    } else {
+        push("id", &e.id);
+    }
+    for a in &e.aliases {
+        push("name", a);
+        if a.contains('@') && !a.contains(' ') {
+            push("email", a);
+        }
+    }
+    for prop in ["email", "doi", "uid"] {
+        if let Some(v) = e.properties.get(prop) {
+            match v {
+                Value::String(s) => push(prop, s),
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            push(prop, s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(def) = schema
+        .entity_types
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&e.entity_type))
+    {
+        for k in &def.keys {
+            if k.eq_ignore_ascii_case("name") {
+                continue;
+            }
+            if let Some(v) = e.properties.get(k) {
+                if let Some(s) = match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                } {
+                    push(&format!("key:{}", k.to_lowercase()), &s);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn looks_like_email_stub(s: &str) -> bool {
+    let t = s.trim();
+    t.contains('@') && !t.contains(' ')
+}
+
+/// Merges the results of a document's parts (its text, each sheet, its page images, or
+/// multiple files in a folder/archive) into one graph. Entities of the same type matching
+/// by name, alias, unique identifier (`email`, `doi`, `uid`) or declared schema keys become
+/// one entity that keeps every provenance; ids that clash get a `_p<N>` suffix.
 pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
     let mut it = parts.into_iter();
     let mut base = it.next()?;
+    let mut index: HashMap<(String, String, String), usize> = HashMap::new();
+    for (i, e) in base.entities.iter().enumerate() {
+        for k in merge_keys(e, &base.schema) {
+            index.entry(k).or_insert(i);
+        }
+    }
+    let mut ids: std::collections::HashSet<String> =
+        base.entities.iter().map(|e| e.id.clone()).collect();
+    let mut rel_ids: std::collections::HashSet<String> =
+        base.relations.iter().map(|r| r.id.clone()).collect();
+
     for (k, ir) in it.enumerate() {
         let part_no = k + 2;
-        let key_of = |e: &Entity| {
-            (
-                e.entity_type.clone(),
-                e.display_name()
-                    .unwrap_or_else(|| e.id.clone())
-                    .trim()
-                    .to_lowercase(),
-            )
-        };
-        let mut index: std::collections::HashMap<(String, String), usize> = base
-            .entities
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (key_of(e), i))
-            .collect();
-        let mut ids: std::collections::HashSet<String> =
-            base.entities.iter().map(|e| e.id.clone()).collect();
-        let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for et in &ir.schema.entity_types {
+            if let Some(existing) = base
+                .schema
+                .entity_types
+                .iter_mut()
+                .find(|x| x.name == et.name)
+            {
+                for (pk, pv) in &et.properties {
+                    existing
+                        .properties
+                        .entry(pk.clone())
+                        .or_insert_with(|| pv.clone());
+                }
+                for key in &et.keys {
+                    if !existing.keys.contains(key) {
+                        existing.keys.push(key.clone());
+                    }
+                }
+                for syn in &et.synonyms {
+                    if !existing.synonyms.contains(syn) {
+                        existing.synonyms.push(syn.clone());
+                    }
+                }
+            } else {
+                base.schema.entity_types.push(et.clone());
+            }
+        }
+        for rt in &ir.schema.relation_types {
+            if !base.schema.relation_types.iter().any(|x| x.name == rt.name) {
+                base.schema.relation_types.push(rt.clone());
+            }
+        }
+
+        let mut remap: HashMap<String, String> = HashMap::new();
         for e in ir.entities {
-            let key = key_of(&e);
-            if let Some(&i) = index.get(&key) {
+            let e_keys = merge_keys(&e, &base.schema);
+            let matched = e_keys.iter().find_map(|mk| index.get(mk).copied());
+            if let Some(i) = matched {
                 let t = &mut base.entities[i];
                 remap.insert(e.id.clone(), t.id.clone());
+                // Promote a human name over an email-address stub (e.g. `priya@acme.example` -> `Priya Natarajan`).
+                let old_name = t.display_name();
+                let new_name = e.display_name();
+                if let (Some(old), Some(new)) = (old_name, new_name) {
+                    if looks_like_email_stub(&old) && !looks_like_email_stub(&new) {
+                        if !t.aliases.contains(&old) {
+                            t.aliases.push(old);
+                        }
+                        t.properties
+                            .insert("name".to_string(), Value::String(new));
+                    } else if !old.eq_ignore_ascii_case(&new) && !t.aliases.contains(&new) {
+                        t.aliases.push(new);
+                    }
+                }
                 t.provenance.extend(e.provenance);
                 for a in e.aliases {
-                    if !t.aliases.contains(&a) {
+                    if !t.aliases.contains(&a)
+                        && t.display_name()
+                            .is_none_or(|n| !n.eq_ignore_ascii_case(&a))
+                    {
                         t.aliases.push(a);
                     }
                 }
@@ -776,6 +891,9 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
                     (None, Some(b)) => t.lineage = Some(b.clone()),
                     _ => {}
                 }
+                for mk in merge_keys(t, &base.schema) {
+                    index.entry(mk).or_insert(i);
+                }
             } else {
                 let mut e = e;
                 let old = e.id.clone();
@@ -784,12 +902,13 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
                 }
                 ids.insert(e.id.clone());
                 remap.insert(old, e.id.clone());
-                index.insert(key, base.entities.len());
+                let idx = base.entities.len();
+                for mk in e_keys {
+                    index.entry(mk).or_insert(idx);
+                }
                 base.entities.push(e);
             }
         }
-        let mut rel_ids: std::collections::HashSet<String> =
-            base.relations.iter().map(|r| r.id.clone()).collect();
         for mut r in ir.relations {
             r.source_id = remap.get(&r.source_id).cloned().unwrap_or(r.source_id);
             r.target_id = remap.get(&r.target_id).cloned().unwrap_or(r.target_id);
@@ -811,16 +930,6 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
             }
             rel_ids.insert(r.id.clone());
             base.relations.push(r);
-        }
-        for et in ir.schema.entity_types {
-            if !base.schema.entity_types.iter().any(|x| x.name == et.name) {
-                base.schema.entity_types.push(et);
-            }
-        }
-        for rt in ir.schema.relation_types {
-            if !base.schema.relation_types.iter().any(|x| x.name == rt.name) {
-                base.schema.relation_types.push(rt);
-            }
         }
         for et in ir.proposed_extensions.entity_types {
             if !base

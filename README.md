@@ -65,7 +65,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 
 |   |   |
 |---|---|
-| **One endpoint for documents and media** | Upload text, PDF, Word, PowerPoint, Excel, Hancom HWP and HWPX, OpenDocument, RTF, EPUB, e-mail, ZIP archives, source code, chat exports, calendars, contacts, notebooks, maps, Parquet, images, audio, or video over HTTP or gRPC. Magic-byte detection routes each file to a Rust-native preprocessor. |
+| **One endpoint for documents and media** | Upload text, PDF, Word, PowerPoint, Excel, Hancom HWP and HWPX, OpenDocument (ODT, ODS, ODP), RTF, EPUB, e-mail (EML, MBOX), ZIP/TAR/TAR.GZ archives, SQLite databases, SQL schemas, source code, chat exports, calendars, contacts, notebooks, RSS/Atom feeds, BibTeX, maps, Parquet, images, audio, or video over HTTP or gRPC. Magic-byte detection routes each file to a Rust-native preprocessor. |
 | **Schema-first** | Any domain, not just people and places. Types, descriptions, typed properties, enums, cardinality and constraints all come from your schema. `strict` enforces it, `hybrid` adds model-suggested extensions on the side, `auto` induces one for you, and `open` extracts as if there were no schema, so you can set its facts beside a `strict` run and catch a rule that bent them. |
 | **Grounded provenance** | Every entity and relation keeps its source: character offsets, PDF pages, slides, sheet cells, frame indices, audio and video timestamps. |
 | **Proof before output** | Rust parsers and a schema-compiled symbolic pass handle tables and plain declarative sentences with zero AI calls. A model's fact survives only if Rust finds it in the cited source; anything else lands in `held` with a reason. |
@@ -102,11 +102,12 @@ ontology-anything extract demo.mp4 -f auto_ontology_mcp -o demo.json     # ready
 cat report.md | ontology-anything extract - --content-type text/markdown # stdin works too
 ontology-anything extract https://example.com/q4.pdf                      # downloads it, then detects the format
 ontology-anything extract contracts/ -o contracts.jsonl                   # a whole folder, one JSON line per file
+ontology-anything extract examples/mixed/ --offline --merge -f mermaid    # merge a folder into one unified graph
 ```
 
 JSON goes to stdout and logs go to stderr (`-v` for progress), so it pipes straight into `jq`. Run `ontology-anything extract --help` to see every flag.
 
-For a folder, the CLI walks every subfolder in path order and writes one line per supported file: `{"file": "sub/a.pdf", "ontology": {...}}`, or `{"file": ..., "error": "..."}` when that file fails. It skips hidden files and unknown extensions, logging each one, and the command fails only when it could not extract any file. For a URL, it downloads at most 512 MB and picks the format from the server's `Content-Type`, the URL's extension and the file's magic bytes.
+For a folder, the CLI walks every subfolder in path order and writes one line per supported file: `{"file": "sub/a.pdf", "ontology": {...}}`, or `{"file": ..., "error": "..."}` when that file fails. Add `--merge` to combine every extracted file into one unified ontology (linking matching people and records across files by name, alias, email, DOI, UID, or schema keys) and write it in any `-f` output format. It skips hidden files and unknown extensions, logging each one, and the command fails only when it could not extract any file. For a URL, it downloads at most 512 MB and picks the format from the server's `Content-Type`, the URL's extension and the file's magic bytes.
 
 ### Run it as a service
 
@@ -192,19 +193,22 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 |---|---|---|
 | Text | TXT, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, HTML, XHTML, TOML, in UTF-8, UTF-16 or a legacy encoding such as CP949 or Shift_JIS. Tables and records parse deterministically with zero model calls. | Character offsets |
 | Documents | PDF | Page, in reading order across columns; table rows as `cell \| cell`. Charts, diagrams and photos on a text page go to the vision model with their page, picture number and box (`image`, `image_bbox`); icons, thin rules and a logo repeated on every page are skipped. A scanned page goes through the image path. |
-| | DOCX | Paragraph and the heading above it |
-| | PPTX | Slide, or its speaker notes |
-| | XLSX | Sheet and cell range. Rust parses each sheet as a CSV table. |
-| | HWP, HWPX | Paragraph and the outline heading above it. A table row counts as one paragraph. |
+| | DOCX | Paragraph and the heading above it. Multi-row tables go through the table parser with zero model calls. |
+| | PPTX | Slide, slide tables, or speaker notes |
+| | XLSX, ODS | Sheet and cell range. Rust parses each sheet as a CSV table and decodes Excel serial dates to ISO 8601. |
+| | HWP, HWPX | Paragraph and the outline heading above it. Multi-row tables go through the table parser with zero model calls. |
 | | EPUB | Chapter |
-| | EML | Header block, body, or attachment list |
-| | ODT, RTF | Paragraph and the heading above it. Tables go through the table parser. |
-| Archives | ZIP (nested up to 3 levels) | Path of the file inside the archive, then that file's own locator. At most 10,000 entries and 512 MB unpacked; entries compressed more than 250:1, `../` paths and absolute paths are skipped. |
-| Source code | Python, JavaScript, TypeScript, Rust, Go, Java | File and line. Modules, classes, functions, `CALLS` and `IMPORTS` come from a built-in parser with zero model calls. |
-| Chat exports | Slack (export JSON), Discord (DiscordChatExporter JSON), KakaoTalk (Korean and English), WhatsApp (Android and iOS) | File, line, message time and thread. Speakers, messages, replies and threads with zero model calls. |
-| Calendars, contacts | ICS, vCard | File and line. Events, organizers, attendees, places, people, organizations and titles with zero model calls. |
+| | EML | Header block, body (UTF-8, EUC-KR/CP949, Shift_JIS, GBK, Latin-1), or attachment list |
+| | MBOX | File, line and timestamp. Email threads (`In-Reply-To`), senders, recipients, CC and attachments with zero model calls. |
+| | ODT, ODP, RTF | Paragraph, slide, speaker notes and the heading above them. Tables go through the table parser. |
+| Archives | ZIP, TAR, TAR.GZ / TGZ (nested up to 3 levels) | Path of the file inside the archive, then that file's own locator. At most 10,000 entries and 512 MB unpacked; entries compressed more than 250:1, `../` paths and absolute paths are skipped. |
+| Databases & SQL | SQLite 3 (`.sqlite`, `.sqlite3`, `.db`), SQL (`.sql`) | Table (`sheet`) and row or line. Pure-Rust B-tree reader extracts tables, rows, views and declared foreign-key relations with zero model calls. |
+| Source code | Python, JavaScript, TypeScript, Rust, Go, Java, C, C++, C#, Kotlin, Swift | File and line. Modules, classes, functions, `EXTENDS`, `CALLS` and `IMPORTS` come from a built-in parser with zero model calls. |
+| Chat exports | Slack (export JSON), Discord (DiscordChatExporter JSON), Telegram (Desktop JSON), KakaoTalk (PC, mobile and macOS CSV, Korean and English), WhatsApp (Android, iOS and ISO dates) | File, line, message time and thread. Speakers, messages, replies and threads with zero model calls. |
+| Calendars, contacts | ICS (`VEVENT`, `VTODO`), vCard (including Quoted-Printable) | File and line. Events, tasks, organizers, attendees, places, people, organizations and titles with zero model calls. |
+| Feeds & citations | RSS 2.0, Atom, BibTeX (`.bib`) | File, line and timestamp. Feeds, articles, publications, authors, venues, publishers and topics with zero model calls. |
 | Notebooks | Jupyter `.ipynb` | Cell and line. Code cells go through the code parser, Markdown cells through the model. |
-| Maps | GeoJSON, GPX | Feature pointer, or file and line. Features, waypoints, tracks and routes with zero model calls. |
+| Maps | GeoJSON, GPX, KML | Feature pointer, or file and line. Features, placemarks, waypoints, tracks, routes and point-in-polygon `LOCATED_IN` with zero model calls. |
 | Tables | Parquet | Character offsets of the row, read like a CSV file |
 | Images | PNG, JPEG, WebP, GIF, BMP, TIFF | OCR line box. A file named as a diagram (`architecture.png`, `org-chart.jpg`, `조직도.png`) is read with its arrows and lines as relations. |
 | Audio | WAV, MP3, M4A, OGG, Opus, FLAC | Timestamps |

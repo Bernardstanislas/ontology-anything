@@ -858,3 +858,143 @@ pub fn hwp5(paras: &[(&str, &str)], table: &[&[&str]], opts: HwpOpts) -> Vec<u8>
         ("BodyText/Section0", pack(sec)),
     ])
 }
+
+/// An OpenDocument spreadsheet (`.ods`) with named sheets of string/date/number rows.
+pub fn ods(title: &str, sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
+    let mut tables = String::new();
+    for (name, rows) in sheets {
+        tables.push_str(&format!(r#"<table:table table:name="{}">"#, esc(name)));
+        for row in *rows {
+            tables.push_str("<table:table-row>");
+            for cell in *row {
+                if cell.is_empty() {
+                    tables.push_str("<table:table-cell/>");
+                } else {
+                    tables.push_str(&format!(
+                        r#"<table:table-cell office:value-type="string"><text:p>{}</text:p></table:table-cell>"#,
+                        esc(cell)
+                    ));
+                }
+            }
+            tables.push_str("</table:table-row>");
+        }
+        tables.push_str("</table:table>");
+    }
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body>
+</office:document-content>"#
+    );
+    let meta = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:dc="http://purl.org/dc/elements/1.1/">
+<office:meta><dc:title>{}</dc:title></office:meta></office:document-meta>"#,
+        esc(title)
+    );
+    zip_of(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet".into()),
+        ("meta.xml", meta),
+        ("content.xml", content),
+    ])
+}
+
+/// An OpenDocument presentation (`.odp`) with slides (`(paragraphs, table_rows, notes)`).
+pub fn odp(title: &str, slides: &[(&[&str], &[&[&str]], Option<&str>)]) -> Vec<u8> {
+    let mut pages = String::new();
+    for (i, (paras, table, notes)) in slides.iter().enumerate() {
+        pages.push_str(&format!(r#"<draw:page draw:name="page{}">"#, i + 1));
+        if !paras.is_empty() {
+            pages.push_str("<draw:frame><draw:text-box>");
+            for p in *paras {
+                pages.push_str(&format!("<text:p>{}</text:p>", esc(p)));
+            }
+            pages.push_str("</draw:text-box></draw:frame>");
+        }
+        if !table.is_empty() {
+            pages.push_str("<draw:frame><table:table>");
+            for row in *table {
+                pages.push_str("<table:table-row>");
+                for c in *row {
+                    pages.push_str(&format!(
+                        "<table:table-cell><text:p>{}</text:p></table:table-cell>",
+                        esc(c)
+                    ));
+                }
+                pages.push_str("</table:table-row>");
+            }
+            pages.push_str("</table:table></draw:frame>");
+        }
+        if let Some(n) = notes {
+            pages.push_str(&format!(
+                "<presentation:notes><draw:frame><draw:text-box><text:p>{}</text:p></draw:text-box></draw:frame></presentation:notes>",
+                esc(n)
+            ));
+        }
+        pages.push_str("</draw:page>");
+    }
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:presentation>{pages}</office:presentation></office:body>
+</office:document-content>"#
+    );
+    let meta = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:dc="http://purl.org/dc/elements/1.1/">
+<office:meta><dc:title>{}</dc:title></office:meta></office:document-meta>"#,
+        esc(title)
+    );
+    zip_of(&[
+        ("mimetype", "application/vnd.oasis.opendocument.presentation".into()),
+        ("meta.xml", meta),
+        ("content.xml", content),
+    ])
+}
+
+/// Builds a POSIX ustar TAR archive in memory.
+pub fn tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in files {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        hdr[100..107].copy_from_slice(b"0000644");
+        hdr[108..115].copy_from_slice(b"0000000");
+        hdr[116..123].copy_from_slice(b"0000000");
+        let sz = format!("{:011o}", data.len());
+        hdr[124..135].copy_from_slice(sz.as_bytes());
+        hdr[136..147].copy_from_slice(b"00000000000");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let cs = format!("{:06o}\0 ", csum);
+        hdr[148..156].copy_from_slice(cs.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+/// Builds a gzip-compressed TAR archive (`.tar.gz` / `.tgz`) in memory.
+pub fn tar_gz_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let raw = tar_bytes(files);
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw).unwrap();
+    enc.finish().unwrap()
+}

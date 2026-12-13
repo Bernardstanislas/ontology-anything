@@ -32,6 +32,8 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("ndjson", "application/x-ndjson"),
     ("yaml", "application/yaml"),
     ("yml", "application/yaml"),
+    ("xml", "application/xml"),
+    ("toml", "application/toml"),
     ("html", "text/html"),
     ("htm", "text/html"),
     ("xhtml", "application/xhtml+xml"),
@@ -61,8 +63,16 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("hwpx", "application/hwp+zip"),
     ("eml", "message/rfc822"),
     ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
     ("rtf", "application/rtf"),
     ("zip", "application/zip"),
+    ("tar", "application/x-tar"),
+    ("tgz", "application/gzip"),
+    ("gz", "application/gzip"),
+    ("sqlite", "application/vnd.sqlite3"),
+    ("sqlite3", "application/vnd.sqlite3"),
+    ("db", "application/vnd.sqlite3"),
     ("parquet", "application/vnd.apache.parquet"),
     ("py", "text/x-python"),
     ("pyi", "text/x-python"),
@@ -77,6 +87,18 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("rs", "text/x-rust"),
     ("go", "text/x-go"),
     ("java", "text/x-java"),
+    ("c", "text/x-c"),
+    ("h", "text/x-c"),
+    ("cpp", "text/x-c++"),
+    ("cc", "text/x-c++"),
+    ("cxx", "text/x-c++"),
+    ("hpp", "text/x-c++"),
+    ("hh", "text/x-c++"),
+    ("cs", "text/x-csharp"),
+    ("kt", "text/x-kotlin"),
+    ("kts", "text/x-kotlin"),
+    ("swift", "text/x-swift"),
+    ("sql", "application/sql"),
     ("ipynb", "application/x-ipynb+json"),
     ("ics", "text/calendar"),
     ("ical", "text/calendar"),
@@ -84,6 +106,11 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("vcard", "text/vcard"),
     ("geojson", "application/geo+json"),
     ("gpx", "application/gpx+xml"),
+    ("kml", "application/vnd.google-earth.kml+xml"),
+    ("mbox", "application/mbox"),
+    ("rss", "application/rss+xml"),
+    ("atom", "application/atom+xml"),
+    ("bib", "application/x-bibtex"),
     ("wav", "audio/wav"),
     ("mp3", "audio/mpeg"),
     ("m4a", "audio/mp4"),
@@ -166,7 +193,8 @@ pub fn reads_without_model(path: &Path) -> bool {
         let ct = content_type_for(path);
         let ok = match crate::preprocess::detect_modality(&data, ct) {
             Ok((_, mime)) => {
-                mime == crate::preprocess::structured::ZIP_MIME
+                crate::preprocess::structured::is_archive_mime(&mime)
+                    || mime == crate::preprocess::structured::SQLITE_MIME
                     || oa_convert::Kind::from_mime(&mime).is_some()
             }
             Err(_) => false,

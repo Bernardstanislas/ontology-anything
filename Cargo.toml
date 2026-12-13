@@ -16,8 +16,9 @@ members = [".", "crates/oa-convert"]
 
 [features]
 default = ["documents"]
-# PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, ODT, RTF, ZIP, source code, notebooks, chat
-# exports, iCalendar, vCard, GeoJSON and GPX input through the `oa-convert` crate.
+# PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, MBOX, ODT, ODS, ODP, RTF, ZIP/TAR/TAR.GZ,
+# SQLite, SQL, source code, notebooks, chat exports, calendars, contacts, feeds, BibTeX,
+# GeoJSON, GPX and KML input through the `oa-convert` crate.
 documents = ["dep:oa-convert"]
 
 [lib]

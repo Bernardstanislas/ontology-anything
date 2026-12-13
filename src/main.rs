@@ -195,6 +195,10 @@ struct ExtractArgs {
     /// against a relation type's direction as `schema_violation` (doubles model calls)
     #[arg(long)]
     check_direction: bool,
+    /// Folder input: merge every extracted file into one unified ontology graph (supporting
+    /// any `-f` output format) with cross-file entity linking instead of JSON Lines
+    #[arg(long)]
+    merge: bool,
     /// Write to this file instead of stdout
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -478,6 +482,9 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         return Ok(exit_for(&[json]));
     }
     if args.file.is_dir() {
+        if args.merge {
+            return extract_dir_merged(&engine, &args, options).await;
+        }
         return extract_dir(&engine, &args, options).await;
     }
 
@@ -745,6 +752,164 @@ async fn extract_dir(
         return Ok(ExitCode::from(EXIT_PARTIAL));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Stamps `file` on every locator in `ir` when unset, or replaces a bare filename with
+/// its relative folder path (`sub/file.py`) so cross-file provenance stays unambiguous.
+fn stamp_relative_file(ir: &mut ontology_engine::ir::OntologyIR, rel: &str) {
+    let set = |p: &mut ontology_engine::ir::Provenance| {
+        p.doc.file = Some(rel.to_string());
+    };
+    for e in &mut ir.entities {
+        e.provenance.iter_mut().for_each(set);
+    }
+    for r in &mut ir.relations {
+        r.provenance.iter_mut().for_each(set);
+    }
+    for h in &mut ir.held {
+        if let Some(p) = h.provenance.as_mut() {
+            set(p);
+        }
+    }
+    for ps in &mut ir.passages {
+        if !ps.locator.starts_with(rel) {
+            ps.locator = format!("{rel}, {}", ps.locator);
+        }
+    }
+}
+
+/// Folder input with `--merge`: extracts every supported file, links shared entities
+/// across files (by name, alias, email, DOI, UID or schema keys), and serializes one
+/// unified ontology in the requested `-f` output format.
+async fn extract_dir_merged(
+    engine: &Arc<OntologyEngine>,
+    args: &ExtractArgs,
+    mut options: ExtractionOptions,
+) -> AnyResult<ExitCode> {
+    let target_format = options.output_format;
+    let base_iri = options.base_iri.clone();
+    let known_entities = options.known_entities.clone();
+    let source_tags = options.source_tags.clone();
+    let schema_warnings = options.schema_warnings.clone();
+    options.output_format = OutputFormat::PropertyGraph;
+
+    let files = cli::walk_inputs(&args.file)?;
+    let (mut ok, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut irs: Vec<ontology_engine::ir::OntologyIR> = Vec::new();
+    let mut reuse_schema =
+        options.schema_mode == SchemaMode::Auto && options.ontology_schema.is_none();
+
+    for (path, ct) in files {
+        let rel = path
+            .strip_prefix(&args.file)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Some(ct) = ct else {
+            warn!(file = %rel, "skipped: unsupported file type");
+            skipped += 1;
+            continue;
+        };
+        let content_type = args.content_type.clone().unwrap_or_else(|| ct.to_string());
+        let res = match std::fs::read(&path) {
+            Err(e) => Err(format!("cannot read {rel}: {e}")),
+            Ok(data) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                extract_one(
+                    engine,
+                    &data,
+                    name,
+                    Some(content_type),
+                    options.clone(),
+                    args,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+        };
+        match res {
+            Ok(json) => {
+                if reuse_schema {
+                    if let Some(s) = schema_of(&json) {
+                        info!(file = %rel, entity_types = s.entity_types.len(), relation_types = s.relation_types.len(), "schema of the first file reused for the rest of the folder");
+                        options.ontology_schema = Some(s);
+                        reuse_schema = false;
+                    }
+                }
+                match serde_json::from_value::<ontology_engine::ir::OntologyIR>(json) {
+                    Ok(mut ir) => {
+                        ok += 1;
+                        stamp_relative_file(&mut ir, &rel);
+                        irs.push(ir);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        warn!(file = %rel, error = %e, "file result could not be parsed as IR");
+                        warnings.push(format!("{rel}: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                warn!(file = %rel, error = %e, "file failed");
+                warnings.push(format!("{rel}: not extracted ({e})"));
+            }
+        }
+    }
+
+    let Some(mut merged) = ontology_engine::ir::merge_parts(irs) else {
+        return Err(format!(
+            "could not extract any file in {} ({failed} failed, {skipped} skipped)",
+            args.file.display()
+        )
+        .into());
+    };
+    if !warnings.is_empty() {
+        merged.meta.partial = true;
+        merged.meta.warnings.extend(warnings);
+    }
+    if args.title.is_none() {
+        if let Some(dir_name) = args.file.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            if !dir_name.is_empty() {
+                merged.source.title = dir_name;
+            }
+        }
+    }
+    if !known_entities.is_empty() {
+        ontology_engine::ir::known::apply_known_entities(&mut merged, &known_entities);
+    }
+    ontology_engine::ir::resolve_held_ends(&mut merged);
+    ontology_engine::schema::vocab::link_iris(&mut merged.schema);
+    for w in &schema_warnings {
+        if !merged.meta.warnings.contains(w) {
+            merged.meta.warnings.push(w.clone());
+        }
+    }
+    if !source_tags.is_empty() {
+        merged.meta.source_tags = source_tags.clone();
+        merged.source.tags = source_tags;
+    }
+
+    let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with(
+        merged,
+        target_format,
+        base_iri.as_deref(),
+    );
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    write_json(args, &json)?;
+    info!(
+        folder = %args.file.display(),
+        ok,
+        failed,
+        skipped,
+        format = target_format.as_str(),
+        "merged folder extract finished"
+    );
+    Ok(exit_for(&[json]))
 }
 
 /// The schema an output used (property graph and JSON-LD both carry it), when valid.

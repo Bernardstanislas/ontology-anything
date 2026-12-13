@@ -839,6 +839,10 @@ impl Brace<'_> {
                 (Lang::Go, Some(kw)) => self.go(i, kw),
                 (Lang::Java, Some(kw)) => self.java(i, kw),
                 (Lang::JavaScript | Lang::TypeScript, Some(kw)) => self.js(i, kw),
+                (Lang::C | Lang::Cpp, Some(kw)) => self.c_cpp(i, kw),
+                (Lang::CSharp, Some(kw)) => self.csharp(i, kw),
+                (Lang::Kotlin, Some(kw)) => self.kotlin(i, kw),
+                (Lang::Swift, Some(kw)) => self.swift(i, kw),
                 (Lang::Python, _) => None,
             };
             if let Some(j) = consumed {
@@ -1106,6 +1110,291 @@ impl Brace<'_> {
                 Some(i + 2)
             }
             _ => self.member(i),
+        }
+    }
+
+    /// Colon-separated base types (`: public Base, Iface` or `: Base, Proto`) up to `{`.
+    fn colon_heritage(&mut self, mut j: usize, class: &str, line: u32) {
+        let t = self.t;
+        while j < t.len() && !t[j].is('{') && !t[j].is(';') {
+            if t[j].is('<') || t[j].is('(') {
+                j = skip_group(t, j);
+                continue;
+            }
+            if t[j].is(':') && !t.get(j + 1).is_some_and(|x| x.is(':')) {
+                j += 1;
+                while j < t.len() && !t[j].is('{') && !t[j].is(';') {
+                    if t[j].is('<') || t[j].is('(') {
+                        j = skip_group(t, j);
+                        continue;
+                    }
+                    if let Some(id) = t[j].id() {
+                        if matches!(
+                            id,
+                            "public" | "private" | "protected" | "virtual" | "where"
+                        ) {
+                            if id == "where" {
+                                break;
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        let (name, k) = dotted(t, j, true);
+                        let parent = name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&name)
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&name)
+                            .to_string();
+                        if !parent.is_empty() {
+                            self.p.inherits.push(Inherit {
+                                class: class.to_string(),
+                                parent,
+                                rel: "EXTENDS",
+                                line,
+                            });
+                        }
+                        j = k;
+                        continue;
+                    }
+                    j += 1;
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    fn c_cpp(&mut self, i: usize, kw: &str) -> Option<usize> {
+        let t = self.t;
+        let line = t[i].line;
+        // `#include "foo.h"` or `#include <stdio.h>`
+        if kw == "include" && i > 0 && t[i - 1].is('#') {
+            if let Some(Tok::Str(s)) = t.get(i + 1).map(|x| &x.tok) {
+                let target = s.clone();
+                self.import(target, Vec::new(), Vec::new(), line);
+                return Some(i + 2);
+            }
+            if t.get(i + 1).is_some_and(|x| x.is('<')) {
+                let mut j = i + 2;
+                let mut hdr = String::new();
+                while j < t.len() && !t[j].is('>') && t[j].line == line {
+                    match &t[j].tok {
+                        Tok::Id(s) => hdr.push_str(s),
+                        Tok::P(c) => hdr.push(*c),
+                        Tok::Str(s) => hdr.push_str(s),
+                    }
+                    j += 1;
+                }
+                if !hdr.is_empty() {
+                    self.import(hdr, Vec::new(), Vec::new(), line);
+                }
+                return Some(j + 1);
+            }
+            return Some(i + 1);
+        }
+        match kw {
+            "class" | "struct" | "enum" => {
+                let mut j = i + 1;
+                if kw == "enum" && t.get(j).is_some_and(|x| x.is_id("class")) {
+                    j += 1;
+                }
+                let name = t.get(j).and_then(T::id)?.to_string();
+                // Ignore forward declarations (`class Foo;`) or variable declarations (`struct Foo x;`).
+                let mut k = j + 1;
+                while k < t.len() && k < j + 24 && !t[k].is('{') && !t[k].is(';') {
+                    k += 1;
+                }
+                if !t.get(k).is_some_and(|x| x.is('{')) {
+                    return None;
+                }
+                let sub = match kw {
+                    "struct" => "struct",
+                    "enum" => "enum",
+                    _ => "class",
+                };
+                let local = self.class(j, &name, sub, line);
+                self.colon_heritage(j + 1, &local, line);
+                Some(j + 1)
+            }
+            _ => {
+                // C/C++ free function or out-of-line method (`Class::method(...) {`) or in-class method.
+                if let Some(m) = self.member(i) {
+                    return Some(m);
+                }
+                if self.class_body().is_some() || CALL_KEYWORDS.contains(&kw) {
+                    return None;
+                }
+                if i > 0 && t[i - 1].is('#') {
+                    return None;
+                }
+                // Check for `Class::method(` or `func(` at top/namespace level (not inside another function).
+                let inside_func = self
+                    .stack
+                    .iter()
+                    .any(|f| matches!(f.scope, Scope::Func { .. }));
+                if inside_func || !t.get(i + 1).is_some_and(|x| x.is('(')) {
+                    return None;
+                }
+                let end = skip_group(t, i + 1);
+                let mut k = end;
+                while k < t.len() && k < end + 20 {
+                    if t[k].is('{') {
+                        break;
+                    }
+                    if t[k].is(';') || t[k].is('=') || t[k].is('}') || t[k].is(',') {
+                        return None;
+                    }
+                    k += 1;
+                }
+                if !t.get(k).is_some_and(|x| x.is('{')) {
+                    return None;
+                }
+                let owner = if i >= 3
+                    && t[i - 1].is(':')
+                    && t[i - 2].is(':')
+                    && t[i - 3].id().is_some()
+                {
+                    let cls = t[i - 3].id().unwrap().to_string();
+                    Some((cls, None))
+                } else {
+                    None
+                };
+                self.func(i, kw, line, owner);
+                Some(i + 1)
+            }
+        }
+    }
+
+    fn csharp(&mut self, i: usize, kw: &str) -> Option<usize> {
+        let t = self.t;
+        let line = t[i].line;
+        match kw {
+            "namespace" if self.depth == 0 => {
+                let (ns, k) = dotted(t, i + 1, false);
+                self.p.package = Some(ns);
+                Some(k)
+            }
+            "using" if self.depth == 0 => {
+                let mut j = i + 1;
+                if t.get(j).is_some_and(|x| x.is_id("static")) {
+                    j += 1;
+                }
+                let (path, k) = dotted(t, j, false);
+                if !path.is_empty() {
+                    self.import(path, Vec::new(), Vec::new(), line);
+                }
+                Some(k)
+            }
+            "class" | "interface" | "struct" | "record" | "enum" => {
+                let name = t.get(i + 1).and_then(T::id)?.to_string();
+                let sub = match kw {
+                    "interface" => "interface",
+                    "struct" => "struct",
+                    "enum" => "enum",
+                    _ => "class",
+                };
+                let local = self.class(i + 1, &name, sub, line);
+                self.colon_heritage(i + 2, &local, line);
+                Some(i + 2)
+            }
+            _ => self.member(i),
+        }
+    }
+
+    fn kotlin(&mut self, i: usize, kw: &str) -> Option<usize> {
+        let t = self.t;
+        let line = t[i].line;
+        match kw {
+            "package" if self.depth == 0 => {
+                let (pkg, k) = dotted(t, i + 1, false);
+                self.p.package = Some(pkg);
+                Some(k)
+            }
+            "import" if self.depth == 0 => {
+                let (path, k) = dotted(t, i + 1, false);
+                if let Some((pkg, last)) = path.rsplit_once('.') {
+                    let alias = if t.get(k).is_some_and(|x| x.is_id("as")) {
+                        t.get(k + 1).and_then(T::id).unwrap_or(last)
+                    } else {
+                        last
+                    };
+                    self.import(
+                        pkg.to_string(),
+                        Vec::new(),
+                        vec![(last.to_string(), alias.to_string())],
+                        line,
+                    );
+                } else if !path.is_empty() {
+                    self.import(path, Vec::new(), Vec::new(), line);
+                }
+                Some(k)
+            }
+            "class" | "interface" | "object" => {
+                let name = t.get(i + 1).and_then(T::id)?.to_string();
+                let sub = if kw == "interface" { "interface" } else { "class" };
+                let local = self.class(i + 1, &name, sub, line);
+                self.colon_heritage(i + 2, &local, line);
+                Some(i + 2)
+            }
+            "fun" => {
+                let mut j = i + 1;
+                if t.get(j).is_some_and(|x| x.is('<')) {
+                    j = skip_group(t, j);
+                }
+                let first = t.get(j).and_then(T::id)?.to_string();
+                // Extension function `fun Receiver.name(...)`
+                let (name_idx, name, owner) =
+                    if t.get(j + 1).is_some_and(|x| x.is('.')) && t.get(j + 2).and_then(T::id).is_some()
+                    {
+                        let n = t[j + 2].id().unwrap().to_string();
+                        (j + 2, n, Some((first, None)))
+                    } else {
+                        (j, first, self.class_body().map(|c| (c, None)))
+                    };
+                self.func(name_idx, &name, line, owner);
+                Some(name_idx + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn swift(&mut self, i: usize, kw: &str) -> Option<usize> {
+        let t = self.t;
+        let line = t[i].line;
+        match kw {
+            "import" if self.depth == 0 => {
+                let (path, k) = dotted(t, i + 1, false);
+                if !path.is_empty() {
+                    self.import(path, Vec::new(), Vec::new(), line);
+                }
+                Some(k)
+            }
+            "class" | "struct" | "protocol" | "enum" | "actor" | "extension" => {
+                let name = t.get(i + 1).and_then(T::id)?.to_string();
+                if kw == "extension" {
+                    self.pending = Some(Scope::Class(name));
+                    return Some(i + 2);
+                }
+                let sub = match kw {
+                    "protocol" => "interface",
+                    "struct" => "struct",
+                    "enum" => "enum",
+                    _ => "class",
+                };
+                let local = self.class(i + 1, &name, sub, line);
+                self.colon_heritage(i + 2, &local, line);
+                Some(i + 2)
+            }
+            "func" => {
+                let name = t.get(i + 1).and_then(T::id)?.to_string();
+                let owner = self.class_body().map(|c| (c, None));
+                self.func(i + 1, &name, line, owner);
+                Some(i + 2)
+            }
+            _ => None,
         }
     }
 
@@ -1379,7 +1668,7 @@ fn arrow_body_brace(t: &[T], j: usize) -> bool {
 /// package for Go and Java, else the path without its extension.
 fn module_name(file: Option<&str>, lang: Lang, package: Option<&str>) -> String {
     if let Some(p) = package.filter(|p| !p.is_empty()) {
-        if matches!(lang, Lang::Go | Lang::Java) {
+        if matches!(lang, Lang::Go | Lang::Java | Lang::CSharp | Lang::Kotlin) {
             return p.to_string();
         }
     }
@@ -1626,7 +1915,15 @@ fn resolve_call(
             if let Some(cl) = &c.class {
                 if matches!(
                     lang,
-                    Lang::Java | Lang::Go | Lang::JavaScript | Lang::TypeScript
+                    Lang::Java
+                        | Lang::Go
+                        | Lang::JavaScript
+                        | Lang::TypeScript
+                        | Lang::CSharp
+                        | Lang::Kotlin
+                        | Lang::Swift
+                        | Lang::C
+                        | Lang::Cpp
                 ) {
                     if let Some(t) = local("Method", &format!("{cl}.{}", c.name)) {
                         return Some(t);

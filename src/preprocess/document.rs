@@ -53,13 +53,17 @@ impl TextPart {
     }
 
     pub(crate) fn push(&mut self, body: &str, loc: DocLocator) {
+        self.push_with_sep(body, loc, self.sep);
+    }
+
+    pub(crate) fn push_with_sep(&mut self, body: &str, loc: DocLocator, sep: &str) {
         let body = body.trim();
         if body.is_empty() {
             return;
         }
         if !self.text.is_empty() {
-            self.text.push_str(self.sep);
-            self.chars += self.sep.chars().count();
+            self.text.push_str(sep);
+            self.chars += sep.chars().count();
         }
         let start = self.chars;
         self.text.push_str(body);
@@ -87,6 +91,55 @@ impl TextPart {
     }
 }
 
+/// Formats a run of pipe-delimited single-row table segments (`a | b`, as emitted by
+/// DOCX, HWP and HWPX) into a Markdown table while keeping each row's own `DocLocator`.
+fn push_table_run(part: &mut TextPart, run: &mut Vec<(String, DocLocator)>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() == 1 {
+        let (text, loc) = run.remove(0);
+        part.push(&text, loc);
+        return;
+    }
+    let parsed: Vec<(Vec<String>, DocLocator)> = run
+        .drain(..)
+        .map(|(text, loc)| {
+            let cells = text
+                .split(" | ")
+                .map(|c| c.trim().replace('|', "/").replace('\n', " "))
+                .collect();
+            (cells, loc)
+        })
+        .collect();
+    let width = parsed
+        .iter()
+        .map(|(cells, _)| cells.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let fmt_row = |cells: &[String]| {
+        let mut s = String::from("|");
+        for i in 0..width {
+            let c = cells.get(i).map(String::as_str).unwrap_or("");
+            s.push(' ');
+            s.push_str(c);
+            s.push_str(" |");
+        }
+        s
+    };
+    let sep_line = format!("|{}", " --- |".repeat(width));
+    for (idx, (cells, loc)) in parsed.into_iter().enumerate() {
+        let line = fmt_row(&cells);
+        if idx == 0 {
+            part.push(&line, loc.clone());
+            part.push_with_sep(&sep_line, loc, "\n");
+        } else {
+            part.push_with_sep(&line, loc, "\n");
+        }
+    }
+}
+
 pub fn preprocess_document(
     data: &[u8],
     format: oa_convert::Format,
@@ -99,14 +152,27 @@ pub fn preprocess_document(
         warn!(format = ext, "{w}");
     }
 
-    // XLSX: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
+    // XLSX / ODS: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
     let mut texts: Vec<(Option<String>, TextPart)> = Vec::new();
     let mut images: Vec<(DocLocator, String, Vec<u8>)> = Vec::new();
+    let mut pending_table: Vec<(String, DocLocator)> = Vec::new();
+    let mut pending_table_idx: Option<usize> = None;
+
+    let flush_pending = |texts: &mut [(Option<String>, TextPart)],
+                         pending: &mut Vec<(String, DocLocator)>,
+                         idx: &mut Option<usize>| {
+        if let Some(i) = idx.take() {
+            push_table_run(&mut texts[i].1, pending);
+        }
+        pending.clear();
+    };
+
+    let is_sheet_format = matches!(format, oa_convert::Format::Xlsx | oa_convert::Format::Ods);
     for seg in doc.segments {
         let loc = to_doc(&seg.locator);
         match seg.content {
             oa_convert::Content::Text { text } => {
-                let key = if format == oa_convert::Format::Xlsx {
+                let key = if is_sheet_format {
                     seg.locator.sheet.clone()
                 } else {
                     None
@@ -123,11 +189,29 @@ pub fn preprocess_document(
                         texts.len() - 1
                     }
                 };
-                texts[idx].1.push(&text, loc);
+                let is_single_pipe_row = !is_sheet_format
+                    && seg.role == oa_convert::Role::Table
+                    && !text.contains('\n')
+                    && !text.trim_start().starts_with('|')
+                    && text.contains(" | ");
+                if is_single_pipe_row {
+                    if pending_table_idx.is_some_and(|pi| pi != idx) {
+                        flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
+                    }
+                    pending_table_idx = Some(idx);
+                    pending_table.push((text, loc));
+                } else {
+                    flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
+                    texts[idx].1.push(&text, loc);
+                }
             }
-            oa_convert::Content::Image { mime, data } => images.push((loc, mime, data)),
+            oa_convert::Content::Image { mime, data } => {
+                flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
+                images.push((loc, mime, data));
+            }
         }
     }
+    flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
 
     let mut parts = Vec::with_capacity(texts.len() + 1);
     for (_, t) in texts {

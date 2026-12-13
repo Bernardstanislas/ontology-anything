@@ -14,6 +14,30 @@ use crate::preprocess::document::{to_doc, TextPart};
 use crate::preprocess::{LocatedInput, Prebuilt, PreprocessedInput};
 
 pub const ZIP_MIME: &str = "application/zip";
+pub const TAR_MIME: &str = "application/x-tar";
+pub const TAR_GZ_MIME: &str = "application/gzip";
+pub const SQLITE_MIME: &str = oa_convert::sqlite::SQLITE_MIME;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+impl ArchiveKind {
+    fn label(self) -> &'static str {
+        match self {
+            ArchiveKind::Zip => "zip",
+            ArchiveKind::Tar => "tar",
+            ArchiveKind::TarGz => "tar.gz",
+        }
+    }
+}
+
+pub fn is_archive_mime(mime: &str) -> bool {
+    matches!(mime, ZIP_MIME | TAR_MIME | TAR_GZ_MIME)
+}
 
 /// Where the reader is in a tree of nested archives, and what is left of its limits.
 pub struct Walk {
@@ -42,37 +66,72 @@ impl Default for Walk {
     }
 }
 
-/// Reads a ZIP archive under the default limits; see [`preprocess_zip`].
+/// Reads a ZIP archive under the default limits; see [`preprocess_archive`].
 pub fn preprocess_zip_with(
     data: &[u8],
     limits: oa_convert::archive::ZipLimits,
     cfg: &PreprocessingConfig,
 ) -> Result<Vec<LocatedInput>> {
     let mut walk = Walk::with_limits(limits);
-    preprocess_zip(data, None, cfg, &mut walk)
+    preprocess_archive(data, ArchiveKind::Zip, None, cfg, &mut walk)
 }
 
-/// Each file of the archive, read as if uploaded alone; its parts name the file. Files
-/// that cannot be read are skipped with a warning on the first part.
-pub fn preprocess_zip(
+/// Reads a SQLite 3 database directly into prebuilt entities and foreign-key relations.
+pub fn preprocess_sqlite(data: &[u8], file: Option<&str>) -> Result<Vec<LocatedInput>> {
+    let file = file.filter(|f| !f.is_empty());
+    let g = oa_convert::sqlite::extract(data, file)
+        .map_err(|e| EngineError::InvalidMedia(format!("cannot read sqlite: {e}")))?;
+    let prebuilt = prebuilt_from(&g);
+    info!(
+        file = file.unwrap_or(""),
+        entities = prebuilt.entities.len(),
+        relations = prebuilt.relations.len(),
+        "sqlite database read without a model"
+    );
+    let mut part = LocatedInput::new(
+        PreprocessedInput {
+            modality: Modality::Text,
+            detected_mime: SQLITE_MIME.to_string(),
+            duration_ms: None,
+            chunks: Vec::new(),
+        },
+        None,
+    );
+    part.prebuilt = Some(prebuilt);
+    part.warnings = g.warnings;
+    Ok(vec![part])
+}
+
+/// Each file of a ZIP, TAR or TAR.GZ archive, read as if uploaded alone; its parts name
+/// the file. Files that cannot be read are skipped with a warning on the first part.
+pub fn preprocess_archive(
     data: &[u8],
+    kind: ArchiveKind,
     file: Option<&str>,
     cfg: &PreprocessingConfig,
     walk: &mut Walk,
 ) -> Result<Vec<LocatedInput>> {
+    let label = kind.label();
     if walk.depth >= walk.limits.max_depth {
         warn!(
+            archive = label,
             depth = walk.depth,
             file = file.unwrap_or(""),
-            "zip refused: nested too deep"
+            "archive refused: nested too deep"
         );
         return Err(EngineError::InvalidMedia(format!(
             "archive nested deeper than {} levels",
             walk.limits.max_depth
         )));
     }
-    let unpacked = oa_convert::archive::unpack(data, &walk.limits, &mut walk.budget)
-        .map_err(|e| EngineError::InvalidMedia(format!("cannot read zip: {e}")))?;
+    let unpacked = match kind {
+        ArchiveKind::Zip => oa_convert::archive::unpack(data, &walk.limits, &mut walk.budget),
+        ArchiveKind::Tar => oa_convert::archive::unpack_tar(data, &walk.limits, &mut walk.budget),
+        ArchiveKind::TarGz => {
+            oa_convert::archive::unpack_tar_gz(data, &walk.limits, &mut walk.budget)
+        }
+    }
+    .map_err(|e| EngineError::InvalidMedia(format!("cannot read {label}: {e}")))?;
     let mut warnings = unpacked.skipped;
     let mut parts: Vec<LocatedInput> = Vec::new();
     walk.depth += 1;
@@ -94,23 +153,24 @@ pub fn preprocess_zip(
                 }
             }
             Err(e) => {
-                warn!(entry = %path, error = %e, "zip entry skipped");
-                warnings.push(format!("zip entry {path} skipped: {e}"));
+                warn!(archive = label, entry = %path, error = %e, "archive entry skipped");
+                warnings.push(format!("{label} entry {path} skipped: {e}"));
             }
         }
     }
     walk.depth -= 1;
     info!(
+        archive = label,
         file = file.unwrap_or(""),
         parts = parts.len(),
         warnings = warnings.len(),
         depth = walk.depth,
-        "zip archive preprocessed"
+        "archive preprocessed"
     );
     if parts.is_empty() {
         let why = warnings.first().cloned().unwrap_or_default();
         return Err(EngineError::InvalidMedia(format!(
-            "zip has no readable files{}",
+            "{label} has no readable files{}",
             if why.is_empty() {
                 String::new()
             } else {
@@ -125,6 +185,15 @@ pub fn preprocess_zip(
         p.title = None;
     }
     Ok(parts)
+}
+
+pub fn preprocess_zip(
+    data: &[u8],
+    file: Option<&str>,
+    cfg: &PreprocessingConfig,
+    walk: &mut Walk,
+) -> Result<Vec<LocatedInput>> {
+    preprocess_archive(data, ArchiveKind::Zip, file, cfg, walk)
 }
 
 /// A structured input: one part holding its facts, plus a text part for its prose
