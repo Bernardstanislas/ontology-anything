@@ -706,3 +706,213 @@ fn store_loss_warnings_name_each_kind_with_its_count() {
         warnings(&out)
     );
 }
+
+#[test]
+fn auto_ontology_mcp_includes_held_facts_and_temporal_fields() {
+    use ontology_engine::ir::{
+        Entity, ExtractionMeta, HeldEnds, HeldFact, HeldReason, Modality, OntologyIR,
+        ProposedExtensions, Provenance, Relation, SourceMetadata,
+    };
+    use std::collections::BTreeMap;
+
+    let schema: OntologySchema = serde_yaml::from_str(
+        r#"
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string, required: true }
+      valid_from: { type: string }
+      valid_until: { type: string }
+    keys: [name]
+  - name: Company
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+relation_types:
+  - { name: CEO_OF, source: Person, target: Company }
+"#,
+    )
+    .unwrap();
+
+    let mut person_props = BTreeMap::new();
+    person_props.insert("name".into(), json!("Alice Park"));
+    person_props.insert("valid_from".into(), json!("2020-01-01"));
+    person_props.insert("valid_until".into(), json!("2024-12-31"));
+
+    let mut company_props = BTreeMap::new();
+    company_props.insert("name".into(), json!("Acme Corp"));
+
+    let mut rel_props = BTreeMap::new();
+    rel_props.insert("valid_from".into(), json!("2020-01-01"));
+    rel_props.insert("valid_until".into(), json!("2024-12-31"));
+
+    let mut conflict_prov = Provenance::empty(Modality::Text);
+    conflict_prov.evidence = Some("Bob Lee was named CEO of Acme Corp in 2021.".into());
+    conflict_prov.verified = Some(true);
+
+    let mut violation_prov = Provenance::empty(Modality::Text);
+    violation_prov.evidence = Some("Unknown contractor founded Acme Corp.".into());
+    violation_prov.verified = Some(false);
+
+    let ir = OntologyIR {
+        meta: ExtractionMeta {
+            input_modality: Modality::Text,
+            schema_mode: ontology_engine::schema::SchemaMode::Strict,
+            extraction_strategy: "schema_driven".into(),
+            cache_hit: false,
+            provider: "offline".into(),
+            model_used: "none".into(),
+            elapsed_ms: 1,
+            cost_usd: None,
+            tokens_in: None,
+            tokens_out: None,
+            ai_calls: None,
+            route: Some("deterministic".into()),
+            warnings: vec![],
+            partial: false,
+            source_blake3: None,
+            source_tags: BTreeMap::new(),
+            verifier: Some("exact".into()),
+        },
+        schema,
+        entities: vec![
+            Entity {
+                lineage: None,
+                id: "person_1".into(),
+                entity_type: "Person".into(),
+                properties: person_props,
+                aliases: vec![],
+                provenance: vec![],
+                confidence: Some(1.0),
+            },
+            Entity {
+                lineage: None,
+                id: "company_1".into(),
+                entity_type: "Company".into(),
+                properties: company_props,
+                aliases: vec![],
+                provenance: vec![],
+                confidence: Some(1.0),
+            },
+        ],
+        relations: vec![Relation {
+            lineage: None,
+            id: "rel_1".into(),
+            relation_type: "CEO_OF".into(),
+            source_id: "person_1".into(),
+            target_id: "company_1".into(),
+            properties: rel_props,
+            provenance: vec![],
+            confidence: Some(1.0),
+        }],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Leadership memo".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![
+            HeldFact {
+                kind: "relation".into(),
+                fact_type: "CEO_OF".into(),
+                name: "Bob Lee -> Acme Corp".into(),
+                reason: HeldReason::Conflict,
+                confidence: Some(0.9),
+                provenance: Some(conflict_prov),
+                detail: Some(json!({"candidates": ["Alice Park", "Bob Lee"]})),
+                ends: HeldEnds {
+                    source_id: None,
+                    target_id: Some("company_1".into()),
+                    source_type: Some("Person".into()),
+                    target_type: Some("Company".into()),
+                    source_name: Some("Bob Lee".into()),
+                    target_name: Some("Acme Corp".into()),
+                },
+            },
+            HeldFact {
+                kind: "relation".into(),
+                fact_type: "FOUNDED".into(),
+                name: "Unknown Contractor -> Acme Corp".into(),
+                reason: HeldReason::SchemaViolation,
+                confidence: Some(0.7),
+                provenance: Some(violation_prov),
+                detail: None,
+                ends: HeldEnds {
+                    source_id: None,
+                    target_id: Some("company_1".into()),
+                    source_type: Some("Person".into()),
+                    target_type: Some("Company".into()),
+                    source_name: Some("Unknown Contractor".into()),
+                    target_name: Some("Acme Corp".into()),
+                },
+            },
+        ],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    // Existing contract fields remain intact and valid against the tool JSON schemas.
+    for key in [
+        "meta", "source", "entities", "records", "concepts", "passages", "glossary", "held",
+    ] {
+        assert!(out.get(key).is_some(), "missing top-level key `{key}`");
+    }
+    check_contract(&out, "held and temporal");
+
+    // Records preserve valid_from / valid_until.
+    let person_rec = out["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["entity"] == "Person")
+        .unwrap()["records"][0]
+        .clone();
+    assert_eq!(person_rec["valid_from"], "2020-01-01");
+    assert_eq!(person_rec["valid_until"], "2024-12-31");
+
+    // Concept relations preserve valid_from / valid_until.
+    let alice = out["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Alice Park")
+        .unwrap();
+    let ceo_rel = &alice["relations"][0];
+    assert_eq!(ceo_rel["relation"], "ceo_of");
+    assert_eq!(ceo_rel["target"], "Acme Corp");
+    assert_eq!(ceo_rel["valid_from"], "2020-01-01");
+    assert_eq!(ceo_rel["valid_until"], "2024-12-31");
+
+    // Top-level held array carries conflict and schema_violation facts with all required fields.
+    let held = out["held"].as_array().unwrap();
+    assert_eq!(held.len(), 2);
+
+    let conflict = &held[0];
+    assert_eq!(conflict["kind"], "relation");
+    assert_eq!(conflict["type"], "CEO_OF");
+    assert_eq!(conflict["name"], "Bob Lee -> Acme Corp");
+    assert_eq!(conflict["reason"], "conflict");
+    assert_eq!(
+        conflict["quote"],
+        "Bob Lee was named CEO of Acme Corp in 2021."
+    );
+    assert_eq!(conflict["source_name"], "Bob Lee");
+    assert_eq!(conflict["target_name"], "Acme Corp");
+    assert_eq!(conflict["source_type"], "Person");
+    assert_eq!(conflict["target_type"], "Company");
+
+    let violation = &held[1];
+    assert_eq!(violation["kind"], "relation");
+    assert_eq!(violation["type"], "FOUNDED");
+    assert_eq!(violation["name"], "Unknown Contractor -> Acme Corp");
+    assert_eq!(violation["reason"], "schema_violation");
+    assert_eq!(
+        violation["quote"],
+        "Unknown contractor founded Acme Corp."
+    );
+    assert_eq!(violation["source_name"], "Unknown Contractor");
+    assert_eq!(violation["target_name"], "Acme Corp");
+    assert_eq!(violation["source_type"], "Person");
+    assert_eq!(violation["target_type"], "Company");
+}

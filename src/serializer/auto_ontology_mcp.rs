@@ -520,6 +520,12 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                     "description": description,
                     "evidence": evidence
                 });
+                if let Some(v) = rel.properties.get("valid_from").filter(|v| !v.is_null()) {
+                    r["valid_from"] = v.clone();
+                }
+                if let Some(v) = rel.properties.get("valid_until").filter(|v| !v.is_null()) {
+                    r["valid_until"] = v.clone();
+                }
                 if !rel.properties.is_empty() {
                     r["properties"] = json!(rel.properties);
                 }
@@ -587,6 +593,69 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         })
         .collect();
 
+    // 5. Held facts (conflicts, schema violations, unverified candidates)
+    let held: Vec<Value> = ir
+        .held
+        .iter()
+        .map(|h| {
+            let quote = h
+                .provenance
+                .as_ref()
+                .and_then(|p| p.evidence.as_deref())
+                .filter(|q| !q.is_empty())
+                .or_else(|| {
+                    h.detail
+                        .as_ref()
+                        .and_then(|d| {
+                            d.get("dropped_evidence")
+                                .or_else(|| d.get("quote"))
+                                .and_then(Value::as_str)
+                        })
+                        .filter(|q| !q.is_empty())
+                });
+            let split_ends = (h.kind == "relation")
+                .then(|| h.name.split_once(" -> "))
+                .flatten();
+            let source_name = h
+                .ends
+                .source_name
+                .as_deref()
+                .or_else(|| split_ends.map(|(s, _)| s.trim()));
+            let target_name = h
+                .ends
+                .target_name
+                .as_deref()
+                .or_else(|| split_ends.map(|(_, t)| t.trim()));
+
+            let mut item = json!({
+                "kind": h.kind,
+                "type": h.fact_type,
+                "name": h.name,
+                "reason": h.reason.as_str(),
+            });
+            let obj = item.as_object_mut().unwrap();
+            if let Some(q) = quote {
+                obj.insert("quote".into(), json!(q));
+            }
+            if let Some(sn) = source_name {
+                obj.insert("source_name".into(), json!(sn));
+            }
+            if let Some(tn) = target_name {
+                obj.insert("target_name".into(), json!(tn));
+            }
+            if let Some(ref st) = h.ends.source_type {
+                obj.insert("source_type".into(), json!(st));
+            }
+            if let Some(ref tt) = h.ends.target_type {
+                obj.insert("target_type".into(), json!(tt));
+            }
+            if let Some(ref d) = h.detail {
+                obj.insert("detail".into(), d.clone());
+            }
+            item
+        })
+        .collect();
+
     let mut meta = serde_json::to_value(&ir.meta).unwrap_or_else(|_| json!({}));
     if let Some(m) = meta.as_object_mut() {
         m.insert("contract".into(), json!(CONTRACT));
@@ -604,6 +673,7 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         records = ir.entities.len(),
         concepts = concepts.len(),
         passages = passages.len(),
+        held = held.len(),
         contract_version = CONTRACT_VERSION,
         "auto_ontology_mcp serialized"
     );
@@ -615,6 +685,7 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         "records": records,
         "concepts": concepts,
         "passages": passages,
-        "glossary": ir.glossary
+        "glossary": ir.glossary,
+        "held": held
     })
 }

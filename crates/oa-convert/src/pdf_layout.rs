@@ -1153,11 +1153,12 @@ fn lay_out(glyphs: Vec<Glyph>, carry: Option<&[(f64, f64)]>) -> (String, Option<
     (out, last_table)
 }
 
-/// Rows at the top of a page that continue the previous page's table without repeating
-/// its header: table-like rows whose every cell starts inside one of that table's columns
-/// and that fill all of them but at most one. They are read as rows of that table
-/// (`C-3003 | Delta Polymers | 92,500 | 2024-09-01`), not as loose columns of words.
-/// Only rows before any other table-like row count.
+/// Rows at the top of a page that continue the previous page's table (with or without
+/// repeating its header): table-like rows whose every cell overlaps or aligns with one of
+/// that table's columns and that fill all of them but at most one. They are read as rows
+/// of that table (`C-3003 | Delta Polymers | 92,500 | 2024-09-01`), not as loose columns
+/// of words. Only rows before any other table-like row count (skipping a 2-cell running
+/// page header at row 0 when the table has more columns).
 fn continuation(frags: Vec<Frag>, slots: &[(f64, f64)]) -> (Vec<Frag>, Option<Block>) {
     let rows = rows(frags);
     let fits = |r: &[Frag]| -> bool {
@@ -1166,20 +1167,34 @@ fn continuation(frags: Vec<Frag>, slots: &[(f64, f64)]) -> (Vec<Frag>, Option<Bl
         }
         let mut hit = vec![false; slots.len()];
         for c in r.iter().flat_map(split_cell) {
+            let tol = 1.2 * c.size;
             let k = slots
                 .iter()
-                .position(|s| c.x0 >= s.0 - 0.5 * c.size && c.x0 <= s.1);
+                .position(|s| c.x0 >= s.0 - 0.5 * c.size && c.x0 <= s.1)
+                .or_else(|| {
+                    let best = nearest_slot(slots, c.x0, c.x1);
+                    let s = slots[best];
+                    let overlaps = c.x1 >= s.0 - tol && c.x0 <= s.1 + tol;
+                    overlaps.then_some(best)
+                });
             match k {
-                Some(k) if !hit[k] => hit[k] = true,
-                _ => return false,
+                Some(k) => hit[k] = true,
+                None => return false,
             }
         }
         let n = hit.iter().filter(|h| **h).count();
         n >= 2 && n + 1 >= slots.len()
     };
-    let Some(i) = rows.iter().position(|r| is_table_row(r)) else {
+    let Some(mut i) = rows.iter().position(|r| is_table_row(r)) else {
         return (rows.into_iter().flatten().collect(), None);
     };
+    // Skip a two-cell running header at the top of the page (e.g. "Report Title | Page 2")
+    // when the continued table has more columns and starts right below it.
+    if i == 0 && !fits(&rows[0]) && rows[0].len() == 2 && slots.len() >= 3 {
+        if let Some(next) = rows.iter().skip(1).position(|r| is_table_row(r)) {
+            i = next + 1;
+        }
+    }
     let mut j = i;
     while j < rows.len() && fits(&rows[j]) {
         if j > i {
