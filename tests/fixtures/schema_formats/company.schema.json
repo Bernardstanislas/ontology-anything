@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "http://example.org/biz",
+  "$defs": {
+    "Party": {
+      "type": "object",
+      "properties": {"name": {"type": "string"}}
+    },
+    "Person": {
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/Party"}],
+      "not": {"$ref": "#/$defs/Company"},
+      "x-key": ["email"],
+      "properties": {
+        "email": {"type": "string"},
+        "worksFor": {"$ref": "#/$defs/Company"}
+      }
+    },
+    "Company": {
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/Party"}],
+      "properties": {
+        "status": {"enum": ["active", "closed"]},
+        "locatedIn": {"$ref": "#/$defs/City"}
+      }
+    },
+    "City": {
+      "type": "object",
+      "properties": {"name": {"type": "string"}}
+    }
+  }
+}

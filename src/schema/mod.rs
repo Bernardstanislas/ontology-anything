@@ -5,8 +5,15 @@ use std::collections::{BTreeMap, HashSet};
 use crate::error::{EngineError, Result};
 
 pub mod aom;
+pub mod jsonld;
+pub mod jsonschema;
+pub mod load;
+pub mod owl;
+pub mod rdfxml;
+pub mod sql;
 pub mod turtle;
 pub mod vocab;
+pub(crate) mod xml;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -237,9 +244,20 @@ where
     let v = Option::<Value>::deserialize(d)?;
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) if aom::looks_like_aom_schema(&v) => aom::schema_from_aom(&v)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        // Schema text in any format, JSON-LD, a JSON Schema or an auto-ontology-mcp
+        // export: read by the same loader as `--schema`.
+        Some(v) if v.is_string() || load::value_format(&v, false) != load::SchemaFormat::Json => {
+            load::schema_from_value(&v, false)
+                .map(|(s, _, f)| {
+                    tracing::info!(
+                        format = f.as_str(),
+                        entity_types = s.entity_types.len(),
+                        "request schema read"
+                    );
+                    Some(s)
+                })
+                .map_err(serde::de::Error::custom)
+        }
         Some(v) => serde_json::from_value(v)
             .map(Some)
             .map_err(serde::de::Error::custom),
@@ -286,16 +304,12 @@ impl ExtractionOptions {
         let mut parsed = parsed;
         if let Some(s) = parsed.ontology_schema.as_mut() {
             s.expand_inheritance();
-            // An auto-ontology-mcp export: say what it held that the schema did not read.
+            // Say what the schema (an export, an OWL file, SQL DDL...) held that it did not read.
             let raw: Option<Value> = serde_json::from_str(t)
                 .ok()
                 .or_else(|| serde_yaml::from_str(t).ok());
-            if let Some(v) = raw
-                .as_ref()
-                .and_then(|r| r.get("ontology_schema"))
-                .filter(|v| aom::looks_like_aom_schema(v))
-            {
-                if let Ok((_, w)) = aom::schema_from_aom_with_warnings(v) {
+            if let Some(v) = raw.as_ref().and_then(|r| r.get("ontology_schema")) {
+                if let Ok((_, w, _)) = load::schema_from_value(v, false) {
                     for w in w {
                         if !parsed.schema_warnings.contains(&w) {
                             parsed.schema_warnings.push(w);

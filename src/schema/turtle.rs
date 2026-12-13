@@ -26,14 +26,14 @@ use tracing::{debug, info};
 
 use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
 
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-const OWL: &str = "http://www.w3.org/2002/07/owl#";
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+pub(crate) const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+pub(crate) const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+pub(crate) const OWL: &str = "http://www.w3.org/2002/07/owl#";
+pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Term {
+pub(crate) enum Term {
     Iri(String),
     Blank(String),
     Literal(String),
@@ -348,14 +348,14 @@ pub fn looks_like_turtle(text: &str) -> bool {
         })
 }
 
-fn local_name(iri: &str) -> String {
+pub(crate) fn local_name(iri: &str) -> String {
     iri.rsplit(['#', '/', ':'])
         .next()
         .unwrap_or(iri)
         .to_string()
 }
 
-fn upper_snake(s: &str) -> String {
+pub(crate) fn upper_snake(s: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
     for c in s.chars() {
@@ -412,6 +412,20 @@ pub fn parse_triples(text: &str) -> Result<Vec<(String, String, String)>, String
         .collect())
 }
 
+/// Every triple of a Turtle (or N-Triples) document as reader terms.
+pub(crate) fn parse_terms(text: &str) -> Result<Vec<Triple>, String> {
+    let mut p = Parser {
+        toks: tokenize(text)?,
+        at: 0,
+        prefixes: HashMap::new(),
+        base: String::new(),
+        triples: Vec::new(),
+        blanks: 0,
+    };
+    p.run()?;
+    Ok(p.triples)
+}
+
 pub fn schema_from_turtle(text: &str) -> Result<OntologySchema, String> {
     schema_from_turtle_with_warnings(text).map(|(s, _)| s)
 }
@@ -451,7 +465,7 @@ const OWL_RESTRICTION_PARTS: &[&str] = &[
     "onDataRange",
 ];
 
-type Triple = (Term, String, Term);
+pub(crate) type Triple = (Term, String, Term);
 
 /// One warning per kind of OWL rule the schema cannot hold: its kind, how many and on
 /// what, such as `owl:disjointWith not read (2): Employee disjointWith Team; ...`.
@@ -565,7 +579,16 @@ pub fn schema_from_turtle_with_warnings(
         blanks: 0,
     };
     p.run()?;
-    let triples = p.triples;
+    schema_from_triples(p.triples, "Turtle")
+}
+
+/// Turns RDF triples (from Turtle, N-Triples, RDF/XML, JSON-LD or an OWL syntax) into a
+/// schema plus one warning per kind of OWL rule it could not read. `format` names the
+/// source in errors and logs.
+pub(crate) fn schema_from_triples(
+    triples: Vec<Triple>,
+    format: &str,
+) -> Result<(OntologySchema, Vec<String>), String> {
     // Triples turned into schema; whatever OWL / SHACL is left is reported as not read.
     let mut read: HashSet<Triple> = HashSet::new();
     let rdf_type = format!("{RDF}type");
@@ -740,8 +763,15 @@ pub fn schema_from_turtle_with_warnings(
         relation_types.push(RelationTypeDef {
             name: upper_snake(&local),
             description: text_of(s),
-            source: domain.map(|d| class_name(&d)).unwrap_or_else(|| "*".into()),
-            target: range.map(|r| class_name(&r)).unwrap_or_else(|| "*".into()),
+            // `owl:Thing`, `rdfs:Resource` or a class outside the file: any type.
+            source: domain
+                .filter(|d| classes.contains(d))
+                .map(|d| class_name(&d))
+                .unwrap_or_else(|| "*".into()),
+            target: range
+                .filter(|r| classes.contains(r))
+                .map(|r| class_name(&r))
+                .unwrap_or_else(|| "*".into()),
             properties: BTreeMap::new(),
             cardinality: kinds
                 .contains(&format!("{OWL}FunctionalProperty"))
@@ -752,6 +782,42 @@ pub fn schema_from_turtle_with_warnings(
             subclass_of: parent.map(|p| upper_snake(&local_name(&p))),
         });
     }
+    // Two vocabularies can name a class or property alike (`org:Organization` and
+    // `foaf:Organization`): the first keeps the name, the others become its `same_as`.
+    let mut seen: Vec<String> = Vec::new();
+    let mut merged: Vec<(String, String)> = Vec::new();
+    entity_types.retain(|e| {
+        if seen.contains(&e.name) {
+            merged.push((e.name.clone(), e.iri.clone().unwrap_or_default()));
+            false
+        } else {
+            seen.push(e.name.clone());
+            true
+        }
+    });
+    for (name, iri) in merged {
+        debug!(class = %name, iri = %iri, "class name taken by another vocabulary; kept as same_as");
+        if let Some(e) = entity_types.iter_mut().find(|e| e.name == name) {
+            if !iri.is_empty() && !e.same_as.contains(&iri) {
+                e.same_as.push(iri);
+            }
+        }
+    }
+    for e in &mut entity_types {
+        if e.subclass_of.as_deref() == Some(e.name.as_str()) {
+            e.subclass_of = None;
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    relation_types.retain(|r| {
+        let fresh = !seen.contains(&r.name);
+        if fresh {
+            seen.push(r.name.clone());
+        } else {
+            debug!(relation = %r.name, iri = ?r.iri, "property name taken by another vocabulary; skipped");
+        }
+        fresh
+    });
     // A sub-property whose parent is not in the file keeps no parent.
     let names: Vec<String> = relation_types.iter().map(|r| r.name.clone()).collect();
     for r in &mut relation_types {
@@ -760,7 +826,9 @@ pub fn schema_from_turtle_with_warnings(
         }
     }
     if entity_types.is_empty() {
-        return Err("the Turtle file declares no owl:Class or rdfs:Class".into());
+        return Err(format!(
+            "the {format} file declares no owl:Class or rdfs:Class"
+        ));
     }
     let mut constraints = Vec::new();
     read_owl_rules(
@@ -779,7 +847,8 @@ pub fn schema_from_turtle_with_warnings(
         constraints = constraints.len(),
         owl_rules_not_read = warnings.len(),
         triples = triples.len(),
-        "schema read from Turtle"
+        format,
+        "schema read from RDF triples"
     );
     // The CLI prints these on stderr and the run keeps them in `meta.warnings`.
     for w in &warnings {
@@ -1084,7 +1153,7 @@ fn read_owl_rules(
     }
 }
 
-fn to_snake(s: &str) -> String {
+pub(crate) fn to_snake(s: &str) -> String {
     upper_snake(s).to_lowercase()
 }
 

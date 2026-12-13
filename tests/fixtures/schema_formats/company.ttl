@@ -1,0 +1,17 @@
+# Reference ontology: the same schema is written in nine formats in this folder.
+@prefix : <http://example.org/biz#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+:Party a owl:Class .
+:Person a owl:Class ; rdfs:subClassOf :Party ; owl:disjointWith :Company ; owl:hasKey ( :email ) .
+:Company a owl:Class ; rdfs:subClassOf :Party .
+:City a owl:Class .
+
+:email a owl:DatatypeProperty ; rdfs:domain :Person ; rdfs:range xsd:string .
+:status a owl:DatatypeProperty ; rdfs:domain :Company ;
+    rdfs:range [ a rdfs:Datatype ; owl:oneOf ( "active" "closed" ) ] .
+
+:worksFor a owl:ObjectProperty , owl:FunctionalProperty ; rdfs:domain :Person ; rdfs:range :Company .
+:locatedIn a owl:ObjectProperty , owl:FunctionalProperty ; rdfs:domain :Company ; rdfs:range :City .

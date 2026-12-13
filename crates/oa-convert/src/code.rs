@@ -1116,23 +1116,71 @@ impl Brace<'_> {
     /// Colon-separated base types (`: public Base, Iface` or `: Base, Proto`) up to `{`.
     fn colon_heritage(&mut self, mut j: usize, class: &str, line: u32) {
         let t = self.t;
-        while j < t.len() && !t[j].is('{') && !t[j].is(';') {
+        // A declaration that ends without `{` or `;` (Kotlin `class User(val n: String)`,
+        // Swift `struct Point`) must not borrow the next line's `: Parent`: the search
+        // stops at a line that starts another declaration.
+        let next_decl = |k: usize| {
+            t[k].first
+                && (t[k].is('@')
+                    || t[k].id().is_some_and(|id| {
+                        matches!(
+                            id,
+                            "class"
+                                | "interface"
+                                | "object"
+                                | "struct"
+                                | "enum"
+                                | "record"
+                                | "protocol"
+                                | "extension"
+                                | "actor"
+                                | "fun"
+                                | "func"
+                                | "val"
+                                | "var"
+                                | "let"
+                                | "data"
+                                | "sealed"
+                                | "abstract"
+                                | "open"
+                                | "final"
+                                | "internal"
+                                | "typealias"
+                                | "import"
+                                | "package"
+                                | "namespace"
+                                | "using"
+                                | "annotation"
+                                | "inline"
+                                | "value"
+                                | "companion"
+                                | "override"
+                                | "static"
+                                | "public"
+                                | "private"
+                                | "protected"
+                                | "fileprivate"
+                                | "template"
+                                | "typedef"
+                                | "void"
+                                | "def"
+                        )
+                    }))
+        };
+        while j < t.len() && !t[j].is('{') && !t[j].is(';') && !next_decl(j) {
             if t[j].is('<') || t[j].is('(') {
                 j = skip_group(t, j);
                 continue;
             }
             if t[j].is(':') && !t.get(j + 1).is_some_and(|x| x.is(':')) {
                 j += 1;
-                while j < t.len() && !t[j].is('{') && !t[j].is(';') {
+                while j < t.len() && !t[j].is('{') && !t[j].is(';') && !next_decl(j) {
                     if t[j].is('<') || t[j].is('(') {
                         j = skip_group(t, j);
                         continue;
                     }
                     if let Some(id) = t[j].id() {
-                        if matches!(
-                            id,
-                            "public" | "private" | "protected" | "virtual" | "where"
-                        ) {
+                        if matches!(id, "public" | "private" | "protected" | "virtual" | "where") {
                             if id == "where" {
                                 break;
                             }
@@ -1252,16 +1300,13 @@ impl Brace<'_> {
                 if !t.get(k).is_some_and(|x| x.is('{')) {
                     return None;
                 }
-                let owner = if i >= 3
-                    && t[i - 1].is(':')
-                    && t[i - 2].is(':')
-                    && t[i - 3].id().is_some()
-                {
-                    let cls = t[i - 3].id().unwrap().to_string();
-                    Some((cls, None))
-                } else {
-                    None
-                };
+                let owner =
+                    if i >= 3 && t[i - 1].is(':') && t[i - 2].is(':') && t[i - 3].id().is_some() {
+                        let cls = t[i - 3].id().unwrap().to_string();
+                        Some((cls, None))
+                    } else {
+                        None
+                    };
                 self.func(i, kw, line, owner);
                 Some(i + 1)
             }
@@ -1334,7 +1379,11 @@ impl Brace<'_> {
             }
             "class" | "interface" | "object" => {
                 let name = t.get(i + 1).and_then(T::id)?.to_string();
-                let sub = if kw == "interface" { "interface" } else { "class" };
+                let sub = if kw == "interface" {
+                    "interface"
+                } else {
+                    "class"
+                };
                 let local = self.class(i + 1, &name, sub, line);
                 self.colon_heritage(i + 2, &local, line);
                 Some(i + 2)
@@ -1346,14 +1395,14 @@ impl Brace<'_> {
                 }
                 let first = t.get(j).and_then(T::id)?.to_string();
                 // Extension function `fun Receiver.name(...)`
-                let (name_idx, name, owner) =
-                    if t.get(j + 1).is_some_and(|x| x.is('.')) && t.get(j + 2).and_then(T::id).is_some()
-                    {
-                        let n = t[j + 2].id().unwrap().to_string();
-                        (j + 2, n, Some((first, None)))
-                    } else {
-                        (j, first, self.class_body().map(|c| (c, None)))
-                    };
+                let (name_idx, name, owner) = if t.get(j + 1).is_some_and(|x| x.is('.'))
+                    && t.get(j + 2).and_then(T::id).is_some()
+                {
+                    let n = t[j + 2].id().unwrap().to_string();
+                    (j + 2, n, Some((first, None)))
+                } else {
+                    (j, first, self.class_body().map(|c| (c, None)))
+                };
                 self.func(name_idx, &name, line, owner);
                 Some(name_idx + 1)
             }
@@ -2164,5 +2213,45 @@ mod tests {
         let n = names(&g);
         assert!(!n.contains_key("com.acme.Billing.compute"), "{n:?}");
         assert!(!n.contains_key("com.acme.Billing.if"), "{n:?}");
+    }
+
+    /// A class whose declaration ends without `{` or `;` takes no parent from the
+    /// next declaration (mission 120 counterexample: Kotlin primary constructors).
+    #[test]
+    fn colon_heritage_stays_inside_its_declaration() {
+        let parents = |g: &Graph| -> Vec<String> {
+            let name = |k: &str| g.get(k).map(|n| n.name.clone()).unwrap_or_default();
+            let mut v: Vec<String> = g
+                .edges
+                .iter()
+                .filter(|e| e.kind == "EXTENDS")
+                .map(|e| format!("{} -> {}", name(&e.from), name(&e.to)))
+                .collect();
+            v.sort();
+            v
+        };
+        let kt = "package a\n\nclass User(val name: String)\nclass Repo : Base()\ndata class Row(val id: Int)\n\n@Serializable\nclass Doc : Base(), Api\n";
+        let g = graph(kt, Lang::Kotlin, "a.kt");
+        assert_eq!(
+            parents(&g),
+            ["a.Doc -> Api", "a.Doc -> Base", "a.Repo -> Base"]
+        );
+
+        let swift =
+            "struct Point\nclass Repo: Base {\n}\nfinal class View\nclass Cell: UIView {}\n";
+        let g = graph(swift, Lang::Swift, "a.swift");
+        let p = parents(&g);
+        assert!(
+            p.iter()
+                .all(|e| !e.contains("Point") && !e.contains("View ->")),
+            "{p:?}"
+        );
+        assert!(p.iter().any(|e| e.ends_with("Repo -> Base")), "{p:?}");
+
+        let cs = "namespace App {\n  public record User(string Name)\n  public class Repo : Base { }\n}\n";
+        let g = graph(cs, Lang::CSharp, "a.cs");
+        let p = parents(&g);
+        assert!(p.iter().all(|e| !e.contains("User")), "{p:?}");
+        assert!(p.iter().any(|e| e.ends_with("Repo -> Base")), "{p:?}");
     }
 }

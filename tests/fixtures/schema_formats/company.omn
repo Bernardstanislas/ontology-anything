@@ -1,0 +1,34 @@
+Prefix: : <http://example.org/biz#>
+Prefix: xsd: <http://www.w3.org/2001/XMLSchema#>
+
+Ontology: <http://example.org/biz>
+
+Class: Party
+
+Class: Person
+    SubClassOf: Party
+    DisjointWith: Company
+    HasKey: email
+
+Class: Company
+    SubClassOf: Party
+
+Class: City
+
+DataProperty: email
+    Domain: Person
+    Range: xsd:string
+
+DataProperty: status
+    Domain: Company
+    Range: {"active", "closed"}
+
+ObjectProperty: worksFor
+    Characteristics: Functional
+    Domain: Person
+    Range: Company
+
+ObjectProperty: locatedIn
+    Characteristics: Functional
+    Domain: Company
+    Range: City

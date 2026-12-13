@@ -1,0 +1,994 @@
+//! Reads SQL DDL (`.sql`: PostgreSQL, MySQL, SQLite) into an [`OntologySchema`].
+//!
+//! - `CREATE TABLE` -> an entity type (`team_member` -> `TeamMember`); PostgreSQL
+//!   `INHERITS (parent)` -> `subclass_of`, and tables that inherit the same parent are
+//!   disjoint (a row lives in exactly one child table; each child names the siblings
+//!   declared before it, as `owl:disjointWith` is written once).
+//! - columns -> properties with a mapped type (`VARCHAR` -> string, `INT` -> integer,
+//!   `NUMERIC` -> number, `BOOLEAN`, `DATE`, `TIMESTAMP` -> datetime).
+//! - `PRIMARY KEY` -> `keys`; `UNIQUE` and `NOT NULL` -> `unique` / `required` constraints.
+//! - `FOREIGN KEY (col) REFERENCES t` or `col ... REFERENCES t` -> a `many_to_one` relation
+//!   type named after the column, as auto-ontology-mcp exports are read
+//!   (`employer_id` -> `EMPLOYER`).
+//! - `CHECK (col IN ('a', 'b'))`, MySQL `ENUM('a', 'b')` and PostgreSQL
+//!   `CREATE TYPE t AS ENUM (...)` -> `enum_values`.
+//! - `COMMENT ON TABLE / COLUMN` -> descriptions; `ALTER TABLE ... ADD [CONSTRAINT]` with the
+//!   keys above is read like the inline form.
+//!
+//! Everything else that states a rule (other `CHECK`s, triggers, views, functions,
+//! `ON DELETE` actions...) is counted by kind and returned as warnings.
+
+use std::collections::BTreeMap;
+
+use super::turtle::upper_snake;
+use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word(String),
+    /// A quoted identifier (`"x"`, `` `x` ``, `[x]`).
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+impl Tok {
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self, Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn ident(&self) -> Option<String> {
+        match self {
+            Tok::Word(w) | Tok::Ident(w) => Some(w.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let c: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < c.len() {
+        let ch = c[i];
+        if ch.is_whitespace() {
+            i += 1;
+        } else if ch == '-' && c.get(i + 1) == Some(&'-') || ch == '#' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if ch == '\'' {
+            let mut v = String::new();
+            i += 1;
+            loop {
+                match c.get(i) {
+                    None => return Err("SQL: a string is not closed".into()),
+                    Some('\'') if c.get(i + 1) == Some(&'\'') => {
+                        v.push('\'');
+                        i += 2;
+                    }
+                    Some('\'') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(x) => {
+                        v.push(*x);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(Tok::Str(v));
+        } else if matches!(ch, '"' | '`' | '[') {
+            let close = if ch == '[' { ']' } else { ch };
+            let s = i + 1;
+            i += 1;
+            while i < c.len() && c[i] != close {
+                i += 1;
+            }
+            out.push(Tok::Ident(c[s..i.min(c.len())].iter().collect()));
+            i += 1;
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            let s = i;
+            while i < c.len() && (c[i].is_alphanumeric() || matches!(c[i], '_' | '$')) {
+                i += 1;
+            }
+            out.push(Tok::Word(c[s..i].iter().collect()));
+        } else {
+            out.push(Tok::Punct(ch));
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// True when `text` reads as SQL DDL: its first statement starts with `CREATE`,
+/// `ALTER`, `DROP`, `SET`, `BEGIN`, `PRAGMA` or `USE`, and it creates a table somewhere.
+pub fn looks_like_sql(text: &str) -> bool {
+    let Ok(toks) = lex(text) else { return false };
+    let first = toks.first().is_some_and(|t| {
+        [
+            "CREATE", "ALTER", "DROP", "SET", "BEGIN", "PRAGMA", "USE", "START",
+        ]
+        .iter()
+        .any(|k| t.is_kw(k))
+    });
+    first
+        && toks.iter().enumerate().any(|(i, t)| {
+            t.is_kw("CREATE") && toks[i + 1..].iter().take(4).any(|x| x.is_kw("TABLE"))
+        })
+}
+
+/// `team_member` -> `TeamMember`; a name with capitals is kept.
+fn entity_name(table: &str) -> String {
+    if table.chars().any(|c| c.is_uppercase()) && !table.contains('_') {
+        return table.to_string();
+    }
+    table
+        .split(['_', ' ', '-'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut cs = p.chars();
+            match cs.next() {
+                Some(f) => f
+                    .to_uppercase()
+                    .chain(cs.flat_map(|c| c.to_lowercase()))
+                    .collect(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// `employer_id` -> `EMPLOYER`, `worksFor` -> `WORKS_FOR` (auto-ontology-mcp's rule).
+fn relation_name(column: &str) -> String {
+    upper_snake(column.strip_suffix("_id").unwrap_or(column))
+}
+
+fn sql_type(words: &[String]) -> &'static str {
+    let t = words
+        .first()
+        .map(|w| w.to_ascii_lowercase())
+        .unwrap_or_default();
+    match t.as_str() {
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "serial"
+        | "bigserial" | "smallserial" | "int2" | "int4" | "int8" => "integer",
+        "numeric" | "decimal" | "real" | "float" | "double" | "float4" | "float8" | "money" => {
+            "number"
+        }
+        "boolean" | "bool" | "bit" => "boolean",
+        "date" => "date",
+        "timestamp" | "timestamptz" | "datetime" | "datetime2" => "datetime",
+        _ => "string",
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    name: String,
+    columns: Vec<(String, PropertyDef)>,
+    keys: Vec<String>,
+    parent: Option<String>,
+    /// (column, referenced table)
+    fks: Vec<(String, String)>,
+    description: Option<String>,
+}
+
+struct Reader {
+    tables: Vec<Table>,
+    enum_types: BTreeMap<String, Vec<String>>,
+    constraints: Vec<SchemaConstraint>,
+    /// kind -> targets
+    unread: Vec<(String, Vec<String>)>,
+    /// `CHECK (col IN ...)` read before its column: (table, column, values).
+    pending_enums: Vec<(usize, String, Vec<String>)>,
+}
+
+impl Reader {
+    fn not_read(&mut self, kind: &str, target: String) {
+        match self.unread.iter_mut().find(|(k, _)| k == kind) {
+            Some((_, t)) => t.push(target),
+            None => self.unread.push((kind.to_string(), vec![target])),
+        }
+    }
+
+    fn table_at(&self, name: &str) -> Option<usize> {
+        self.tables
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Splits `toks` (inside one pair of parentheses) at top-level commas.
+fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth -= 1,
+            Tok::Punct(',') if depth == 0 => {
+                out.push(&toks[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < toks.len() {
+        out.push(&toks[start..]);
+    }
+    out
+}
+
+/// The tokens inside the parentheses that open at `open`, and the index after them.
+fn group(toks: &[Tok], open: usize) -> Option<(&[Tok], usize)> {
+    if toks.get(open) != Some(&Tok::Punct('(')) {
+        return None;
+    }
+    let mut depth = 0;
+    for (i, t) in toks.iter().enumerate().skip(open) {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&toks[open + 1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn idents(toks: &[Tok]) -> Vec<String> {
+    toks.iter().filter_map(Tok::ident).collect()
+}
+
+/// A dotted name (`public.person`) starting at `at`: its last part and the index after it.
+fn qualified(toks: &[Tok], mut at: usize) -> Option<(String, usize)> {
+    let mut name = toks.get(at)?.ident()?;
+    at += 1;
+    while toks.get(at) == Some(&Tok::Punct('.')) {
+        name = toks.get(at + 1)?.ident()?;
+        at += 2;
+    }
+    Some((name, at))
+}
+
+fn strings(toks: &[Tok]) -> Vec<String> {
+    toks.iter()
+        .filter_map(|t| match t {
+            Tok::Str(s) => Some(s.clone()),
+            Tok::Word(w) if w.chars().all(|c| c.is_ascii_digit() || c == '.') => Some(w.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find_kw(toks: &[Tok], kw: &str) -> Option<usize> {
+    toks.iter().position(|t| t.is_kw(kw))
+}
+
+impl Reader {
+    fn statement(&mut self, st: &[Tok]) {
+        let Some(first) = st.first() else { return };
+        let words: Vec<String> = st
+            .iter()
+            .take(6)
+            .filter_map(|t| match t {
+                Tok::Word(w) => Some(w.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        if first.is_kw("CREATE") {
+            let Some(at) = st.iter().position(|t| {
+                [
+                    "TABLE",
+                    "TYPE",
+                    "TRIGGER",
+                    "VIEW",
+                    "FUNCTION",
+                    "PROCEDURE",
+                    "INDEX",
+                    "SEQUENCE",
+                    "DOMAIN",
+                    "SCHEMA",
+                    "EXTENSION",
+                    "RULE",
+                    "POLICY",
+                ]
+                .iter()
+                .any(|k| t.is_kw(k))
+            }) else {
+                self.not_read("CREATE statement", words.join(" "));
+                return;
+            };
+            let kind = match &st[at] {
+                Tok::Word(w) => w.to_ascii_uppercase(),
+                _ => unreachable!(),
+            };
+            let mut name_at = at + 1;
+            if st.get(name_at).is_some_and(|t| t.is_kw("IF")) {
+                name_at += 3;
+            }
+            let name = qualified(st, name_at).map(|(n, _)| n).unwrap_or_default();
+            match kind.as_str() {
+                "TABLE" => self.create_table(st, name_at),
+                "TYPE" => {
+                    // CREATE TYPE status AS ENUM ('a', 'b')
+                    if let Some(e) = find_kw(st, "ENUM") {
+                        if let Some((g, _)) = group(st, e + 1) {
+                            self.enum_types
+                                .insert(name.to_ascii_lowercase(), strings(g));
+                            return;
+                        }
+                    }
+                    self.not_read("CREATE TYPE", name);
+                }
+                "INDEX" if words.iter().any(|w| w == "UNIQUE") => {
+                    // CREATE UNIQUE INDEX i ON t (col)
+                    if let Some(on) = find_kw(st, "ON") {
+                        if let Some((t, after)) = qualified(st, on + 1) {
+                            if let Some((cols, _)) = group(st, after) {
+                                let cols = idents(cols);
+                                self.unique(&t, &cols);
+                                return;
+                            }
+                        }
+                    }
+                    self.not_read("CREATE UNIQUE INDEX", name);
+                }
+                "INDEX" | "SEQUENCE" | "SCHEMA" | "EXTENSION" => {}
+                other => self.not_read(&format!("CREATE {other}"), name),
+            }
+        } else if first.is_kw("ALTER") && st.get(1).is_some_and(|t| t.is_kw("TABLE")) {
+            let mut at = 2;
+            while st
+                .get(at)
+                .is_some_and(|t| t.is_kw("ONLY") || t.is_kw("IF") || t.is_kw("EXISTS"))
+            {
+                at += 1;
+            }
+            let Some((table, after)) = qualified(st, at) else {
+                return;
+            };
+            let Some(t) = self.table_at(&table) else {
+                self.not_read("ALTER TABLE on an unknown table", table);
+                return;
+            };
+            for action in split_commas(&st[after..]) {
+                if action.first().is_some_and(|a| a.is_kw("ADD")) {
+                    let mut body = &action[1..];
+                    if body.first().is_some_and(|a| a.is_kw("COLUMN")) {
+                        body = &body[1..];
+                    }
+                    self.table_element(t, body);
+                } else if action.first().is_some_and(|a| a.is_kw("OWNER")) {
+                } else {
+                    self.not_read(
+                        "ALTER TABLE",
+                        format!("{table} {}", idents(action).join(" ")),
+                    );
+                }
+            }
+        } else if first.is_kw("COMMENT") && st.get(1).is_some_and(|t| t.is_kw("ON")) {
+            let text = st.iter().rev().find_map(|t| match t {
+                Tok::Str(s) => Some(s.clone()),
+                _ => None,
+            });
+            let names: Vec<String> = st[3..]
+                .iter()
+                .take_while(|t| !t.is_kw("IS"))
+                .filter_map(Tok::ident)
+                .collect();
+            let is_column = st.get(2).is_some_and(|t| t.is_kw("COLUMN"));
+            let (table, column) = if is_column && names.len() >= 2 {
+                (
+                    names[names.len() - 2].clone(),
+                    Some(names[names.len() - 1].clone()),
+                )
+            } else {
+                (names.last().cloned().unwrap_or_default(), None)
+            };
+            if let Some(i) = self.table_at(&table) {
+                match column {
+                    Some(c) => {
+                        if let Some((_, p)) =
+                            self.tables[i].columns.iter_mut().find(|(n, _)| *n == c)
+                        {
+                            p.description = text;
+                        }
+                    }
+                    None => self.tables[i].description = text,
+                }
+            }
+        } else if [
+            "INSERT", "SET", "BEGIN", "COMMIT", "DROP", "PRAGMA", "USE", "START", "GRANT", "REVOKE",
+        ]
+        .iter()
+        .any(|k| first.is_kw(k))
+        {
+            // Data, session settings and permissions say nothing about the schema.
+        } else {
+            self.not_read("SQL statement", words.join(" "));
+        }
+    }
+
+    fn unique(&mut self, table: &str, cols: &[String]) {
+        let Some(t) = self.table_at(table) else {
+            return;
+        };
+        let ent = entity_name(&self.tables[t].name);
+        if cols.len() == 1 {
+            self.constraints.push(SchemaConstraint {
+                kind: "unique".into(),
+                target: format!("{ent}.{}", cols[0]),
+                params: serde_json::Value::Null,
+            });
+        } else {
+            self.not_read("composite UNIQUE", format!("{ent}({})", cols.join(", ")));
+        }
+    }
+
+    fn create_table(&mut self, st: &[Tok], name_at: usize) {
+        let Some((name, after)) = qualified(st, name_at) else {
+            return;
+        };
+        let Some((body, end)) = group(st, after) else {
+            // CREATE TABLE x AS SELECT ...
+            self.not_read("CREATE TABLE AS", name);
+            return;
+        };
+        let mut t = Table {
+            name: name.clone(),
+            ..Table::default()
+        };
+        if let Some(i) = st[end..].iter().position(|x| x.is_kw("INHERITS")) {
+            if let Some((g, _)) = group(st, end + i + 1) {
+                let parents = idents(g);
+                t.parent = parents.first().cloned();
+                if parents.len() > 1 {
+                    self.not_read("INHERITS from more than one table", name.clone());
+                }
+            }
+        }
+        self.tables.push(t);
+        let at = self.tables.len() - 1;
+        for el in split_commas(body) {
+            self.table_element(at, el);
+        }
+    }
+
+    /// One column or table constraint of table `t`.
+    fn table_element(&mut self, t: usize, el: &[Tok]) {
+        let Some(first) = el.first() else { return };
+        let table = self.tables[t].name.clone();
+        let ent = entity_name(&table);
+        let mut el = el;
+        if first.is_kw("CONSTRAINT") {
+            el = &el[2.min(el.len())..];
+        }
+        let Some(first) = el.first() else { return };
+        if first.is_kw("PRIMARY") {
+            if let Some((g, _)) = group(el, 2) {
+                self.tables[t].keys = idents(g);
+            }
+            return;
+        }
+        if first.is_kw("FOREIGN") {
+            let cols = group(el, 2).map(|(g, _)| idents(g)).unwrap_or_default();
+            if let Some(r) = find_kw(el, "REFERENCES") {
+                if let Some((target, _)) = qualified(el, r + 1) {
+                    if cols.len() == 1 {
+                        self.tables[t].fks.push((cols[0].clone(), target));
+                    } else {
+                        self.not_read(
+                            "composite FOREIGN KEY",
+                            format!("{ent}({})", cols.join(", ")),
+                        );
+                    }
+                }
+                self.ref_actions(&ent, el);
+            }
+            return;
+        }
+        if first.is_kw("UNIQUE") {
+            let g = group(el, 1)
+                .or_else(|| group(el, 2))
+                .map(|(g, _)| idents(g));
+            self.unique(&table, &g.unwrap_or_default());
+            return;
+        }
+        if first.is_kw("CHECK") {
+            if let Some((g, _)) = group(el, 1) {
+                self.check(t, None, g);
+            }
+            return;
+        }
+        if ["KEY", "INDEX", "FULLTEXT", "SPATIAL", "EXCLUDE", "LIKE"]
+            .iter()
+            .any(|k| first.is_kw(k))
+        {
+            if first.is_kw("EXCLUDE") {
+                self.not_read("EXCLUDE constraint", ent);
+            }
+            return;
+        }
+        // A column: name type [(args)] [constraints...]
+        let Some(col) = first.ident() else { return };
+        let mut i = 1;
+        let mut type_words = Vec::new();
+        while let Some(Tok::Word(w)) = el.get(i) {
+            if [
+                "PRIMARY",
+                "NOT",
+                "NULL",
+                "UNIQUE",
+                "DEFAULT",
+                "REFERENCES",
+                "CHECK",
+                "CONSTRAINT",
+                "COLLATE",
+                "GENERATED",
+                "AUTO_INCREMENT",
+                "AUTOINCREMENT",
+                "COMMENT",
+                "ON",
+                "IDENTITY",
+            ]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k))
+            {
+                break;
+            }
+            type_words.push(w.clone());
+            i += 1;
+            if let Some((_, after)) = group(el, i) {
+                // VARCHAR(80), ENUM('a','b'), NUMERIC(10, 2)
+                if type_words
+                    .last()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("ENUM"))
+                {
+                    let (g, _) = group(el, i).unwrap();
+                    let vals = strings(g);
+                    type_words.push(format!("__enum:{}", vals.join("\u{1f}")));
+                }
+                i = after;
+            }
+        }
+        let mut def = PropertyDef {
+            prop_type: sql_type(&type_words).to_string(),
+            required: false,
+            description: None,
+            enum_values: None,
+            unit: None,
+        };
+        if let Some(e) = type_words.iter().find_map(|w| w.strip_prefix("__enum:")) {
+            def.enum_values = Some(e.split('\u{1f}').map(str::to_string).collect());
+        } else if let Some(vals) = type_words
+            .first()
+            .and_then(|w| self.enum_types.get(&w.to_ascii_lowercase()))
+        {
+            def.enum_values = Some(vals.clone());
+        }
+        let rest = &el[i.min(el.len())..];
+        let mut is_fk = false;
+        let mut j = 0;
+        while j < rest.len() {
+            let tk = &rest[j];
+            if tk.is_kw("PRIMARY") {
+                self.tables[t].keys = vec![col.clone()];
+            } else if tk.is_kw("NOT") && rest.get(j + 1).is_some_and(|n| n.is_kw("NULL")) {
+                self.constraints.push(SchemaConstraint {
+                    kind: "required".into(),
+                    target: format!("{ent}.{col}"),
+                    params: serde_json::Value::Null,
+                });
+                j += 1;
+            } else if tk.is_kw("UNIQUE") {
+                self.constraints.push(SchemaConstraint {
+                    kind: "unique".into(),
+                    target: format!("{ent}.{col}"),
+                    params: serde_json::Value::Null,
+                });
+            } else if tk.is_kw("REFERENCES") {
+                if let Some((target, _)) = qualified(rest, j + 1) {
+                    self.tables[t].fks.push((col.clone(), target));
+                    is_fk = true;
+                }
+                self.ref_actions(&ent, &rest[j..]);
+            } else if tk.is_kw("CHECK") {
+                if let Some((g, after)) = group(rest, j + 1) {
+                    self.check(t, Some(&col), g);
+                    j = after;
+                    continue;
+                }
+            } else if tk.is_kw("GENERATED") && rest.iter().any(|x| x.is_kw("STORED")) {
+                self.not_read("generated column", format!("{ent}.{col}"));
+            }
+            j += 1;
+        }
+        if !is_fk {
+            self.tables[t].columns.push((col, def));
+        }
+    }
+
+    /// `ON DELETE CASCADE` and the like: behaviour, not schema.
+    fn ref_actions(&mut self, ent: &str, toks: &[Tok]) {
+        for (k, w) in toks.windows(2).enumerate() {
+            if w[0].is_kw("ON") && (w[1].is_kw("DELETE") || w[1].is_kw("UPDATE")) {
+                let action = idents(&toks[k + 2..(k + 4).min(toks.len())]).join(" ");
+                self.not_read(
+                    "foreign key action",
+                    format!("{ent} ON {} {action}", idents(&w[1..]).join("")),
+                );
+            }
+        }
+    }
+
+    /// `CHECK (col IN ('a', 'b'))` -> enum; anything else is reported.
+    fn check(&mut self, t: usize, col: Option<&str>, g: &[Tok]) {
+        let ent = entity_name(&self.tables[t].name);
+        if let (Some(c), Some(Tok::Word(w)), Some((vals, end))) =
+            (g.first().and_then(Tok::ident), g.get(1), group(g, 2))
+        {
+            if w.eq_ignore_ascii_case("IN") && end == g.len() && col.is_none_or(|x| x == c) {
+                let vals = strings(vals);
+                // The column may come later in the table body; apply once all are read.
+                self.tables[t]
+                    .columns
+                    .iter_mut()
+                    .filter(|(n, _)| *n == c)
+                    .for_each(|(_, p)| p.enum_values = Some(vals.clone()));
+                if !self.tables[t].columns.iter().any(|(n, _)| *n == c) {
+                    self.pending_enums.push((t, c, vals));
+                }
+                return;
+            }
+        }
+        // `col >= 0`, `col <= 10`, `col BETWEEN 1 AND 5` -> a `range` constraint.
+        let text = render(g);
+        if let Some((c, min, max)) = range_check(g) {
+            if col.is_none_or(|x| x == c) {
+                let num = |x: f64| {
+                    if x.fract() == 0.0 && x.abs() < 1e15 {
+                        serde_json::json!(x as i64)
+                    } else {
+                        serde_json::json!(x)
+                    }
+                };
+                let mut params = serde_json::json!({});
+                if let Some(m) = min {
+                    params["min"] = num(m);
+                }
+                if let Some(m) = max {
+                    params["max"] = num(m);
+                }
+                self.constraints.push(SchemaConstraint {
+                    kind: "range".into(),
+                    target: format!("{ent}.{c}"),
+                    params,
+                });
+                return;
+            }
+        }
+        self.not_read("CHECK constraint", format!("{ent}: {text}"));
+    }
+}
+
+/// SQL tokens as text: words spaced, operators such as `>=` kept together.
+fn render(g: &[Tok]) -> String {
+    let mut out = String::new();
+    let mut prev_punct = true;
+    for t in g {
+        let (s, punct) = match t {
+            Tok::Word(w) | Tok::Ident(w) => (w.clone(), false),
+            Tok::Str(s) => (format!("'{s}'"), false),
+            Tok::Punct(p) => (p.to_string(), true),
+        };
+        let tight =
+            (punct && prev_punct) || matches!(s.as_str(), "(" | ")" | ",") || out.ends_with('(');
+        if !out.is_empty() && !tight {
+            out.push(' ');
+        }
+        out.push_str(&s);
+        prev_punct = punct;
+    }
+    out
+}
+
+/// `col >= n`, `col <= n`, `col BETWEEN a AND b`: (column, min, max).
+fn range_check(g: &[Tok]) -> Option<(String, Option<f64>, Option<f64>)> {
+    let col = g.first()?.ident()?;
+    let num = |toks: &[Tok]| -> Option<f64> {
+        let s: String = toks
+            .iter()
+            .map(|t| match t {
+                Tok::Word(w) => w.clone(),
+                Tok::Punct(p) => p.to_string(),
+                _ => "x".into(),
+            })
+            .collect();
+        s.parse().ok()
+    };
+    if g.get(1).is_some_and(|t| t.is_kw("BETWEEN")) {
+        let and = g.iter().position(|t| t.is_kw("AND"))?;
+        return Some((col, Some(num(&g[2..and])?), Some(num(&g[and + 1..])?)));
+    }
+    match (g.get(1), g.get(2)) {
+        (Some(Tok::Punct('>')), Some(Tok::Punct('='))) => Some((col, Some(num(&g[3..])?), None)),
+        (Some(Tok::Punct('<')), Some(Tok::Punct('='))) => Some((col, None, Some(num(&g[3..])?))),
+        _ => None,
+    }
+}
+
+/// Reads SQL DDL into a schema plus one warning per kind of DDL it could not turn into schema.
+pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<String>), String> {
+    let toks = lex(text)?;
+    let mut r = Reader {
+        tables: Vec::new(),
+        enum_types: BTreeMap::new(),
+        constraints: Vec::new(),
+        unread: Vec::new(),
+        pending_enums: Vec::new(),
+    };
+    // Statements end at `;` outside parentheses; a trigger or function body between
+    // `BEGIN ... END` or `$$ ... $$` stays in one statement.
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut in_block = 0i32;
+    let mut dollar = false;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth -= 1,
+            Tok::Word(w) if w.starts_with('$') && w.ends_with('$') => dollar = !dollar,
+            Tok::Word(w)
+                if w.eq_ignore_ascii_case("BEGIN")
+                    && toks[start..i].iter().any(|x| {
+                        x.is_kw("TRIGGER") || x.is_kw("FUNCTION") || x.is_kw("PROCEDURE")
+                    }) =>
+            {
+                in_block += 1
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("END") && in_block > 0 => in_block -= 1,
+            Tok::Punct(';') if depth == 0 && in_block == 0 && !dollar => {
+                r.statement(&toks[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < toks.len() {
+        r.statement(&toks[start..]);
+    }
+    let pending = std::mem::take(&mut r.pending_enums);
+    for (t, c, vals) in pending {
+        if let Some((_, p)) = r.tables[t].columns.iter_mut().find(|(n, _)| *n == c) {
+            p.enum_values = Some(vals);
+        }
+    }
+    if r.tables.is_empty() {
+        return Err("the SQL file has no CREATE TABLE".into());
+    }
+    let names: Vec<String> = r.tables.iter().map(|t| entity_name(&t.name)).collect();
+    let mut entity_types: Vec<EntityTypeDef> = Vec::new();
+    let mut relation_types: Vec<RelationTypeDef> = Vec::new();
+    for t in &r.tables {
+        let ent = entity_name(&t.name);
+        // A foreign key column is the relation, not a property (unless it is a key).
+        let mut properties: BTreeMap<String, PropertyDef> = t
+            .columns
+            .iter()
+            .filter(|(c, _)| t.keys.contains(c) || !t.fks.iter().any(|(f, _)| f == c))
+            .cloned()
+            .collect();
+        let mut keys = t.keys.clone();
+        // A key column that is a foreign key names the entity by its link; keep it as a
+        // property so the key still resolves.
+        for k in &keys {
+            if !properties.contains_key(k) {
+                properties.insert(
+                    k.clone(),
+                    PropertyDef {
+                        prop_type: "string".into(),
+                        required: false,
+                        description: None,
+                        enum_values: None,
+                        unit: None,
+                    },
+                );
+            }
+        }
+        if keys.is_empty() && t.parent.is_none() && properties.contains_key("name") {
+            keys.push("name".into());
+        }
+        let parent = t
+            .parent
+            .as_ref()
+            .and_then(|p| r.tables.iter().find(|x| x.name.eq_ignore_ascii_case(p)))
+            .map(|p| entity_name(&p.name));
+        // Written once, like `owl:disjointWith`: each child names the siblings before it.
+        let disjoint_with: Vec<String> = match &t.parent {
+            Some(p) => r
+                .tables
+                .iter()
+                .take_while(|o| o.name != t.name)
+                .filter(|o| {
+                    o.parent
+                        .as_deref()
+                        .is_some_and(|q| q.eq_ignore_ascii_case(p))
+                })
+                .map(|o| entity_name(&o.name))
+                .collect(),
+            None => Vec::new(),
+        };
+        entity_types.push(EntityTypeDef {
+            name: ent.clone(),
+            description: t.description.clone(),
+            properties,
+            keys,
+            synonyms: Vec::new(),
+            iri: None,
+            iri_source: None,
+            same_as: Vec::new(),
+            subclass_of: parent,
+            disjoint_with,
+        });
+        for (col, target) in &t.fks {
+            let target_ent = entity_name(target);
+            if !names.contains(&target_ent) {
+                debug_unknown(&ent, col, target);
+            }
+            relation_types.push(RelationTypeDef {
+                name: relation_name(col),
+                description: None,
+                source: ent.clone(),
+                target: if names.contains(&target_ent) {
+                    target_ent
+                } else {
+                    "*".into()
+                },
+                properties: BTreeMap::new(),
+                cardinality: Some("many_to_one".into()),
+                iri: None,
+                iri_source: None,
+                same_as: Vec::new(),
+                subclass_of: None,
+            });
+        }
+    }
+    let fk_columns: Vec<(String, String)> = r
+        .tables
+        .iter()
+        .flat_map(|t| t.fks.iter().map(|(c, _)| (entity_name(&t.name), c.clone())))
+        .collect();
+    required_links_to_counts(&mut r.constraints, &relation_types, |ent, col| {
+        fk_columns
+            .iter()
+            .any(|(e, c)| e == ent && c == col)
+            .then(|| relation_name(col))
+    });
+    let warnings = r
+        .unread
+        .into_iter()
+        .map(|(kind, targets)| {
+            format!(
+                "SQL DDL schema: {kind} not read ({}): {}",
+                targets.len(),
+                targets.join("; ")
+            )
+        })
+        .collect::<Vec<_>>();
+    tracing::info!(
+        tables = entity_types.len(),
+        relations = relation_types.len(),
+        constraints = r.constraints.len(),
+        not_read = warnings.len(),
+        "schema read from SQL DDL"
+    );
+    Ok((
+        OntologySchema {
+            entity_types,
+            relation_types,
+            constraints: r.constraints,
+        },
+        warnings,
+    ))
+}
+
+/// A `required` constraint on a column or property that is a relation means "at least
+/// one such link": rewritten as `relation_count` with `min: 1`.
+pub(crate) fn required_links_to_counts(
+    constraints: &mut [SchemaConstraint],
+    relations: &[RelationTypeDef],
+    link_of: impl Fn(&str, &str) -> Option<String>,
+) {
+    for c in constraints.iter_mut().filter(|c| c.kind == "required") {
+        let Some((ent, prop)) = c.target.split_once('.') else {
+            continue;
+        };
+        let Some(rel) = link_of(ent, prop) else {
+            continue;
+        };
+        if relations.iter().any(|r| r.name == rel && r.source == ent) {
+            *c = SchemaConstraint {
+                kind: "relation_count".into(),
+                target: ent.to_string(),
+                params: serde_json::json!({ "relation": rel, "min": 1 }),
+            };
+        }
+    }
+}
+
+fn debug_unknown(ent: &str, col: &str, target: &str) {
+    tracing::debug!(
+        entity = ent,
+        column = col,
+        target,
+        "foreign key to a table the file does not create"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_tables_keys_foreign_keys_and_enums() {
+        let sql = r##"
+CREATE TYPE mood AS ENUM ('happy', 'sad');
+CREATE TABLE organization (id SERIAL PRIMARY KEY, name VARCHAR(80) NOT NULL UNIQUE);
+CREATE TABLE team_member (
+  id INTEGER PRIMARY KEY,
+  employer_id INTEGER REFERENCES organization(id),
+  status TEXT CHECK (status IN ('active', 'gone')),
+  mood mood,
+  CHECK (id > 0)
+);
+CREATE TRIGGER t AFTER INSERT ON team_member BEGIN SELECT 1; END;
+"##;
+        assert!(looks_like_sql(sql));
+        let (s, w) = schema_from_sql_with_warnings(sql).unwrap();
+        assert_eq!(s.entity_types[1].name, "TeamMember");
+        assert_eq!(s.entity_types[1].keys, ["id"]);
+        let r = &s.relation_types[0];
+        assert_eq!(
+            (r.name.as_str(), r.source.as_str(), r.target.as_str()),
+            ("EMPLOYER", "TeamMember", "Organization")
+        );
+        assert_eq!(
+            s.entity_types[1].properties["status"]
+                .enum_values
+                .as_deref(),
+            Some(&["active".to_string(), "gone".to_string()][..])
+        );
+        assert_eq!(
+            s.entity_types[1].properties["mood"]
+                .enum_values
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(s
+            .constraints
+            .iter()
+            .any(|c| c.kind == "unique" && c.target == "Organization.name"));
+        assert!(
+            w.iter().any(|w| w.contains("CREATE TRIGGER not read (1)")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter()
+                .any(|w| w.contains("CHECK constraint not read (1)")),
+            "{w:?}"
+        );
+    }
+}

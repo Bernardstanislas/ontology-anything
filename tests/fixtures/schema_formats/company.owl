@@ -1,0 +1,61 @@
+<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [
+    <!ENTITY owl "http://www.w3.org/2002/07/owl#" >
+    <!ENTITY xsd "http://www.w3.org/2001/XMLSchema#" >
+]>
+<rdf:RDF xmlns="http://example.org/biz#"
+     xml:base="http://example.org/biz"
+     xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+     xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+     xmlns:owl="http://www.w3.org/2002/07/owl#">
+    <owl:Ontology rdf:about="http://example.org/biz"/>
+
+    <owl:Class rdf:about="#Party"/>
+    <owl:Class rdf:about="#Person">
+        <rdfs:subClassOf rdf:resource="#Party"/>
+        <owl:disjointWith rdf:resource="#Company"/>
+        <owl:hasKey rdf:parseType="Collection">
+            <owl:DatatypeProperty rdf:about="#email"/>
+        </owl:hasKey>
+    </owl:Class>
+    <owl:Class rdf:about="#Company">
+        <rdfs:subClassOf rdf:resource="#Party"/>
+    </owl:Class>
+    <rdf:Description rdf:about="#City">
+        <rdf:type rdf:resource="&owl;Class"/>
+    </rdf:Description>
+
+    <owl:DatatypeProperty rdf:about="#email">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="&xsd;string"/>
+    </owl:DatatypeProperty>
+    <owl:DatatypeProperty rdf:about="#status">
+        <rdfs:domain rdf:resource="#Company"/>
+        <rdfs:range>
+            <rdfs:Datatype>
+                <owl:oneOf>
+                    <rdf:Description>
+                        <rdf:first>active</rdf:first>
+                        <rdf:rest>
+                            <rdf:Description>
+                                <rdf:first>closed</rdf:first>
+                                <rdf:rest rdf:resource="http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"/>
+                            </rdf:Description>
+                        </rdf:rest>
+                    </rdf:Description>
+                </owl:oneOf>
+            </rdfs:Datatype>
+        </rdfs:range>
+    </owl:DatatypeProperty>
+
+    <owl:ObjectProperty rdf:about="#worksFor">
+        <rdf:type rdf:resource="&owl;FunctionalProperty"/>
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Company"/>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#locatedIn">
+        <rdf:type rdf:resource="&owl;FunctionalProperty"/>
+        <rdfs:domain rdf:resource="#Company"/>
+        <rdfs:range rdf:resource="#City"/>
+    </owl:ObjectProperty>
+</rdf:RDF>

@@ -299,60 +299,34 @@ pub async fn download(url: &str, max_bytes: usize) -> Result<Download> {
     })
 }
 
-/// Loads an ontology schema from a JSON or YAML file and validates it.
-/// Reads a schema file: YAML, JSON, or an OWL / RDFS ontology in Turtle (`.ttl`, or text
-/// that starts with `@prefix`). Unknown keys fail with the closest known key named, and
-/// subtypes inherit their parent's properties.
+/// Reads a schema file in any format [`crate::schema::load`] reads: this engine's schema
+/// (JSON or YAML), an auto-ontology-mcp export, Turtle, N-Triples, RDF/XML, JSON-LD,
+/// OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, SQL DDL or JSON Schema, told
+/// apart by content. Unknown keys fail with the closest known key named, and subtypes
+/// inherit their parent's properties.
 pub fn load_schema(path: &Path) -> Result<OntologySchema> {
     load_schema_with_warnings(path).map(|(s, _)| s)
 }
 
 /// [`load_schema`] plus what the file says that the schema cannot hold (OWL rules such
-/// as `owl:disjointWith`), one plain-English line per kind, for `meta.warnings`.
+/// as `owl:inverseOf`, SQL triggers, JSON Schema `oneOf`), one plain-English line per
+/// kind with its count, for `meta.warnings`.
 pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<String>)> {
-    let mut warnings = Vec::new();
     let raw = std::fs::read_to_string(path).map_err(|e| {
         EngineError::BadRequest(format!("cannot read schema {}: {e}", path.display()))
     })?;
-    let bad = |e: String| EngineError::InvalidSchema(format!("{}: {e}", path.display()));
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let turtle = matches!(ext.as_str(), "ttl" | "turtle" | "owl" | "n3")
-        || crate::schema::turtle::looks_like_turtle(&raw);
-    let mut schema: OntologySchema = if turtle {
-        let (schema, w) = crate::schema::turtle::schema_from_turtle_with_warnings(&raw)
-            .map_err(|e| bad(format!("Turtle: {e}")))?;
-        warnings = w;
-        schema
-    } else {
-        let value: serde_json::Value = if crate::config::is_yaml_path(path) {
-            serde_yaml::from_str(&raw).map_err(|e| bad(e.to_string()))?
-        } else {
-            serde_json::from_str(&raw).map_err(|e| {
-                bad(format!(
-                    "{e} (schema files are JSON, YAML (.yaml/.yml) or Turtle (.ttl))"
-                ))
-            })?
-        };
-        if crate::schema::aom::looks_like_aom_schema(&value) {
-            info!(path = %path.display(), "schema is an auto-ontology-mcp export");
-            let (schema, w) = crate::schema::aom::schema_from_aom_with_warnings(&value)
-                .map_err(|e| bad(format!("auto-ontology-mcp export: {e}")))?;
-            warnings = w;
-            schema
-        } else {
-            crate::schema::check_schema_keys(&value).map_err(bad)?;
-            serde_json::from_value(value).map_err(|e| bad(e.to_string()))?
-        }
-    };
+    let (mut schema, warnings, format) = crate::schema::load::schema_from_text(&raw, &ext)
+        .map_err(|e| EngineError::InvalidSchema(format!("{}: {e}", path.display())))?;
     schema.expand_inheritance();
     schema.validate()?;
     info!(
         path = %path.display(),
-        format = if turtle { "turtle" } else { "json/yaml" },
+        format = format.as_str(),
         entity_types = schema.entity_types.len(),
         relation_types = schema.relation_types.len(),
         warnings = warnings.len(),

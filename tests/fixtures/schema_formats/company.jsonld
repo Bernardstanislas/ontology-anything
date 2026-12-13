@@ -1,0 +1,28 @@
+{
+  "@context": {
+    "@base": "http://example.org/biz",
+    "owl": "http://www.w3.org/2002/07/owl#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "subClassOf": {"@id": "rdfs:subClassOf", "@type": "@id"},
+    "domain": {"@id": "rdfs:domain", "@type": "@id"},
+    "range": {"@id": "rdfs:range", "@type": "@id"},
+    "disjointWith": {"@id": "owl:disjointWith", "@type": "@id"},
+    "hasKey": {"@id": "owl:hasKey", "@type": "@id", "@container": "@list"},
+    "oneOf": {"@id": "owl:oneOf", "@container": "@list"}
+  },
+  "@graph": [
+    {"@id": "#Party", "@type": "owl:Class"},
+    {"@id": "#Person", "@type": "owl:Class", "subClassOf": "#Party",
+     "disjointWith": "#Company", "hasKey": ["#email"]},
+    {"@id": "#Company", "@type": "owl:Class", "subClassOf": "#Party"},
+    {"@id": "#City", "@type": "owl:Class"},
+    {"@id": "#email", "@type": "owl:DatatypeProperty", "domain": "#Person", "range": "xsd:string"},
+    {"@id": "#status", "@type": "owl:DatatypeProperty", "domain": "#Company",
+     "range": {"@type": "rdfs:Datatype", "oneOf": ["active", "closed"]}},
+    {"@id": "#worksFor", "@type": ["owl:ObjectProperty", "owl:FunctionalProperty"],
+     "domain": "#Person", "range": "#Company"},
+    {"@id": "#locatedIn", "@type": ["owl:ObjectProperty", "owl:FunctionalProperty"],
+     "domain": "#Company", "range": "#City"}
+  ]
+}
