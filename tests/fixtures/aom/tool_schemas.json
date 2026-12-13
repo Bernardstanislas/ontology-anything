@@ -887,7 +887,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "ISO 8601 timestamp when this relation was authorized."
           },
           "authorized_by": {
             "anyOf": [
@@ -898,7 +899,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Reviewer or authority who approved this relation."
           },
           "description": {
             "anyOf": [
@@ -924,17 +926,6 @@
             "default": null,
             "description": "Quote that supports the link."
           },
-          "properties": {
-            "anyOf": [
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
           "relation": {
             "description": "snake_case verb: is_a, part_of, has_part, instance_of, related_to, depends_on, causes, used_for, contrasts_with, same_as, example_of, ...",
             "type": "string"
@@ -948,18 +939,27 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Explanation recorded when this relation is retracted."
           },
           "status": {
             "anyOf": [
               {
+                "enum": [
+                  "unverified",
+                  "disputed",
+                  "authorized",
+                  "superseded",
+                  "retracted"
+                ],
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Fact-level approval status for this relation: unverified, disputed, authorized, superseded, or retracted."
           },
           "superseded_by": {
             "anyOf": [
@@ -967,13 +967,11 @@
                 "type": "string"
               },
               {
-                "type": "integer"
-              },
-              {
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Relation id that superseded this relation."
           },
           "target": {
             "description": "Target Term name; created as an empty concept if it does not exist yet.",
@@ -985,10 +983,14 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "ISO year, year-month, date, or datetime when this relation became valid (e.g. '2025', '2025-01', or '2025-01-01')."
           },
           "valid_until": {
             "anyOf": [
@@ -996,10 +998,14 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "ISO year, year-month, date, or datetime when this relation stopped being valid."
           }
         },
         "required": [
