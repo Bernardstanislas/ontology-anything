@@ -5,6 +5,7 @@
 //! auto-ontology-mcp (`tests/fixtures/aom/`); bump [`CONTRACT_VERSION`] when the
 //! shape changes.
 
+use chrono::{NaiveDate, NaiveTime};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
@@ -69,6 +70,180 @@ fn column_name(prop: &str) -> String {
         "id" => "external_id".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Validate and normalize a temporal metadata value to match auto-ontology-mcp's
+/// `_coerce_temporal()` rules:
+/// - 4-digit year integer (`1000..=9999`) or string (`"2020"`) -> `"YYYY"`
+/// - year-month `YYYY-M`/`YYYY-MM` (`-`/`/`/`.` separators, month `1..=12`) -> `"YYYY-MM"`
+/// - calendar date `YYYY-M-D`/`YYYY-MM-DD` (`-`/`/`/`.` separators) -> `"YYYY-MM-DD"`
+/// - ISO 8601 timestamp (`YYYY-MM-DDTHH:MM...` or `YYYY-MM-DD HH:MM...`, with range checks)
+///
+/// Rejects `null`, empty/whitespace strings, booleans, floats, arrays/objects, out-of-range
+/// calendar dates/times, and non-date strings such as `"present"` or `"not-a-date"`.
+pub(crate) fn normalize_temporal(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => {
+            let year = n.as_i64()?;
+            if (1000..=9999).contains(&year) {
+                Some(format!("{year:04}"))
+            } else {
+                None
+            }
+        }
+        Value::String(raw) => normalize_temporal_str(raw),
+        _ => None,
+    }
+}
+
+fn is_date_sep(b: u8) -> bool {
+    matches!(b, b'-' | b'/' | b'.')
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn parse_calendar_date(s: &str) -> Option<NaiveDate> {
+    if !s.is_ascii() || s.len() < 8 || s.len() > 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if !is_date_sep(bytes[4]) {
+        return None;
+    }
+    let year = parse_ascii_u32(&s[..4])?;
+    if !(1000..=9999).contains(&year) {
+        return None;
+    }
+    let rest = &s[5..];
+    let sep2 = rest.bytes().position(is_date_sep)?;
+    let month_str = &rest[..sep2];
+    let day_str = &rest[sep2 + 1..];
+    if !(1..=2).contains(&month_str.len()) || !(1..=2).contains(&day_str.len()) {
+        return None;
+    }
+    let month = parse_ascii_u32(month_str)?;
+    let day = parse_ascii_u32(day_str)?;
+    NaiveDate::from_ymd_opt(year as i32, month, day)
+}
+
+fn normalize_temporal_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+
+    // 4-digit year: "2020"
+    if s.len() == 4 {
+        let year = parse_ascii_u32(s)?;
+        return (1000..=9999)
+            .contains(&year)
+            .then(|| format!("{year:04}"));
+    }
+
+    // Year-month: "2024-6", "2024/06", "2024.6"
+    if (6..=7).contains(&s.len()) && is_date_sep(s.as_bytes()[4]) {
+        let year = parse_ascii_u32(&s[..4])?;
+        let month = parse_ascii_u32(&s[5..])?;
+        if (1000..=9999).contains(&year) && (1..=12).contains(&month) {
+            return Some(format!("{year:04}-{month:02}"));
+        }
+        return None;
+    }
+
+    // Calendar date: "2024-03-05", "2024/3/5", "2024.3.5"
+    if let Some(date) = parse_calendar_date(s) {
+        return Some(date.format("%Y-%m-%d").to_string());
+    }
+
+    // ISO 8601 timestamp: "YYYY-MM-DDTHH:MM[:SS[.fff]][Z|+HH:MM|-HH:MM]" (or space separator)
+    let split_pos = s.bytes().position(|b| matches!(b, b'T' | b't' | b' '))?;
+    let date_part = &s[..split_pos];
+    let time_tz = &s[split_pos + 1..];
+    if time_tz.is_empty() {
+        return None;
+    }
+    let date = parse_calendar_date(date_part)?;
+
+    let (time_part, tz_norm) = if let Some(stripped) =
+        time_tz.strip_suffix('Z').or_else(|| time_tz.strip_suffix('z'))
+    {
+        (stripped, Some("Z".to_string()))
+    } else if let Some(tz_pos) = time_tz.bytes().position(|b| matches!(b, b'+' | b'-')) {
+        let sign = &time_tz[tz_pos..tz_pos + 1];
+        let offset = &time_tz[tz_pos + 1..];
+        let (tz_h, tz_m) = if offset.len() == 5 && offset.as_bytes()[2] == b':' {
+            (
+                parse_ascii_u32(&offset[..2])?,
+                parse_ascii_u32(&offset[3..5])?,
+            )
+        } else if offset.len() == 4 {
+            (
+                parse_ascii_u32(&offset[..2])?,
+                parse_ascii_u32(&offset[2..4])?,
+            )
+        } else {
+            return None;
+        };
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        (&time_tz[..tz_pos], Some(format!("{sign}{tz_h:02}:{tz_m:02}")))
+    } else {
+        (time_tz, None)
+    };
+
+    let (hms_part, frac_part) = match time_part.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (hms, Some(frac))
+        }
+        None => (time_part, None),
+    };
+
+    let mut parts = hms_part.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_opt = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return None;
+    }
+    let hour = parse_ascii_u32(h_str)?;
+    let min = parse_ascii_u32(m_str)?;
+    let sec = match s_opt {
+        Some(sec_str) => {
+            if sec_str.len() != 2 {
+                return None;
+            }
+            parse_ascii_u32(sec_str)?
+        }
+        None => {
+            if frac_part.is_some() {
+                return None;
+            }
+            0
+        }
+    };
+    NaiveTime::from_hms_opt(hour, min, sec)?;
+
+    let mut out = format!("{}T{hour:02}:{min:02}:{sec:02}", date.format("%Y-%m-%d"));
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
+    }
+    if let Some(tz) = tz_norm {
+        out.push_str(&tz);
+    }
+    Some(out)
 }
 
 /// A key value in one form across documents: Unicode NFKC, whitespace collapsed.
@@ -571,10 +746,11 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     // 2. Records grouped by entity type -> `add_records` arguments
     let mut rows_by_entity: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut entity_name_by_id: HashMap<&str, String> = HashMap::new();
+    let mut omitted_temporal: Vec<String> = Vec::new();
 
     for ent in &ir.entities {
         let display = ent.display_name().unwrap_or_else(|| ent.id.clone());
-        entity_name_by_id.insert(ent.id.as_str(), display);
+        entity_name_by_id.insert(ent.id.as_str(), display.clone());
 
         let keys = keys_by_type.get(ent.entity_type.as_str());
         let mut row = Map::new();
@@ -603,12 +779,18 @@ pub fn serialize(ir: &OntologyIR) -> Value {
             ("valid_from", "_valid_from"),
             ("valid_until", "_valid_until"),
         ] {
-            if let Some(v) = ent.properties.get(prop).filter(|v| match v {
-                Value::Null => false,
-                Value::String(s) => !s.trim().is_empty(),
-                _ => true,
-            }) {
-                row.insert(meta_col.to_string(), v.clone());
+            if let Some(v) = ent.properties.get(prop).filter(|v| !v.is_null()) {
+                match normalize_temporal(v) {
+                    Some(norm) => {
+                        row.insert(meta_col.to_string(), Value::String(norm));
+                    }
+                    None => {
+                        omitted_temporal.push(format!(
+                            "{} {:?} {}={}",
+                            ent.entity_type, display, meta_col, v
+                        ));
+                    }
+                }
             }
         }
         rows_by_entity
@@ -658,11 +840,24 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                     "description": description,
                     "evidence": evidence
                 });
-                if let Some(v) = rel.properties.get("valid_from").filter(|v| !v.is_null()) {
-                    r["valid_from"] = v.clone();
-                }
-                if let Some(v) = rel.properties.get("valid_until").filter(|v| !v.is_null()) {
-                    r["valid_until"] = v.clone();
+                for prop in ["valid_from", "valid_until"] {
+                    if let Some(v) = rel.properties.get(prop).filter(|v| !v.is_null()) {
+                        match normalize_temporal(v) {
+                            Some(norm) => {
+                                r[prop] = Value::String(norm);
+                            }
+                            None => {
+                                let source_name = entity_name_by_id
+                                    .get(rel.source_id.as_str())
+                                    .map(String::as_str)
+                                    .unwrap_or(rel.source_id.as_str());
+                                omitted_temporal.push(format!(
+                                    "relation {} {} -> {} {}={}",
+                                    source_name, verb, target_name, prop, v
+                                ));
+                            }
+                        }
+                    }
                 }
                 if !rel.properties.is_empty() {
                     r["properties"] = json!(rel.properties);
@@ -798,11 +993,18 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     if let Some(m) = meta.as_object_mut() {
         m.insert("contract".into(), json!(CONTRACT));
         m.insert("contract_version".into(), json!(CONTRACT_VERSION));
-        let lost = store_loss_warnings(ir);
-        if !lost.is_empty() {
+        let mut extra_warnings = store_loss_warnings(ir);
+        if !omitted_temporal.is_empty() {
+            extra_warnings.push(format!(
+                "auto_ontology_mcp: omitted invalid temporal metadata ({}): {}",
+                omitted_temporal.len(),
+                omitted_temporal.join("; ")
+            ));
+        }
+        if !extra_warnings.is_empty() {
             let w = m.entry("warnings").or_insert_with(|| json!([]));
             if let Some(a) = w.as_array_mut() {
-                a.extend(lost.into_iter().map(Value::String));
+                a.extend(extra_warnings.into_iter().map(Value::String));
             }
         }
     }
