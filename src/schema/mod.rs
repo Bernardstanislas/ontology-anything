@@ -379,6 +379,9 @@ pub struct EntityTypeDef {
     /// Parent entity type: this type inherits its properties, keys and relation ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subclass_of: Option<String>,
+    /// Entity types no entity of this type can also be (`owl:disjointWith`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disjoint_with: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -401,6 +404,8 @@ struct EntityTypeDefIn {
     same_as: Vec<String>,
     #[serde(default)]
     subclass_of: Option<String>,
+    #[serde(default)]
+    disjoint_with: Vec<String>,
     /// Output only (`property_graph` 1.1): derived from the name, so ignored on read.
     #[serde(default, rename = "auto_ontology_mcp")]
     _store_names: Option<serde::de::IgnoredAny>,
@@ -418,6 +423,7 @@ impl From<EntityTypeDefIn> for EntityTypeDef {
             iri_source: d.iri_source,
             same_as: d.same_as,
             subclass_of: d.subclass_of,
+            disjoint_with: d.disjoint_with,
         }
     }
 }
@@ -443,6 +449,9 @@ pub struct PropertyDef {
     pub description: Option<String>,
     #[serde(default)]
     pub enum_values: Option<Vec<String>>,
+    /// Unit of measure of the value (`kg`, a QUDT unit IRI), kept as the schema wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -640,6 +649,20 @@ impl OntologySchema {
                     return Err(EngineError::InvalidSchema(format!(
                         "entity type '{}' is its own ancestor through subclass_of",
                         et.name
+                    )));
+                }
+            }
+            for d in &et.disjoint_with {
+                if !entity_names.contains(d.as_str()) {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "entity type '{}' has disjoint_with '{}', which is not an entity type",
+                        et.name, d
+                    )));
+                }
+                if *d == et.name || self.is_a(&et.name, d) || self.is_a(d, &et.name) {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "entity type '{}' cannot be disjoint with '{}', its own type or a subtype or parent of it",
+                        et.name, d
                     )));
                 }
             }
@@ -1054,6 +1077,7 @@ const ENTITY_KEYS: &[&str] = &[
     "iri_source",
     "same_as",
     "subclass_of",
+    "disjoint_with",
     "auto_ontology_mcp",
 ];
 const RELATION_KEYS: &[&str] = &[
@@ -1068,7 +1092,7 @@ const RELATION_KEYS: &[&str] = &[
     "same_as",
     "subclass_of",
 ];
-const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values"];
+const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values", "unit"];
 const CONSTRAINT_KEYS: &[&str] = &["kind", "target", "params"];
 
 fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {

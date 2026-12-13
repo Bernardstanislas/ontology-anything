@@ -3233,6 +3233,7 @@ pub async fn extract(
                                 required: k == "name",
                                 description: None,
                                 enum_values: None,
+                                unit: None,
                             },
                         )
                     })
@@ -3243,6 +3244,7 @@ pub async fn extract(
                     vec![]
                 },
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             });
         }
         for (name, (s, t)) in &run.discovered_relations {
@@ -3379,6 +3381,7 @@ mod tests {
             required,
             description: None,
             enum_values: enums.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            unit: None,
         }
     }
 

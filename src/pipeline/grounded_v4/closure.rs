@@ -436,6 +436,7 @@ mod tests {
                     properties: Default::default(),
                     keys: vec![],
                     synonyms: vec![],
+                    disjoint_with: Vec::new(),
                 },
                 EntityTypeDef {
                     iri: None,
@@ -447,6 +448,7 @@ mod tests {
                     properties: Default::default(),
                     keys: vec![],
                     synonyms: vec![],
+                    disjoint_with: Vec::new(),
                 },
             ],
             relation_types: vec![

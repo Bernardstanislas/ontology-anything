@@ -519,6 +519,7 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 properties: BTreeMap::new(),
                 keys: Vec::new(),
                 synonyms: Vec::new(),
+                disjoint_with: Vec::new(),
             });
         }
     }

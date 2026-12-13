@@ -244,7 +244,8 @@ pub const ONTOLOGY_HEADING: &str = "## Ontology";
 
 /// `save_concept` arguments that keep the schema on the entity Terms `define_entity`
 /// created: each relation type as a relation from its source type to its target type,
-/// `subclass_of` as `is_a`, and the IRIs the user declared in the body.
+/// `subclass_of` as `is_a`, `disjoint_with` as `disjoint_with`, and the IRIs the user
+/// declared in the body.
 fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
     let schema = &ir.schema;
     let mut out = Vec::new();
@@ -255,6 +256,13 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
                 "relation": "is_a",
                 "target": parent,
                 "description": format!("{} is a subtype of {}", et.name, parent)
+            }));
+        }
+        for other in &et.disjoint_with {
+            relations.push(json!({
+                "relation": "disjoint_with",
+                "target": other,
+                "description": format!("No {} is also a {}", et.name, other)
             }));
         }
         for rt in schema.relation_types.iter().filter(|r| r.source == et.name) {
@@ -389,6 +397,9 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                     });
                     if let Some(ref vals) = col_def.enum_values {
                         col["enum_values"] = json!(vals);
+                    }
+                    if let Some(ref u) = col_def.unit {
+                        col["unit"] = json!(u);
                     }
                     if let Some(ref d) = col_def.description {
                         col["description"] = json!(d);

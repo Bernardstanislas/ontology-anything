@@ -366,6 +366,7 @@ mod tests {
                     properties: BTreeMap::new(),
                     keys: vec!["name".into()],
                     synonyms: vec![],
+                    disjoint_with: Vec::new(),
                 },
                 EntityTypeDef {
                     iri: None,
@@ -377,6 +378,7 @@ mod tests {
                     properties: BTreeMap::new(),
                     keys: vec!["name".into()],
                     synonyms: vec![],
+                    disjoint_with: Vec::new(),
                 },
             ],
             relation_types: vec![

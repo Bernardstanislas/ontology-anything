@@ -180,6 +180,7 @@ mod tests {
             iri_source: None,
             same_as: vec![],
             subclass_of: None,
+            disjoint_with: Vec::new(),
         }
     }
 

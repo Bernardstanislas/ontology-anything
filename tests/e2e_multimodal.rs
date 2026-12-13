@@ -22,6 +22,7 @@ fn sample_schema() -> OntologySchema {
             required: true,
             description: Some("Full name".to_string()),
             enum_values: None,
+            unit: None,
         },
     );
     person_props.insert(
@@ -31,6 +32,7 @@ fn sample_schema() -> OntologySchema {
             required: false,
             description: Some("Role or title".to_string()),
             enum_values: None,
+            unit: None,
         },
     );
 
@@ -42,6 +44,7 @@ fn sample_schema() -> OntologySchema {
             required: true,
             description: Some("Project name".to_string()),
             enum_values: None,
+            unit: None,
         },
     );
     project_props.insert(
@@ -51,6 +54,7 @@ fn sample_schema() -> OntologySchema {
             required: false,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
 
@@ -66,6 +70,7 @@ fn sample_schema() -> OntologySchema {
                 properties: person_props,
                 keys: vec!["name".to_string()],
                 synonyms: vec!["인물".to_string()],
+                disjoint_with: Vec::new(),
             },
             EntityTypeDef {
                 iri: None,
@@ -77,6 +82,7 @@ fn sample_schema() -> OntologySchema {
                 properties: project_props,
                 keys: vec!["name".to_string()],
                 synonyms: vec!["프로젝트".to_string()],
+                disjoint_with: Vec::new(),
             },
         ],
         relation_types: vec![RelationTypeDef {

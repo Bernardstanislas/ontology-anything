@@ -24,6 +24,12 @@ Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at
 
 Both have the datasource URL replaced with a placeholder.
 
+- `export_with_rules.json`: hand-written, not exported. An `export_ontology` document whose
+  Terms, columns, root `constraints`, `relationships` and `term_relations` state every rule
+  `--schema` keeps (`subclass_of`, `disjoint_with`, `cardinality`, `enum`, `key`, `unit`,
+  `constraints`, `iri`, `same_as`) plus four it cannot read. `tests/schema_rules.rs` checks
+  both against the `property_graph` output and its warnings.
+
 To refresh, run in the auto-ontology-mcp checkout (with `AUTO_ONTOLOGY_HOME` pointing at
 a scratch folder) and copy the results here with the new commit hash:
 

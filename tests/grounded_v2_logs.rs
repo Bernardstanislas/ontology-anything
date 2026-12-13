@@ -25,6 +25,7 @@ fn prop(t: &str) -> PropertyDef {
         required: false,
         description: None,
         enum_values: None,
+        unit: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn schema() -> OntologySchema {
             .collect::<BTreeMap<_, _>>(),
         keys: vec!["name".into()],
         synonyms: syn.iter().map(|s| s.to_string()).collect(),
+        disjoint_with: Vec::new(),
     };
     let rel = |name: &str, s: &str, t: &str| RelationTypeDef {
         iri: None,

@@ -3,26 +3,36 @@
 //! Understood: `owl:Class` / `rdfs:Class` (with `rdfs:subClassOf`, `rdfs:label`,
 //! `rdfs:comment`), `owl:ObjectProperty` and `owl:DatatypeProperty` (or `rdf:Property`,
 //! told apart by an XSD range) with `rdfs:domain` and `rdfs:range`, `owl:FunctionalProperty`
-//! (each source has one target) and `rdfs:subPropertyOf`. Other OWL rules
-//! (`owl:disjointWith`, `owl:equivalentClass`, `owl:inverseOf`, classes defined by an
-//! `owl:Restriction`, property characteristics...) cannot be expressed in the schema:
+//! (each source has one target) and `rdfs:subPropertyOf`.
+//!
+//! Rules kept in the schema: `owl:disjointWith` and `owl:AllDisjointClasses`
+//! (`disjoint_with`), `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to
+//! a named term (`same_as`), `owl:hasKey` (`keys`), `owl:oneOf` on a datatype range
+//! (`enum_values`), a QUDT or schema.org unit on a datatype property (`unit`),
+//! `owl:InverseFunctionalProperty` (cardinality), `owl:IrreflexiveProperty` and
+//! cardinality / `someValuesFrom` restrictions a class is a subclass of (`constraints`).
+//! Other OWL rules (`owl:inverseOf`, classes defined by an `owl:Restriction`, other
+//! property characteristics...) and SHACL shapes cannot be expressed in the schema:
 //! [`schema_from_turtle_with_warnings`] names each kind, its count and its targets, and
-//! the CLI puts them in `meta.warnings`. Other triples are skipped.
+//! the CLI puts them in `meta.warnings` and on stderr. Other triples are skipped.
+//!
 //! The parser covers the Turtle grammar such files use: `@prefix` / `PREFIX`, `@base`,
 //! `a`, `;` and `,` lists, `[ ]` blank nodes, `( )` lists, and literals with a language
 //! tag or datatype.
 
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::{debug, info};
 
-use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef};
+use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+const SH: &str = "http://www.w3.org/ns/shacl#";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Term {
     Iri(String),
     Blank(String),
@@ -220,12 +230,23 @@ impl Parser {
                 }
             }
             Some(Tok::Punct('(')) => {
+                // An RDF collection: `rdf:first` / `rdf:rest` cells ending in `rdf:nil`.
+                let mut items = Vec::new();
                 while self.peek().is_some_and(|t| *t != Tok::Punct(')')) {
-                    self.term()?;
+                    items.push(self.term()?);
                 }
                 self.next();
-                self.blanks += 1;
-                Ok(Term::Blank(format!("list{}", self.blanks)))
+                let mut rest = Term::Iri(format!("{RDF}nil"));
+                for item in items.into_iter().rev() {
+                    self.blanks += 1;
+                    let cell = Term::Blank(format!("list{}", self.blanks));
+                    self.triples
+                        .push((cell.clone(), format!("{RDF}first"), item));
+                    self.triples
+                        .push((cell.clone(), format!("{RDF}rest"), rest));
+                    rest = cell;
+                }
+                Ok(rest)
             }
             other => Err(format!("expected a term but found {other:?}")),
         }
@@ -430,9 +451,13 @@ const OWL_RESTRICTION_PARTS: &[&str] = &[
     "onDataRange",
 ];
 
+type Triple = (Term, String, Term);
+
 /// One warning per kind of OWL rule the schema cannot hold: its kind, how many and on
 /// what, such as `owl:disjointWith not read (2): Employee disjointWith Team; ...`.
-fn unread_owl_rules(triples: &[(Term, String, Term)]) -> Vec<String> {
+fn unread_owl_rules(triples: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec<String> {
+    let triples: Vec<&Triple> = triples.iter().filter(|t| !read.contains(*t)).collect();
+    let triples = &triples[..];
     let rdf_type = format!("{RDF}type");
     let owl_local = |iri: &str| iri.strip_prefix(OWL).map(str::to_string);
     // Terms the file describes go by their local name, others by their full IRI.
@@ -500,10 +525,19 @@ fn unread_owl_rules(triples: &[(Term, String, Term)]) -> Vec<String> {
                     add(format!("owl:{l}"), name(s));
                 }
             }
+            if let Some(l) = match o {
+                Term::Iri(i) => i.strip_prefix(SH),
+                _ => None,
+            } {
+                add(format!("sh:{l}"), name(s));
+            }
         } else if let Some(l) = owl_local(p) {
             if !OWL_READ.contains(&l.as_str()) && !OWL_RESTRICTION_PARTS.contains(&l.as_str()) {
                 add(format!("owl:{l}"), format!("{} {l} {}", name(s), name(o)));
             }
+        } else if let Some(l) = p.strip_prefix(SH) {
+            // SHACL shapes are rules too; the schema has no place for them.
+            add(format!("sh:{l}"), format!("{} {l} {}", name(s), name(o)));
         }
     }
     kinds
@@ -532,7 +566,8 @@ pub fn schema_from_turtle_with_warnings(
     };
     p.run()?;
     let triples = p.triples;
-    let warnings = unread_owl_rules(&triples);
+    // Triples turned into schema; whatever OWL / SHACL is left is reported as not read.
+    let mut read: HashSet<Triple> = HashSet::new();
     let rdf_type = format!("{RDF}type");
     let iri_of = |t: &Term| match t {
         Term::Iri(i) => Some(i.clone()),
@@ -614,6 +649,7 @@ pub fn schema_from_turtle_with_warnings(
                     required: false,
                     description: None,
                     enum_values: None,
+                    unit: None,
                 },
             );
             EntityTypeDef {
@@ -626,6 +662,7 @@ pub fn schema_from_turtle_with_warnings(
                 iri_source: None,
                 same_as: Vec::new(),
                 subclass_of: parent.map(|p| class_name(&p)),
+                disjoint_with: Vec::new(),
             }
         })
         .collect();
@@ -665,13 +702,32 @@ pub fn schema_from_turtle_with_warnings(
                 .iter_mut()
                 .find(|e| e.iri.as_deref() == Some(d.as_str()))
             {
+                // `rdfs:range [ a rdfs:Datatype ; owl:oneOf ("a" "b") ]`: the allowed values.
+                let one_of = format!("{OWL}oneOf");
+                let enum_values = objects(s, &format!("{RDFS}range"))
+                    .into_iter()
+                    .filter(|r| matches!(r, Term::Blank(_)))
+                    .find_map(|r| {
+                        let t = triples.iter().find(|(a, pr, _)| *a == r && *pr == one_of)?;
+                        read.insert(t.clone());
+                        Some(
+                            list_items(&triples, &t.2)
+                                .into_iter()
+                                .map(|i| match i {
+                                    Term::Literal(v) | Term::Iri(v) => v,
+                                    Term::Blank(b) => b,
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    });
                 et.properties.insert(
                     to_snake(&local),
                     PropertyDef {
                         prop_type: ty.to_string(),
                         required: false,
                         description: text_of(s),
-                        enum_values: None,
+                        enum_values,
+                        unit: unit_of(&triples, s),
                     },
                 );
             }
@@ -706,16 +762,28 @@ pub fn schema_from_turtle_with_warnings(
     if entity_types.is_empty() {
         return Err("the Turtle file declares no owl:Class or rdfs:Class".into());
     }
+    let mut constraints = Vec::new();
+    read_owl_rules(
+        &triples,
+        &mut entity_types,
+        &mut relation_types,
+        &mut constraints,
+        &mut read,
+    );
+    let warnings = unread_owl_rules(&triples, &read);
     info!(
         classes = entity_types.len(),
         relations = relation_types.len(),
         datatype_properties_skipped = skipped,
+        owl_rules_read = read.len(),
+        constraints = constraints.len(),
         owl_rules_not_read = warnings.len(),
         triples = triples.len(),
         "schema read from Turtle"
     );
+    // The CLI prints these on stderr and the run keeps them in `meta.warnings`.
     for w in &warnings {
-        tracing::warn!("{w}");
+        debug!("{w}");
     }
     entity_types.sort_by_key(|e| {
         classes
@@ -726,10 +794,294 @@ pub fn schema_from_turtle_with_warnings(
         OntologySchema {
             entity_types,
             relation_types,
-            constraints: Vec::new(),
+            constraints,
         },
         warnings,
     ))
+}
+
+/// Members of the RDF list that starts at `head`, in order.
+fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
+    let (first, rest, nil) = (
+        format!("{RDF}first"),
+        format!("{RDF}rest"),
+        Term::Iri(format!("{RDF}nil")),
+    );
+    let mut out = Vec::new();
+    let mut cur = head.clone();
+    // Bounded by the triple count, so a cyclic list cannot loop forever.
+    for _ in 0..triples.len() {
+        if cur == nil {
+            break;
+        }
+        let Some(item) = triples.iter().find(|(s, p, _)| *s == cur && *p == first) else {
+            break;
+        };
+        out.push(item.2.clone());
+        match triples.iter().find(|(s, p, _)| *s == cur && *p == rest) {
+            Some(next) => cur = next.2.clone(),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Predicates (by local name) that give a datatype property's unit of measure:
+/// QUDT `qudt:unit` / `qudt:hasUnit`, schema.org `unitCode` / `unitText`, or a plain `unit`.
+const UNIT_PREDICATES: &[&str] = &["unit", "hasUnit", "unitOfMeasure", "unitCode", "unitText"];
+
+/// The unit a property declares, as written: a literal's text or the unit's full IRI.
+fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
+    triples
+        .iter()
+        .filter(|(s, ..)| matches!(s, Term::Iri(i) if i == property))
+        .filter(|(_, p, _)| UNIT_PREDICATES.contains(&local_name(p).as_str()))
+        .find_map(|(.., o)| match o {
+            Term::Literal(v) | Term::Iri(v) => Some(v.clone()),
+            Term::Blank(_) => None,
+        })
+}
+
+/// Reads the OWL rules the schema can hold and marks their triples in `read`:
+/// `owl:disjointWith` and `owl:AllDisjointClasses` -> `disjoint_with`;
+/// `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to a named term ->
+/// `same_as`; `owl:hasKey` -> `keys`; `owl:InverseFunctionalProperty` -> cardinality;
+/// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; and a class's
+/// `rdfs:subClassOf [ a owl:Restriction ]` with a cardinality or `someValuesFrom` on an
+/// object property -> a `relation_count` constraint, or with a minimum of one on a
+/// datatype property -> `required`.
+fn read_owl_rules(
+    triples: &[Triple],
+    entity_types: &mut [EntityTypeDef],
+    relation_types: &mut [RelationTypeDef],
+    constraints: &mut Vec<SchemaConstraint>,
+    read: &mut HashSet<Triple>,
+) {
+    let owl = |l: &str| format!("{OWL}{l}");
+    let rdf_type = format!("{RDF}type");
+    let class_at =
+        |iri: &str, ets: &[EntityTypeDef]| ets.iter().position(|e| e.iri.as_deref() == Some(iri));
+    let rel_at =
+        |iri: &str, rts: &[RelationTypeDef]| rts.iter().position(|r| r.iri.as_deref() == Some(iri));
+    let iri = |t: &Term| match t {
+        Term::Iri(i) => Some(i.clone()),
+        _ => None,
+    };
+    // A named term: the class's own name when the file defines it, else its full IRI.
+    let same_as_name = |t: &str, ets: &[EntityTypeDef]| match class_at(t, ets) {
+        Some(i) => ets[i].name.clone(),
+        None => t.to_string(),
+    };
+    let push_unique = |v: &mut Vec<String>, x: String| {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    };
+
+    for t in triples {
+        let (s, p, o) = t;
+        let (Some(si), oi) = (iri(s), iri(o)) else {
+            continue;
+        };
+        if *p == owl("disjointWith") {
+            if let (Some(a), Some(b)) = (
+                class_at(&si, entity_types),
+                oi.as_deref().and_then(|o| class_at(o, entity_types)),
+            ) {
+                if a != b {
+                    let name = entity_types[b].name.clone();
+                    push_unique(&mut entity_types[a].disjoint_with, name);
+                    read.insert(t.clone());
+                }
+            }
+        } else if *p == owl("equivalentClass") || *p == owl("sameAs") {
+            if let (Some(a), Some(o)) = (class_at(&si, entity_types), oi) {
+                let name = same_as_name(&o, entity_types);
+                if name != entity_types[a].name {
+                    push_unique(&mut entity_types[a].same_as, name);
+                }
+                read.insert(t.clone());
+            }
+        } else if *p == owl("equivalentProperty") {
+            if let (Some(a), Some(o)) = (rel_at(&si, relation_types), oi) {
+                let name = rel_at(&o, relation_types)
+                    .map(|b| relation_types[b].name.clone())
+                    .unwrap_or(o);
+                if name != relation_types[a].name {
+                    push_unique(&mut relation_types[a].same_as, name);
+                }
+                read.insert(t.clone());
+            }
+        } else if *p == owl("hasKey") {
+            if let Some(a) = class_at(&si, entity_types) {
+                let keys: Vec<String> = list_items(triples, o)
+                    .iter()
+                    .filter_map(iri)
+                    .map(|k| to_snake(&local_name(&k)))
+                    .collect();
+                if !keys.is_empty() {
+                    entity_types[a].keys = keys;
+                    read.insert(t.clone());
+                }
+            }
+        } else if *p == rdf_type {
+            let Some(a) = rel_at(&si, relation_types) else {
+                continue;
+            };
+            if oi.as_deref() == Some(owl("InverseFunctionalProperty").as_str()) {
+                let functional = triples.iter().any(|(s2, p2, o2)| {
+                    s2 == s && *p2 == rdf_type && iri(o2) == Some(owl("FunctionalProperty"))
+                });
+                relation_types[a].cardinality = Some(
+                    if functional {
+                        "one_to_one"
+                    } else {
+                        "one_to_many"
+                    }
+                    .to_string(),
+                );
+                read.insert(t.clone());
+            } else if oi.as_deref() == Some(owl("IrreflexiveProperty").as_str()) {
+                constraints.push(SchemaConstraint {
+                    kind: "irreflexive".into(),
+                    target: relation_types[a].name.clone(),
+                    params: Value::Null,
+                });
+                read.insert(t.clone());
+            }
+        }
+    }
+
+    // owl:AllDisjointClasses: every member is disjoint with every other.
+    for t in triples
+        .iter()
+        .filter(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("AllDisjointClasses")))
+    {
+        let Some(members) = triples
+            .iter()
+            .find(|(s, p, _)| *s == t.0 && *p == owl("members"))
+        else {
+            continue;
+        };
+        let idx: Vec<usize> = list_items(triples, &members.2)
+            .iter()
+            .filter_map(|m| iri(m).and_then(|m| class_at(&m, entity_types)))
+            .collect();
+        for &a in &idx {
+            for &b in idx.iter().filter(|&&b| b != a) {
+                let name = entity_types[b].name.clone();
+                push_unique(&mut entity_types[a].disjoint_with, name);
+            }
+        }
+        read.insert(t.clone());
+        read.insert(members.clone());
+    }
+
+    // Restrictions a named class is a subclass of.
+    let sub_class_of = format!("{RDFS}subClassOf");
+    for link in triples.iter().filter(|(s, p, o)| {
+        *p == sub_class_of && matches!(s, Term::Iri(_)) && matches!(o, Term::Blank(_))
+    }) {
+        let r = &link.2;
+        let parts: Vec<&Triple> = triples.iter().filter(|(s, ..)| s == r).collect();
+        let is_restriction = parts
+            .iter()
+            .any(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("Restriction")));
+        let Some(c) = iri(&link.0).and_then(|c| class_at(&c, entity_types)) else {
+            continue;
+        };
+        let Some(on) = parts
+            .iter()
+            .find(|(_, p, _)| *p == owl("onProperty"))
+            .and_then(|t| iri(&t.2))
+        else {
+            continue;
+        };
+        if !is_restriction {
+            continue;
+        }
+        let count = |o: &Term| match o {
+            Term::Literal(v) => v.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        let (mut min, mut max, mut class, mut other) = (None, None, None, false);
+        for (_, p, o) in &parts {
+            let l = p.strip_prefix(OWL).unwrap_or(p);
+            match l {
+                "onProperty" => {}
+                "cardinality" | "qualifiedCardinality" => {
+                    min = count(o);
+                    max = count(o);
+                    other |= min.is_none();
+                }
+                "minCardinality" | "minQualifiedCardinality" => {
+                    min = count(o);
+                    other |= min.is_none();
+                }
+                "maxCardinality" | "maxQualifiedCardinality" => {
+                    max = count(o);
+                    other |= max.is_none();
+                }
+                "someValuesFrom" => {
+                    min = Some(min.unwrap_or(0).max(1));
+                    class = iri(o);
+                    other |= class.is_none();
+                }
+                "onClass" => {
+                    class = iri(o);
+                    other |= class.is_none();
+                }
+                _ if *p == rdf_type => {}
+                _ => other = true,
+            }
+        }
+        if other || (min.is_none() && max.is_none()) {
+            continue;
+        }
+        if let Some(rel) = rel_at(&on, relation_types) {
+            let mut params = json!({ "relation": relation_types[rel].name });
+            if let Some(n) = min {
+                params["min"] = json!(n);
+            }
+            if let Some(n) = max {
+                params["max"] = json!(n);
+            }
+            if let Some(cl) = class {
+                params["class"] = json!(same_as_name(&cl, entity_types));
+            }
+            constraints.push(SchemaConstraint {
+                kind: "relation_count".into(),
+                target: entity_types[c].name.clone(),
+                params,
+            });
+        } else {
+            // A datatype property: only "at least one" fits the schema (`required`).
+            if max.is_some() || min.unwrap_or(0) == 0 || class.is_some() {
+                continue;
+            }
+            let prop = to_snake(&local_name(&on));
+            let mut def = None;
+            let mut cur = Some(c);
+            for _ in 0..entity_types.len() {
+                let Some(i) = cur else { break };
+                if let Some(d) = entity_types[i].properties.get(&prop) {
+                    def = Some(d.clone());
+                    break;
+                }
+                cur = entity_types[i]
+                    .subclass_of
+                    .clone()
+                    .and_then(|p| entity_types.iter().position(|e| e.name == p));
+            }
+            let Some(mut def) = def else { continue };
+            def.required = true;
+            entity_types[c].properties.insert(prop, def);
+        }
+        read.insert(link.clone());
+        for t in parts {
+            read.insert(t.clone());
+        }
+    }
 }
 
 fn to_snake(s: &str) -> String {

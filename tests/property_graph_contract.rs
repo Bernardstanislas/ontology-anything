@@ -4,7 +4,7 @@
 //! from, the store names each entity type gets in auto-ontology-mcp (the same as the
 //! `auto_ontology_mcp` output's), and two schema rules checked on the same group's input: the JSON-LD output never
 //! states a rule about a public term, and an OWL schema's unread rules are reported in
-//! `meta.warnings`. Offline, no API key.
+//! `meta.warnings` while the rules it can hold are kept. Offline, no API key.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -267,26 +267,32 @@ fn owl_rules_the_schema_cannot_hold_are_reported() {
             .unwrap_or_else(|| panic!("no warning for {kind}: {warnings:#?}"))
             .to_string()
     };
-    let disjoint = find("owl:disjointWith");
-    assert!(disjoint.contains("(2)"), "{disjoint}");
-    assert!(
-        disjoint.contains("Employee disjointWith Team"),
-        "{disjoint}"
-    );
-    assert!(
-        disjoint.contains("Product disjointWith Employee"),
-        "{disjoint}"
-    );
-    assert!(
-        find("owl:equivalentClass").contains("Employee equivalentClass https://schema.org/Person")
-    );
     assert!(find("owl:inverseOf").contains("manages inverseOf"));
     let restriction = find("owl:Restriction");
     assert!(
         restriction.contains("Manager (manages someValuesFrom Product)"),
         "{restriction}"
     );
-    assert_eq!(warnings.len(), 4, "{warnings:#?}");
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    // `owl:disjointWith` and `owl:equivalentClass` to a named class are kept, not reported.
+    let et = |name: &str| {
+        out["schema"]["entity_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("no entity type {name}"))
+            .clone()
+    };
+    assert_eq!(et("Employee")["disjoint_with"], serde_json::json!(["Team"]));
+    assert_eq!(
+        et("Product")["disjoint_with"],
+        serde_json::json!(["Employee"])
+    );
+    assert_eq!(
+        et("Employee")["same_as"],
+        serde_json::json!(["https://schema.org/Person"])
+    );
 }
 
 /// Each `schema.entity_types[]` of the property graph against the `define_entity` the

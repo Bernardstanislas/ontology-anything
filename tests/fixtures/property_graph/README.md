@@ -48,3 +48,13 @@ auto-ontology-mcp store export it round-trips through is `../aom/store_export_gr
   ticagrelor` when they are hidden. It also types the prescriber as a `Patient`, so
   `PRESCRIBED` is held as an ordinary `schema_violation`. `tests/direction_check.rs`
   runs it with and without `--check-direction`.
+
+`owl-rules.ttl` is an OWL schema in Turtle that states every rule `--schema` keeps
+(`rdfs:subClassOf`, `owl:AllDisjointClasses`, cardinality restrictions,
+`owl:FunctionalProperty` / `owl:InverseFunctionalProperty`, `owl:oneOf`, `owl:hasKey`,
+a QUDT unit, `owl:IrreflexiveProperty`, the class IRIs, `owl:equivalentClass` and
+`owl:equivalentProperty`), plus `owl:inverseOf` and a SHACL shape, which it cannot hold
+and reports. Rule keys under `schema` (`disjoint_with`, a property's `unit`) appear only
+when the input schema states them, so they leave `example.json` and the version as they
+are. `tests/schema_rules.rs` also runs `held.txt` in `--mode open` beside `strict`: open
+mode withholds the schema, so `TAKES` comes out in the document's direction.
