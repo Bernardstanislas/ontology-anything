@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" role="img" aria-labelledby="title desc">
 <title id="title">Ontology Anything: Proof before output</title>
-<desc id="desc">How Ontology Anything works: any file (documents, slides, sheets, images, audio, video, tables, code, chats) is read by the cheapest path first (tables and plain sentences with zero AI calls, prose by a model, media confirmed by two hearings). A fact is kept with its page, cell or time only when its quote is found in the source, and held with a reason otherwise. One flag writes any format, including property_graph for Meta Ontology Lean and auto_ontology_mcp for auto-ontology-mcp.</desc>
+<desc id="desc">How Ontology Anything works: any file (documents, slides, sheets, images, audio, video, tables, code, chats) is read by the cheapest path first (tables and plain sentences with zero AI calls, prose by a model, media confirmed by two hearings). A fact is kept with its page, cell or time only when its quote is found in the source, and held with a reason otherwise. One flag writes any format, including property_graph for Meta Ontology Lean and auto_ontology_mcp for Auto Ontology MCP.</desc>
 <rect x="0.5" y="0.5" width="1199" height="547" rx="20" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
 <circle cx="44" cy="51" r="11" fill="#C2410C"/>
 <text x="44" y="54.6" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="#FFFFFF" font-weight="700" text-anchor="middle">I</text>
