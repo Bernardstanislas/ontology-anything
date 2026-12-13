@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Prepare and tag a semantic-versioned release for ontology-anything.
+#
+# Usage:
+#   scripts/release.sh <version> [--push]
+#
+# Example:
+#   scripts/release.sh 0.1.1
+#   scripts/release.sh 0.1.1 --push
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 <version> [--push]" >&2
+  echo "Example: $0 0.1.1 --push" >&2
+  exit 2
+}
+
+die() {
+  echo "release: $*" >&2
+  exit 1
+}
+
+[[ $# -ge 1 && $# -le 2 ]] || usage
+
+version="$1"
+push=0
+if [[ $# -eq 2 ]]; then
+  [[ "$2" == "--push" ]] || usage
+  push=1
+fi
+
+semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+[[ "$version" =~ $semver_re ]] || die "invalid SemVer version: '$version' (expected e.g. 0.1.1)"
+
+tag="v${version}"
+today="$(date +%Y-%m-%d)"
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  die "working tree is not clean; commit or stash changes first"
+fi
+
+if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+  die "tag ${tag} already exists"
+fi
+
+python3 - "$version" "$today" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+version, today = sys.argv[1], sys.argv[2]
+major_minor = ".".join(version.split(".")[:2])
+
+
+def update_cargo_toml(path: Path, update_oa_convert_dep: bool = False) -> None:
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(r'(\[package\][^\[]*?^version\s*=\s*")([^"]+)(")', re.MULTILINE | re.DOTALL)
+    new_text, count = pattern.subn(rf"\g<1>{version}\g<3>", text, count=1)
+    if count != 1:
+        raise SystemExit(f"release: failed to update [package].version in {path}")
+    if update_oa_convert_dep:
+        dep_pat = re.compile(
+            r'^(oa-convert\s*=\s*\{\s*path\s*=\s*"crates/oa-convert",\s*version\s*=\s*")([^"]+)(")',
+            re.MULTILINE,
+        )
+        new_text = dep_pat.sub(rf"\g<1>{major_minor}\g<3>", new_text, count=1)
+    path.write_text(new_text, encoding="utf-8")
+
+
+update_cargo_toml(Path("Cargo.toml"), update_oa_convert_dep=True)
+update_cargo_toml(Path("crates/oa-convert/Cargo.toml"))
+
+plugin_path = Path(".claude-plugin/plugin.json")
+plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+plugin["version"] = version
+plugin_path.write_text(json.dumps(plugin, indent=2) + "\n", encoding="utf-8")
+
+changelog_path = Path("CHANGELOG.md")
+changelog = changelog_path.read_text(encoding="utf-8")
+if "## [Unreleased]" not in changelog:
+    raise SystemExit("release: CHANGELOG.md is missing '## [Unreleased]'")
+if f"## [{version}]" in changelog:
+    raise SystemExit(f"release: CHANGELOG.md already contains '## [{version}]'")
+
+changelog = changelog.replace(
+    "## [Unreleased]",
+    f"## [Unreleased]\n\n## [{version}] - {today}",
+    1,
+)
+
+repo_url = "https://github.com/gogoymh/ontology-anything"
+unreleased_link_re = re.compile(
+    r"^\[Unreleased\]:\s*(https://github\.com/[^/\s]+/[^/\s]+)/compare/(v\S+?)\.\.\.HEAD\s*$",
+    re.MULTILINE,
+)
+match = unreleased_link_re.search(changelog)
+if match:
+    repo_url = match.group(1)
+    prev_tag = match.group(2)
+    replacement = (
+        f"[Unreleased]: {repo_url}/compare/v{version}...HEAD\n"
+        f"[{version}]: {repo_url}/compare/{prev_tag}...v{version}"
+    )
+    changelog = unreleased_link_re.sub(replacement, changelog, count=1)
+else:
+    changelog = changelog.rstrip() + (
+        f"\n\n[Unreleased]: {repo_url}/compare/v{version}...HEAD\n"
+        f"[{version}]: {repo_url}/releases/tag/v{version}\n"
+    )
+
+changelog_path.write_text(changelog, encoding="utf-8")
+PY
+
+cargo update --workspace --offline || cargo update --workspace
+
+git add Cargo.toml crates/oa-convert/Cargo.toml .claude-plugin/plugin.json Cargo.lock CHANGELOG.md
+git commit -m "chore(release): ${tag}"
+git tag -a "${tag}" -m "Release ${tag}"
+
+echo "release: created commit and annotated tag ${tag}"
+if [[ "$push" -eq 1 ]]; then
+  git push origin HEAD
+  git push origin "${tag}"
+  echo "release: pushed commit and tag ${tag} to origin"
+else
+  echo "release: run 'git push origin HEAD && git push origin ${tag}' to publish"
+fi
