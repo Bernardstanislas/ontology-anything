@@ -1432,3 +1432,215 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
         assert!(w.contains(needle), "warning missing {needle}: {w}");
     }
 }
+
+#[test]
+fn v0_8_0_tool_schemas_enforce_real_constraints() {
+    let schemas = tool_schemas();
+
+    // `define_entity.columns[].cardinality` rejects string values (expects integer/object/null).
+    let mut errs = Vec::new();
+    validate(
+        &schemas["define_entity"],
+        &json!({
+            "name": "Person",
+            "table": "persons",
+            "columns": [{
+                "name": "email",
+                "type": "text",
+                "cardinality": "one_to_one"
+            }]
+        }),
+        "define_entity",
+        &mut errs,
+    );
+    assert!(
+        !errs.is_empty(),
+        "define_entity.columns[].cardinality must reject strings"
+    );
+
+    // `save_passages.passages[].status` rejects values outside the 5-state enum.
+    errs.clear();
+    validate(
+        &schemas["save_passages"],
+        &json!({
+            "passages": [{
+                "text": "Example passage",
+                "kind": "quote",
+                "status": "archived"
+            }]
+        }),
+        "save_passages",
+        &mut errs,
+    );
+    assert!(
+        !errs.is_empty(),
+        "save_passages.passages[].status must reject unknown status"
+    );
+
+    // Valid v0.8.0 shapes:
+    // - `define_entity.ontology.key: true`
+    // - `define_entity.columns[].subclass_of: ["A", "B"]`
+    // - `define_entity.columns[].enum: [1, "a"]`
+    assert_valid(
+        "define_entity",
+        &json!({
+            "name": "Item",
+            "table": "items",
+            "ontology": {
+                "key": true
+            },
+            "columns": [{
+                "name": "code",
+                "type": "text",
+                "subclass_of": ["A", "B"],
+                "enum": [1, "a"]
+            }]
+        }),
+        &schemas,
+    );
+
+    // `source.tags` accepts `list[str]` as well as `dict[str, Any]`.
+    assert_valid(
+        "add_records",
+        &json!({
+            "entity": "Item",
+            "records": [{"code": "a"}],
+            "source": {
+                "title": "Catalog",
+                "kind": "note",
+                "tags": ["official"]
+            }
+        }),
+        &schemas,
+    );
+    assert_valid(
+        "save_passages",
+        &json!({
+            "passages": [{
+                "text": "Official catalog",
+                "kind": "quote",
+                "status": "authorized"
+            }],
+            "source": {
+                "title": "Catalog",
+                "kind": "note",
+                "tags": ["official"]
+            }
+        }),
+        &schemas,
+    );
+}
+
+#[test]
+fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
+    use ontology_engine::ir::{
+        Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata,
+    };
+    use std::collections::BTreeMap;
+
+    let make_person = |id: &str, name: &str, vf: Value, vu: Value| {
+        let mut props = BTreeMap::new();
+        props.insert("name".into(), json!(name));
+        props.insert("valid_from".into(), vf);
+        props.insert("valid_until".into(), vu);
+        Entity {
+            lineage: None,
+            id: id.into(),
+            entity_type: "Person".into(),
+            properties: props,
+            aliases: vec![],
+            provenance: vec![],
+            confidence: Some(1.0),
+        }
+    };
+    let make_rel = |id: &str, src: &str, vf: Value, vu: Value| {
+        let mut props = BTreeMap::new();
+        props.insert("valid_from".into(), vf);
+        props.insert("valid_until".into(), vu);
+        Relation {
+            lineage: None,
+            id: id.into(),
+            relation_type: "WORKS_AT".into(),
+            source_id: src.into(),
+            target_id: "company_1".into(),
+            properties: props,
+            provenance: vec![],
+            confidence: Some(1.0),
+        }
+    };
+
+    let mut company_props = BTreeMap::new();
+    company_props.insert("name".into(), json!("Acme Corp"));
+
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema: temporal_test_schema(),
+        entities: vec![
+            make_person("p1", "Alice", json!("２０２０"), json!("２０２４-０６")),
+            make_person("p2", "Bob", json!("２０２４/３/５"), json!("２０２４－１２－３１")),
+            make_person("p3", "InvalidFw", json!("２０２４-１３"), json!("２０２４-０２-３０")),
+            Entity {
+                lineage: None,
+                id: "company_1".into(),
+                entity_type: "Company".into(),
+                properties: company_props,
+                aliases: vec![],
+                provenance: vec![],
+                confidence: Some(1.0),
+            },
+        ],
+        relations: vec![
+            make_rel("r1", "p1", json!("２０２０"), json!("２０２４-０６")),
+            make_rel("r2", "p2", json!("２０２４/３/５"), json!("２０２４－１２－３１")),
+            make_rel("r3", "p3", json!("２０２４-１３"), json!("２０２４-０２-３０")),
+        ],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Temporal fullwidth".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "temporal fullwidth");
+
+    let person_rows = out["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["entity"] == "Person")
+        .unwrap()["records"]
+        .as_array()
+        .unwrap();
+    let row_by_name = |name: &str| {
+        person_rows
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("missing record for {name}"))
+    };
+    assert_eq!(row_by_name("Alice")["_valid_from"], "2020");
+    assert_eq!(row_by_name("Alice")["_valid_until"], "2024-06");
+    assert_eq!(row_by_name("Bob")["_valid_from"], "2024-03-05");
+    assert_eq!(row_by_name("Bob")["_valid_until"], "2024-12-31");
+    assert!(row_by_name("InvalidFw").get("_valid_from").is_none());
+    assert!(row_by_name("InvalidFw").get("_valid_until").is_none());
+
+    let rel_by_concept = |name: &str| {
+        &out["concepts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["relations"][0]
+    };
+    assert_eq!(rel_by_concept("Alice")["valid_from"], "2020");
+    assert_eq!(rel_by_concept("Alice")["valid_until"], "2024-06");
+    assert_eq!(rel_by_concept("Bob")["valid_from"], "2024-03-05");
+    assert_eq!(rel_by_concept("Bob")["valid_until"], "2024-12-31");
+    assert!(rel_by_concept("InvalidFw").get("valid_from").is_none());
+    assert!(rel_by_concept("InvalidFw").get("valid_until").is_none());
+}
