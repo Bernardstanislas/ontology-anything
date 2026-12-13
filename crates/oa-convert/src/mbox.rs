@@ -330,7 +330,13 @@ pub(crate) fn convert(text: &str) -> crate::Result<Extracted> {
                 &at,
                 &format!("Attachment: {att}"),
             );
-            g.edge("HAS_ATTACHMENT", &ek, &dk, &at, &format!("Attachment: {att}"));
+            g.edge(
+                "HAS_ATTACHMENT",
+                &ek,
+                &dk,
+                &at,
+                &format!("Attachment: {att}"),
+            );
         }
         mail_keys.push((ek, m.in_reply_to.clone(), at, quote));
     }
@@ -382,8 +388,14 @@ In-Reply-To: <m1@acme.example>\n\
 Confirmed!\n";
         assert!(sniff_mbox(mbox));
         let ex = convert(mbox).unwrap();
-        assert_eq!(ex.graph.nodes.iter().filter(|n| n.kind == "Email").count(), 2);
-        assert_eq!(ex.graph.nodes.iter().filter(|n| n.kind == "Person").count(), 2);
+        assert_eq!(
+            ex.graph.nodes.iter().filter(|n| n.kind == "Email").count(),
+            2
+        );
+        assert_eq!(
+            ex.graph.nodes.iter().filter(|n| n.kind == "Person").count(),
+            2
+        );
         assert!(ex.graph.edges.iter().any(|e| e.kind == "REPLIES_TO"));
         assert!(ex.graph.edges.iter().any(|e| e.kind == "SENT"));
         assert!(ex.graph.edges.iter().any(|e| e.kind == "SENT_TO"));

@@ -249,76 +249,75 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
     let mut rows: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
     let mut skip = 0usize;
 
-    let flush_sheet = |sname: &str,
-                       rows: &mut BTreeMap<u32, BTreeMap<u32, String>>,
-                       doc: &mut Document| {
-        if rows.is_empty() {
-            debug!(sheet = sname, "empty ods sheet");
-            return;
-        }
-        let min_col = rows
-            .values()
-            .flat_map(|r| r.keys())
-            .copied()
-            .min()
-            .unwrap_or(1);
-        let max_col = rows
-            .values()
-            .flat_map(|r| r.keys())
-            .copied()
-            .max()
-            .unwrap_or(1);
-        let mut block: Vec<String> = Vec::new();
-        let mut block_chars = 0usize;
-        let mut first_row = 0u32;
-        let mut last_row = 0u32;
-        let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
-            if block.is_empty() {
+    let flush_sheet =
+        |sname: &str, rows: &mut BTreeMap<u32, BTreeMap<u32, String>>, doc: &mut Document| {
+            if rows.is_empty() {
+                debug!(sheet = sname, "empty ods sheet");
                 return;
             }
-            let range = format!(
-                "{}{}:{}{}",
-                col_name(min_col),
-                first,
-                col_name(max_col),
-                last
+            let min_col = rows
+                .values()
+                .flat_map(|r| r.keys())
+                .copied()
+                .min()
+                .unwrap_or(1);
+            let max_col = rows
+                .values()
+                .flat_map(|r| r.keys())
+                .copied()
+                .max()
+                .unwrap_or(1);
+            let mut block: Vec<String> = Vec::new();
+            let mut block_chars = 0usize;
+            let mut first_row = 0u32;
+            let mut last_row = 0u32;
+            let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
+                if block.is_empty() {
+                    return;
+                }
+                let range = format!(
+                    "{}{}:{}{}",
+                    col_name(min_col),
+                    first,
+                    col_name(max_col),
+                    last
+                );
+                doc.segments.push(Segment::text(
+                    Role::Table,
+                    Locator {
+                        sheet: Some(sname.to_string()),
+                        cell_range: Some(range),
+                        ..Locator::default()
+                    },
+                    block.join("\n"),
+                ));
+                block.clear();
+            };
+            for (r, cells) in rows.iter() {
+                if block.is_empty() {
+                    first_row = *r;
+                    block_chars = 0;
+                }
+                let line = (min_col..=max_col)
+                    .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                block_chars += line.len() + 1;
+                block.push(line);
+                last_row = *r;
+                if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
+                    emit(&mut block, first_row, last_row, doc);
+                }
+            }
+            emit(&mut block, first_row, last_row, doc);
+            info!(
+                sheet = sname,
+                rows = rows.len(),
+                cols = max_col - min_col + 1,
+                "ods sheet read"
             );
-            doc.segments.push(Segment::text(
-                Role::Table,
-                Locator {
-                    sheet: Some(sname.to_string()),
-                    cell_range: Some(range),
-                    ..Locator::default()
-                },
-                block.join("\n"),
-            ));
-            block.clear();
+            rows.clear();
         };
-        for (r, cells) in rows.iter() {
-            if block.is_empty() {
-                first_row = *r;
-                block_chars = 0;
-            }
-            let line = (min_col..=max_col)
-                .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(",");
-            block_chars += line.len() + 1;
-            block.push(line);
-            last_row = *r;
-            if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
-                emit(&mut block, first_row, last_row, doc);
-            }
-        }
-        emit(&mut block, first_row, last_row, doc);
-        info!(
-            sheet = sname,
-            rows = rows.len(),
-            cols = max_col - min_col + 1,
-            "ods sheet read"
-        );
-        rows.clear();
-    };
 
     let res = walk(&xml, |ev| match ev {
         Ev::Start { ref name, .. } => match name.as_str() {
@@ -382,7 +381,9 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
                 let displayed = cell_text.trim().to_string();
                 // Prefer ISO date-value for date cells, else displayed text, else raw value.
                 let val = match (&cell_attr_val, displayed.is_empty()) {
-                    (Some(attr), _) if attr.len() >= 10 && attr.as_bytes().get(4) == Some(&b'-') => {
+                    (Some(attr), _)
+                        if attr.len() >= 10 && attr.as_bytes().get(4) == Some(&b'-') =>
+                    {
                         attr.clone()
                     }
                     (_, false) => displayed,
@@ -484,7 +485,11 @@ pub(crate) fn odp(data: &[u8]) -> crate::Result<Document> {
             "p" | "h" if in_page && table_depth == 0 => para.clear(),
             "s" if in_page => {
                 let n = ev.attr("c").and_then(|c| c.parse().ok()).unwrap_or(1usize);
-                let target = if table_depth > 0 { &mut cell } else { &mut para };
+                let target = if table_depth > 0 {
+                    &mut cell
+                } else {
+                    &mut para
+                };
                 target.push_str(&" ".repeat(n.min(64)));
             }
             "tab" | "line-break" if in_page => {
@@ -596,11 +601,7 @@ pub(crate) fn odp(data: &[u8]) -> crate::Result<Document> {
             doc.segments.len()
         ));
     }
-    info!(
-        slides = slide_no,
-        segments = doc.segments.len(),
-        "odp read"
-    );
+    info!(slides = slide_no, segments = doc.segments.len(), "odp read");
     Ok(doc)
 }
 

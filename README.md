@@ -557,7 +557,7 @@ Every key maps to an IRI through `@context`, so an RDF parser keeps every value 
     "ai_calls": 1,
     "route": "small",
     "contract": "auto-ontology-mcp",
-    "contract_version": "1.2"
+    "contract_version": "1.3"
   },
   "source": {
     "title": "Architecture Review Note",
@@ -633,7 +633,7 @@ meeting.txt · diagram.png · standup.wav · demo.mp4
 | `glossary` | `save_glossary` | Abbreviations and jargon |
 | `source` | `source` of `add_records`, `save_concept`, `save_passages` | Where every fact came from |
 
-**A versioned contract.** Every `auto_ontology_mcp` response carries `meta.contract: "auto-ontology-mcp"` and `meta.contract_version: "1.2"` (1.1 adds lineage notes and `source.tags`; 1.2 adds the schema on the entity Terms and lists in `meta.warnings` what the store cannot keep, such as cardinality and constraints, by kind and count; every older field is unchanged). [`tests/aom_contract.rs`](tests/aom_contract.rs) checks each emitted object against the real argument schemas of `define_entity`, `add_records`, `save_concept`, `save_passages` and `save_glossary`, copied from the auto-ontology-mcp repository into `tests/fixtures/aom/`, and checks that the same company named in two different documents gets the same key and the same id.
+**A versioned contract.** Every `auto_ontology_mcp` response carries `meta.contract: "auto-ontology-mcp"` and `meta.contract_version: "1.3"` (1.1 adds lineage notes and `source.tags`; 1.2 adds the schema on the entity Terms and lists in `meta.warnings` what the store cannot keep; 1.3 adds `define_entity.ontology` for type-level rules, column `key` and `constraints`, `source.authority` when `source.tags` contains `authority`, record `_valid_from` / `_valid_until` metadata, and narrows `meta.warnings` to rules the store still drops such as non-ref relation cardinality and relation-level constraints; every older field is unchanged). [`tests/aom_contract.rs`](tests/aom_contract.rs) checks each emitted object against the real argument schemas of `define_entity`, `add_records`, `save_concept`, `save_passages` and `save_glossary`, copied from the auto-ontology-mcp repository into `tests/fixtures/aom/`, and checks that the same company named in two different documents gets the same key and the same id.
 
 **Keys it already knows.** Pass the entities your store already holds and the same thing comes back under the same name and key, whatever the document called it:
 
@@ -649,7 +649,7 @@ ontology-anything extract minutes.pdf --known-entities known.yaml -f auto_ontolo
   keys: { ticker: ACME }
 ```
 
-Over HTTP and gRPC the same list goes in `"known_entities"` of the options. `--schema` also takes a schema exported from auto-ontology-mcp (`export_ontology`, a list of `define_entity` objects, or a whole `auto_ontology_mcp` response): columns become properties, `keys` stay keys, `enum_values` stay enum values, and each `ref:<Entity>` column becomes a relation. Links between entity Terms come back too: `is_a` as `subclass_of`, `same_as` as `same_as` (the mappings Meta Ontology Lean writes), and any other verb as a relation type. So a store that took this tool's output gives back the same relation types, and extracting again yields the same relations. Rules come along too: a Term or its `spec` may write `subclass_of`, `disjoint_with`, `same_as`, `iri`, `key` and `constraints`, a column `enum`, `unit`, `unique`, `pattern`, `min`, `max` and, on a ref column, `cardinality`, and a join between two entity tables gives its ref column's cardinality. Whatever the export holds that the reader skips, such as an unknown rule key, a constraint the schema cannot check or links between concepts, is printed on stderr and listed in `meta.warnings` by kind and count.
+Over HTTP and gRPC the same list goes in `"known_entities"` of the options. Both `--known-entities` and API `"known_entities"` also unwrap `export_ontology(known_entities=true)` tool replies (`{"format": "json"|"yaml", "document": "..."}`). `--schema` also takes a schema exported from auto-ontology-mcp (`export_ontology`, a list of `define_entity` objects, or a whole `auto_ontology_mcp` response): columns become properties, `keys` stay keys, `enum_values` stay enum values, and each `ref:<Entity>` column becomes a relation. Links between entity Terms come back too: `is_a` as `subclass_of`, `same_as` as `same_as` (the mappings Meta Ontology Lean writes), and any other verb as a relation type. So a store that took this tool's output gives back the same relation types, and extracting again yields the same relations. Rules come along too: a Term, its `spec`, or its `ontology` block may write `subclass_of`, `disjoint_with`, `same_as`, `iri`, `key`, `enum`, `unit`, `cardinality` and `constraints`, a column `key`, `enum`, `unit`, `unique`, `pattern`, `min`, `max`, `constraints`, `iri`, `same_as`, `subclass_of` and, on a ref column, `cardinality` (string or `{min, max}`), and a join between two entity tables gives its ref column's cardinality. Whatever the export holds that the reader skips, such as an unknown rule key, a free-text constraint the schema cannot check or links between concepts, is printed on stderr and listed in `meta.warnings` by kind and count.
 
 ```bash
 curl -X POST localhost:8080/v1/ontology/extract \

@@ -410,19 +410,17 @@ fn split_pipe_line(line: &str) -> Option<Vec<String>> {
         return None;
     }
     // Markdown pipe row (`| a | b |`) or PDF layout pipe row (`a | b`).
-    let cells: Vec<String> = if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2 {
-        trimmed[1..trimmed.len() - 1]
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect()
-    } else if trimmed.contains(" | ") {
-        trimmed
-            .split(" | ")
-            .map(|c| c.trim().to_string())
-            .collect()
-    } else {
-        return None;
-    };
+    let cells: Vec<String> =
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2 {
+            trimmed[1..trimmed.len() - 1]
+                .split('|')
+                .map(|c| c.trim().to_string())
+                .collect()
+        } else if trimmed.contains(" | ") {
+            trimmed.split(" | ").map(|c| c.trim().to_string()).collect()
+        } else {
+            return None;
+        };
     (cells.len() >= 2 && cells.iter().any(|c| !c.is_empty())).then_some(cells)
 }
 
@@ -439,9 +437,7 @@ fn looks_like_data_row(cells: &[String]) -> bool {
     cells.iter().any(|c| {
         let t = c.trim();
         !t.is_empty()
-            && (t.chars().any(|ch| ch.is_ascii_digit())
-                || t.starts_with('$')
-                || t.ends_with('%'))
+            && (t.chars().any(|ch| ch.is_ascii_digit()) || t.starts_with('$') || t.ends_with('%'))
     })
 }
 
@@ -477,10 +473,8 @@ impl Document {
                 }
                 let rows = std::mem::take(block);
                 let width = rows[0].len();
-                let mut rows: Vec<Vec<String>> = rows
-                    .into_iter()
-                    .filter(|r| !is_md_separator(r))
-                    .collect();
+                let mut rows: Vec<Vec<String>> =
+                    rows.into_iter().filter(|r| !is_md_separator(r)).collect();
                 if rows.is_empty() {
                     return;
                 }
@@ -669,7 +663,11 @@ mod tests {
         ));
 
         let tables = doc.tables();
-        assert_eq!(tables.len(), 1, "three pages should stitch into one logical table");
+        assert_eq!(
+            tables.len(),
+            1,
+            "three pages should stitch into one logical table"
+        );
         let t = &tables[0];
         assert_eq!(
             t.headers,

@@ -896,7 +896,10 @@ pub fn ods(title: &str, sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
         esc(title)
     );
     zip_of(&[
-        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet".into()),
+        (
+            "mimetype",
+            "application/vnd.oasis.opendocument.spreadsheet".into(),
+        ),
         ("meta.xml", meta),
         ("content.xml", content),
     ])
@@ -954,7 +957,10 @@ pub fn odp(title: &str, slides: &[(&[&str], &[&[&str]], Option<&str>)]) -> Vec<u
         esc(title)
     );
     zip_of(&[
-        ("mimetype", "application/vnd.oasis.opendocument.presentation".into()),
+        (
+            "mimetype",
+            "application/vnd.oasis.opendocument.presentation".into(),
+        ),
         ("meta.xml", meta),
         ("content.xml", content),
     ])

@@ -19,7 +19,7 @@
 //! warnings.
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::turtle::upper_snake;
 use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
@@ -116,6 +116,7 @@ struct Reader<'a> {
     entity_defs: Vec<String>,
     constraints: Vec<SchemaConstraint>,
     relations: Vec<RelationTypeDef>,
+    ref_rel_names: HashMap<(String, String), String>,
     unread: Vec<(String, Vec<String>)>,
     _root: &'a Value,
 }
@@ -217,15 +218,27 @@ impl Reader<'_> {
         et
     }
 
-    fn property(&mut self, et: &mut EntityTypeDef, p: &str, pd: &Value) {
-        let at = format!("{}.{p}", et.name);
-        let rel = |name: &str, target: String, card: &str| RelationTypeDef {
-            name: upper_snake(p.strip_suffix("_id").unwrap_or(p)),
+    fn add_relation(&mut self, source: &str, prop: &str, target: String, card: &str, pd: &Value) {
+        let base = upper_snake(prop.strip_suffix("_id").unwrap_or(prop));
+        let mut name = base.clone();
+        if self.relations.iter().any(|r| r.name == name) {
+            let prefixed = format!("{}_{}", upper_snake(source), base);
+            name = prefixed.clone();
+            let mut n = 2usize;
+            while self.relations.iter().any(|r| r.name == name) {
+                name = format!("{prefixed}_{n}");
+                n += 1;
+            }
+        }
+        self.ref_rel_names
+            .insert((source.to_string(), prop.to_string()), name.clone());
+        self.relations.push(RelationTypeDef {
+            name,
             description: pd
                 .get("description")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            source: name.to_string(),
+            source: source.to_string(),
             target,
             properties: BTreeMap::new(),
             cardinality: Some(card.to_string()),
@@ -233,13 +246,17 @@ impl Reader<'_> {
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
-        };
+        });
+    }
+
+    fn property(&mut self, et: &mut EntityTypeDef, p: &str, pd: &Value) {
+        let at = format!("{}.{p}", et.name);
         if let Some(t) = self.entity_ref(pd) {
-            self.relations.push(rel(&et.name, t, "many_to_one"));
+            self.add_relation(&et.name, p, t, "many_to_one", pd);
             return;
         }
         if let Some(t) = pd.get("items").and_then(|i| self.entity_ref(i)) {
-            self.relations.push(rel(&et.name, t, "one_to_many"));
+            self.add_relation(&et.name, p, t, "one_to_many", pd);
             return;
         }
         self.scan_unread(pd, &at);
@@ -323,6 +340,7 @@ pub fn schema_from_json_schema_with_warnings(
         entity_defs: entity_defs.clone(),
         constraints: Vec::new(),
         relations: Vec::new(),
+        ref_rel_names: HashMap::new(),
         unread: Vec::new(),
         _root: v,
     };
@@ -341,10 +359,10 @@ pub fn schema_from_json_schema_with_warnings(
     if entity_types.is_empty() {
         return Err("the JSON Schema defines no object in $defs, definitions or properties".into());
     }
-    let names: Vec<String> = r.relations.iter().map(|x| x.name.clone()).collect();
-    super::sql::required_links_to_counts(&mut r.constraints, &r.relations, |_, prop| {
-        let rel = upper_snake(prop.strip_suffix("_id").unwrap_or(prop));
-        names.contains(&rel).then_some(rel)
+    super::sql::required_links_to_counts(&mut r.constraints, &r.relations, |ent, prop| {
+        r.ref_rel_names
+            .get(&(ent.to_string(), prop.to_string()))
+            .cloned()
     });
     let warnings: Vec<String> = r
         .unread

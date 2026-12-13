@@ -92,7 +92,9 @@ fn has_rel(doc: &Value, ty: &str, src_name: &str, dst_name: &str) -> bool {
             .unwrap_or("")
     };
     relations(doc).iter().any(|r| {
-        r["type"] == ty && name_of(&r["source_id"]) == src_name && name_of(&r["target_id"]) == dst_name
+        r["type"] == ty
+            && name_of(&r["source_id"]) == src_name
+            && name_of(&r["target_id"]) == dst_name
     })
 }
 
@@ -142,8 +144,20 @@ async fn new_formats_ods_and_odp_extract_offline_with_locators() {
                 "Engineers",
                 &[
                     &["person", "role", "project", "language", "organization"],
-                    &["Alex Chen", "CTO", "Ontology Engine", "Rust", "Core Platform"],
-                    &["Hana Kim", "Designer", "Review Console", "TypeScript", "DX Team"],
+                    &[
+                        "Alex Chen",
+                        "CTO",
+                        "Ontology Engine",
+                        "Rust",
+                        "Core Platform",
+                    ],
+                    &[
+                        "Hana Kim",
+                        "Designer",
+                        "Review Console",
+                        "TypeScript",
+                        "DX Team",
+                    ],
                 ],
             ),
             (
@@ -178,7 +192,13 @@ async fn new_formats_ods_and_odp_extract_offline_with_locators() {
             &["Team Roster"],
             &[
                 &["person", "role", "project", "language", "organization"],
-                &["Alex Chen", "CTO", "Ontology Engine", "Rust", "Core Platform"],
+                &[
+                    "Alex Chen",
+                    "CTO",
+                    "Ontology Engine",
+                    "Rust",
+                    "Core Platform",
+                ],
             ],
             Some("Speaker note about launch."),
         )],
@@ -189,7 +209,9 @@ async fn new_formats_ods_and_odp_extract_offline_with_locators() {
     assert!(conv
         .segments
         .iter()
-        .any(|s| s.role == oa_convert::Role::Notes && s.locator.slide == Some(1) && s.locator.section.as_deref() == Some("notes")));
+        .any(|s| s.role == oa_convert::Role::Notes
+            && s.locator.slide == Some(1)
+            && s.locator.section.as_deref() == Some("notes")));
     assert!(conv
         .segments
         .iter()
@@ -213,12 +235,24 @@ async fn new_formats_tar_and_tar_gz_real_archives_and_security_limits() {
 
     // Create real TAR and TAR.GZ archives using the system `tar` binary (includes PAX headers on macOS!).
     let st1 = Command::new("tar")
-        .args(["-cf", tar_path.to_str().unwrap(), "-C", "examples/mixed", "."])
+        .args([
+            "-cf",
+            tar_path.to_str().unwrap(),
+            "-C",
+            "examples/mixed",
+            ".",
+        ])
         .status()
         .expect("tar installed");
     assert!(st1.success());
     let st2 = Command::new("tar")
-        .args(["-czf", tgz_path.to_str().unwrap(), "-C", "examples/mixed", "."])
+        .args([
+            "-czf",
+            tgz_path.to_str().unwrap(),
+            "-C",
+            "examples/mixed",
+            ".",
+        ])
         .status()
         .expect("tar installed");
     assert!(st2.success());
@@ -235,12 +269,19 @@ async fn new_formats_tar_and_tar_gz_real_archives_and_security_limits() {
             .filter_map(|p| p["file"].as_str())
             .collect();
         assert!(
-            files.contains(&"launch.ics") && files.contains(&"team.vcf") && files.contains(&"standup.txt"),
+            files.contains(&"launch.ics")
+                && files.contains(&"team.vcf")
+                && files.contains(&"standup.txt"),
             "{}: expected cross-file provenance, got {files:?}",
             path.display()
         );
         assert!(has_rel(&doc, "WORKS_AT", "Priya Natarajan", "Acme Labs"));
-        assert!(has_rel(&doc, "CALLS", "verifier.verify", "engine.quotes.locate"));
+        assert!(has_rel(
+            &doc,
+            "CALLS",
+            "verifier.verify",
+            "engine.quotes.locate"
+        ));
     }
 
     // Nested archive: TAR.GZ inside ZIP.
@@ -248,7 +289,12 @@ async fn new_formats_tar_and_tar_gz_real_archives_and_security_limits() {
     let outer_zip = fixtures::zip_bytes(&[("bundle/mixed.tar.gz", &inner_tgz)]);
     let engine = offline_engine();
     let nested = engine
-        .extract_sync(&outer_zip, "outer.zip".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            &outer_zip,
+            "outer.zip".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(nested["meta"]["ai_calls"], 0);
@@ -257,12 +303,17 @@ async fn new_formats_tar_and_tar_gz_real_archives_and_security_limits() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|p| p["file"].as_str().is_some_and(|f| f.starts_with("bundle/mixed.tar.gz/"))));
+        .any(|p| p["file"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("bundle/mixed.tar.gz/"))));
 
     // Security guards: path traversal (`../`) skipped and gzip bomb rejected.
     let evil_tar = fixtures::tar_bytes(&[
         ("../etc/passwd", b"root:x:0:0"),
-        ("safe.vcf", b"BEGIN:VCARD\nVERSION:3.0\nFN:Safe User\nEND:VCARD\n"),
+        (
+            "safe.vcf",
+            b"BEGIN:VCARD\nVERSION:3.0\nFN:Safe User\nEND:VCARD\n",
+        ),
     ]);
     let cfg = PreprocessingConfig::default();
     let mut walk = Walk::new();
@@ -287,7 +338,10 @@ async fn new_formats_tar_and_tar_gz_real_archives_and_security_limits() {
     let err = preprocess_archive(&bomb_gz, ArchiveKind::TarGz, None, &cfg, &mut bomb_walk)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("gzip bomb") || err.contains("compression ratio"), "{err}");
+    assert!(
+        err.contains("gzip bomb") || err.contains("compression ratio"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -400,7 +454,12 @@ In-Reply-To: <m1@acme.example>\n\
 \n\
 Approved.\n";
     let doc = engine
-        .extract_sync(mbox.as_bytes(), "inbox.mbox".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            mbox.as_bytes(),
+            "inbox.mbox".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
@@ -410,7 +469,12 @@ Approved.\n";
     assert!(has_rel(&doc, "SENT", "Alice Park", "온톨로지 출시"));
     assert!(has_rel(&doc, "SENT_TO", "온톨로지 출시", "Priya Natarajan"));
     assert!(has_rel(&doc, "CC", "온톨로지 출시", "Mateo Alvarez"));
-    assert!(has_rel(&doc, "HAS_ATTACHMENT", "온톨로지 출시", "roadmap.pdf"));
+    assert!(has_rel(
+        &doc,
+        "HAS_ATTACHMENT",
+        "온톨로지 출시",
+        "roadmap.pdf"
+    ));
     assert!(has_rel(&doc, "REPLIES_TO", "Re: Launch", "온톨로지 출시"));
 
     // 2. RSS 2.0 and Atom feeds (including content-sniffed generic `.xml`).
@@ -438,9 +502,24 @@ Approved.\n";
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
     assert_all_provenance_located(&doc);
-    assert!(has_rel(&doc, "PUBLISHED", "Ontology Weekly", "Pure Rust SQLite Reader"));
-    assert!(has_rel(&doc, "AUTHORED_BY", "Pure Rust SQLite Reader", "Alice Park"));
-    assert!(has_rel(&doc, "TAGGED_WITH", "Pure Rust SQLite Reader", "Rust"));
+    assert!(has_rel(
+        &doc,
+        "PUBLISHED",
+        "Ontology Weekly",
+        "Pure Rust SQLite Reader"
+    ));
+    assert!(has_rel(
+        &doc,
+        "AUTHORED_BY",
+        "Pure Rust SQLite Reader",
+        "Alice Park"
+    ));
+    assert!(has_rel(
+        &doc,
+        "TAGGED_WITH",
+        "Pure Rust SQLite Reader",
+        "Rust"
+    ));
 
     // 3. BibTeX bibliography.
     let bib = r#"
@@ -455,15 +534,34 @@ Approved.\n";
 }
 "#;
     let doc = engine
-        .extract_sync(bib.as_bytes(), "refs.bib".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            bib.as_bytes(),
+            "refs.bib".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
     assert_all_provenance_located(&doc);
-    let pub_ent = entity(&doc, "Publication", "Verified Knowledge Graphs from Any File");
+    let pub_ent = entity(
+        &doc,
+        "Publication",
+        "Verified Knowledge Graphs from Any File",
+    );
     assert_eq!(pub_ent["properties"]["doi"], "10.5555/oa.2026.01");
-    assert!(has_rel(&doc, "AUTHORED", "Alex Chen", "Verified Knowledge Graphs from Any File"));
-    assert!(has_rel(&doc, "AUTHORED", "Priya Natarajan", "Verified Knowledge Graphs from Any File"));
+    assert!(has_rel(
+        &doc,
+        "AUTHORED",
+        "Alex Chen",
+        "Verified Knowledge Graphs from Any File"
+    ));
+    assert!(has_rel(
+        &doc,
+        "AUTHORED",
+        "Priya Natarajan",
+        "Verified Knowledge Graphs from Any File"
+    ));
     assert!(has_rel(
         &doc,
         "PUBLISHED_IN",
@@ -499,7 +597,12 @@ Approved.\n";
   </Document>
 </kml>"#;
     let doc = engine
-        .extract_sync(kml.as_bytes(), "campus.kml".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            kml.as_bytes(),
+            "campus.kml".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
@@ -533,7 +636,12 @@ Approved.\n";
     assert_eq!(doc["meta"]["ai_calls"], 0);
     assert_all_provenance_located(&doc);
     assert!(has_rel(&doc, "REPLIED_TO", "Hana Kim", "Alex Chen"));
-    assert!(has_rel(&doc, "PARTICIPATES_IN", "Hana Kim", "Core Engineering"));
+    assert!(has_rel(
+        &doc,
+        "PARTICIPATES_IN",
+        "Hana Kim",
+        "Core Engineering"
+    ));
     assert!(relations(&doc).iter().any(|r| r["type"] == "MENTIONS"));
 }
 
@@ -554,7 +662,12 @@ CREATE TABLE orders (\n\
 CREATE VIEW customer_orders AS\n\
   SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer_id = c.id;\n";
     let doc = engine
-        .extract_sync(sql.as_bytes(), "schema.sql".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            sql.as_bytes(),
+            "schema.sql".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
@@ -599,13 +712,24 @@ CREATE VIEW customer_orders AS\n\
     for (file, src, (caller, callee), (module, imp)) in cases {
         let ct = content_type_for(Path::new(file)).map(str::to_string);
         let doc = engine
-            .extract_sync(src.as_bytes(), (*file).into(), ct, ExtractionOptions::default())
+            .extract_sync(
+                src.as_bytes(),
+                (*file).into(),
+                ct,
+                ExtractionOptions::default(),
+            )
             .await
             .unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(doc["meta"]["ai_calls"], 0, "{file}");
         assert_all_provenance_located(&doc);
-        assert!(has_rel(&doc, "CALLS", caller, callee), "{file}: missing CALLS {caller} -> {callee}");
-        assert!(has_rel(&doc, "IMPORTS", module, imp), "{file}: missing IMPORTS {module} -> {imp}");
+        assert!(
+            has_rel(&doc, "CALLS", caller, callee),
+            "{file}: missing CALLS {caller} -> {callee}"
+        );
+        assert!(
+            has_rel(&doc, "IMPORTS", module, imp),
+            "{file}: missing IMPORTS {module} -> {imp}"
+        );
     }
 }
 
@@ -623,8 +747,20 @@ async fn existing_formats_docx_pptx_hwp_hwpx_tables_parse_offline() {
     };
     let table: &[&[&str]] = &[
         &["person", "role", "project", "language", "organization"],
-        &["Alex Chen", "CTO", "Ontology Engine", "Rust", "Core Platform"],
-        &["Hana Kim", "Designer", "Review Console", "TypeScript", "DX Team"],
+        &[
+            "Alex Chen",
+            "CTO",
+            "Ontology Engine",
+            "Rust",
+            "Core Platform",
+        ],
+        &[
+            "Hana Kim",
+            "Designer",
+            "Review Console",
+            "TypeScript",
+            "DX Team",
+        ],
     ];
 
     // DOCX multi-row table
@@ -707,7 +843,10 @@ fn existing_formats_eml_cjk_charsets_and_xlsx_serial_dates() {
     let doc_kr = oa_convert::convert(&eml_kr, None).unwrap();
     assert_eq!(doc_kr.title.as_deref(), Some("프로젝트 일정 공유"));
     let body_kr = doc_kr.segments[1].as_text().unwrap();
-    assert!(body_kr.contains("김철수 CTO가 온톨로지 엔진을 설계합니다."), "{body_kr}");
+    assert!(
+        body_kr.contains("김철수 CTO가 온톨로지 엔진을 설계합니다."),
+        "{body_kr}"
+    );
     assert!(!body_kr.contains('\u{FFFD}'));
 
     let (jp_body, _, _) = encoding_rs::SHIFT_JIS.encode("田中太郎がシステムを開発します。");
@@ -751,7 +890,10 @@ fn existing_formats_eml_cjk_charsets_and_xlsx_serial_dates() {
     ]);
     let conv = oa_convert::convert(&xlsx, None).unwrap();
     let csv = conv.segments[0].as_text().unwrap();
-    assert!(csv.contains("C-100,2024-03-14,2024-12-14T09:00:00"), "got:\n{csv}");
+    assert!(
+        csv.contains("C-100,2024-03-14,2024-12-14T09:00:00"),
+        "got:\n{csv}"
+    );
 }
 
 #[tokio::test]
@@ -761,7 +903,12 @@ async fn existing_formats_vcard_qp_ics_vtodo_whatsapp_iso_and_kakao_csv() {
     // 1. vCard with QUOTED-PRINTABLE Korean name & soft line break.
     let vcf = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=EA=B9=80=\r\n=ED=95=98=EB=82=98\r\nORG;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=EC=95=84=ED=8B=80=EB=9D=BC=EC=8A=A4\r\nEMAIL:hana@atlas.example\r\nEND:VCARD\r\n";
     let doc = engine
-        .extract_sync(vcf.as_bytes(), "kr.vcf".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            vcf.as_bytes(),
+            "kr.vcf".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(doc["meta"]["ai_calls"], 0);
@@ -771,19 +918,39 @@ async fn existing_formats_vcard_qp_ics_vtodo_whatsapp_iso_and_kakao_csv() {
     // 2. iCalendar VTODO task extraction.
     let ics = "BEGIN:VCALENDAR\nX-WR-CALNAME:Sprint 12\nBEGIN:VTODO\nUID:todo-1\nSUMMARY:Ship SQLite reader\nDUE:20261220T180000Z\nSTATUS:IN-PROCESS\nORGANIZER;CN=Alex Chen:mailto:alex@acme.example\nATTENDEE;CN=Hana Kim:mailto:hana@acme.example\nEND:VTODO\nEND:VCALENDAR\n";
     let doc = engine
-        .extract_sync(ics.as_bytes(), "tasks.ics".into(), None, ExtractionOptions::default())
+        .extract_sync(
+            ics.as_bytes(),
+            "tasks.ics".into(),
+            None,
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     let task = entity(&doc, "Task", "Ship SQLite reader");
     assert_eq!(task["properties"]["due"], "2026-12-20T18:00:00Z");
     assert_eq!(task["properties"]["status"], "IN-PROCESS");
-    assert!(has_rel(&doc, "ORGANIZES", "Alex Chen", "Ship SQLite reader"));
-    assert!(has_rel(&doc, "ASSIGNED_TO", "Ship SQLite reader", "Hana Kim"));
+    assert!(has_rel(
+        &doc,
+        "ORGANIZES",
+        "Alex Chen",
+        "Ship SQLite reader"
+    ));
+    assert!(has_rel(
+        &doc,
+        "ASSIGNED_TO",
+        "Ship SQLite reader",
+        "Hana Kim"
+    ));
 
     // 3. WhatsApp ISO YYYY-MM-DD timestamps (previously corrupted to year 2014!).
     let wa = "[2026-12-14, 09:00:12] Alex Chen: First message\n[2026-12-14, 09:05:30] Hana Kim: Second message\n[2026-12-14, 09:07:00] Alex Chen: Third message\n";
     let doc = engine
-        .extract_sync(wa.as_bytes(), "wa_iso.txt".into(), Some("text/plain".into()), ExtractionOptions::default())
+        .extract_sync(
+            wa.as_bytes(),
+            "wa_iso.txt".into(),
+            Some("text/plain".into()),
+            ExtractionOptions::default(),
+        )
         .await
         .unwrap();
     let msg = entities(&doc)
@@ -824,8 +991,12 @@ fn existing_formats_xml_toml_folder_walk_and_real_repo_files() {
     .unwrap();
 
     let walked = walk_inputs(dir.path()).unwrap();
-    assert!(walked.iter().any(|(p, ct)| p.ends_with("team.xml") && *ct == Some("application/xml")));
-    assert!(walked.iter().any(|(p, ct)| p.ends_with("team.toml") && *ct == Some("application/toml")));
+    assert!(walked
+        .iter()
+        .any(|(p, ct)| p.ends_with("team.xml") && *ct == Some("application/xml")));
+    assert!(walked
+        .iter()
+        .any(|(p, ct)| p.ends_with("team.toml") && *ct == Some("application/toml")));
 
     // Extract both XML and TOML offline with schema!
     for f in ["team.xml", "team.toml"] {
@@ -854,9 +1025,13 @@ fn existing_formats_xml_toml_folder_walk_and_real_repo_files() {
     assert_eq!(py_doc["meta"]["ai_calls"], 0);
     assert!(entities(&py_doc).len() >= 10);
 
-    let pdf_bytes = std::fs::read("crates/oa-convert/tests/pdf-gold/chrome-table-en-borderless.pdf").unwrap();
+    let pdf_bytes =
+        std::fs::read("crates/oa-convert/tests/pdf-gold/chrome-table-en-borderless.pdf").unwrap();
     let pdf_doc = oa_convert::convert(&pdf_bytes, None).unwrap();
-    assert!(!pdf_doc.tables().is_empty(), "real PDF gold table should reconstruct");
+    assert!(
+        !pdf_doc.tables().is_empty(),
+        "real PDF gold table should reconstruct"
+    );
 }
 
 // =======================================================================================
@@ -905,7 +1080,12 @@ fn folder_merge_unifies_mixed_formats_and_links_by_email_and_keys() {
         .unwrap();
     assert!(st.success());
 
-    let doc = cli_json(&["extract", dir.path().to_str().unwrap(), "--offline", "--merge"]);
+    let doc = cli_json(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--offline",
+        "--merge",
+    ]);
     assert_eq!(doc["meta"]["ai_calls"], 0);
     assert_all_provenance_located(&doc);
 
@@ -935,7 +1115,12 @@ fn folder_merge_unifies_mixed_formats_and_links_by_email_and_keys() {
         .iter()
         .filter_map(|p| p["file"].as_str())
         .collect();
-    for expected in ["01_calendar.ics", "02_contacts.vcf", "03_mail.mbox", "04_chat.txt"] {
+    for expected in [
+        "01_calendar.ics",
+        "02_contacts.vcf",
+        "03_mail.mbox",
+        "04_chat.txt",
+    ] {
         assert!(
             prov_files.contains(&expected),
             "merged Priya provenance missing {expected}: {prov_files:?}"
@@ -945,8 +1130,18 @@ fn folder_merge_unifies_mixed_formats_and_links_by_email_and_keys() {
     // Relations from all 4 files now attach to the single unified `Priya Natarajan` node!
     assert!(has_rel(&doc, "ATTENDS", "Priya Natarajan", "Launch Review"));
     assert!(has_rel(&doc, "WORKS_AT", "Priya Natarajan", "Acme Labs"));
-    assert!(has_rel(&doc, "SENT_TO", "Release Signoff", "Priya Natarajan"));
-    assert!(has_rel(&doc, "PARTICIPATES_IN", "Priya Natarajan", "04_chat"));
+    assert!(has_rel(
+        &doc,
+        "SENT_TO",
+        "Release Signoff",
+        "Priya Natarajan"
+    ));
+    assert!(has_rel(
+        &doc,
+        "PARTICIPATES_IN",
+        "Priya Natarajan",
+        "04_chat"
+    ));
 
     // SQLite subfolder provenance keeps relative path `db/services.sqlite`.
     let svc = entity(&doc, "Service", "Ontology Engine");
@@ -993,8 +1188,15 @@ fn folder_merge_supports_all_output_formats() {
             String::from_utf8_lossy(&out.stderr)
         );
         let text = String::from_utf8(out.stdout).unwrap();
-        assert!(text.contains(marker), "{fmt} missing {marker}: {}", &text[..text.len().min(200)]);
-        assert!(text.contains("Priya Natarajan"), "{fmt} missing Priya Natarajan");
+        assert!(
+            text.contains(marker),
+            "{fmt} missing {marker}: {}",
+            &text[..text.len().min(200)]
+        );
+        assert!(
+            text.contains("Priya Natarajan"),
+            "{fmt} missing Priya Natarajan"
+        );
     }
 
     // Multi-file format: neo4j_csv into `-o` directory

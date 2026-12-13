@@ -103,9 +103,8 @@ fn parquet_names() -> Vec<u8> {
 /// Inputs whose facts are read without a model and name no person: source code, SQL
 /// schemas, and map features. They must still extract.
 const NO_PERSON: &[&str] = &[
-    "py", "pyi", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "rs", "go", "java",
-    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "cs", "kt", "kts", "swift", "sql",
-    "geojson", "kml",
+    "py", "pyi", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "rs", "go", "java", "c",
+    "h", "cpp", "cc", "cxx", "hpp", "hh", "cs", "kt", "kts", "swift", "sql", "geojson", "kml",
 ];
 
 fn sqlite_sample() -> Vec<u8> {

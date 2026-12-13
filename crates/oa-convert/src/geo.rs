@@ -30,8 +30,7 @@ pub(crate) fn sniff_gpx(head: &str) -> bool {
 pub(crate) fn sniff_kml(head: &str) -> bool {
     let probe = &head[..head.len().min(2048)];
     let low = probe.to_ascii_lowercase();
-    low.contains("<kml")
-        || (low.contains("<placemark") && low.contains("opengis.net/kml"))
+    low.contains("<kml") || (low.contains("<placemark") && low.contains("opengis.net/kml"))
 }
 
 fn file_stem(file: Option<&str>) -> Option<String> {

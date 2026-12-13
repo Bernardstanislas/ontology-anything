@@ -828,10 +828,30 @@ async fn multipage_table_pdf_offline_preserves_page_provenance() {
             .find(|e| e["properties"]["contract_id"] == cid)
             .map(|e| e["provenance"][0]["page"].clone())
     };
-    assert_eq!(contract_page("C-3001"), Some(json!(1)), "{}", out["entities"]);
-    assert_eq!(contract_page("C-3002"), Some(json!(1)), "{}", out["entities"]);
-    assert_eq!(contract_page("C-3003"), Some(json!(2)), "{}", out["entities"]);
-    assert_eq!(contract_page("C-3004"), Some(json!(2)), "{}", out["entities"]);
+    assert_eq!(
+        contract_page("C-3001"),
+        Some(json!(1)),
+        "{}",
+        out["entities"]
+    );
+    assert_eq!(
+        contract_page("C-3002"),
+        Some(json!(1)),
+        "{}",
+        out["entities"]
+    );
+    assert_eq!(
+        contract_page("C-3003"),
+        Some(json!(2)),
+        "{}",
+        out["entities"]
+    );
+    assert_eq!(
+        contract_page("C-3004"),
+        Some(json!(2)),
+        "{}",
+        out["entities"]
+    );
 
     let suppliers: Vec<String> = names_of(&out, "Company");
     for s in [
@@ -840,7 +860,10 @@ async fn multipage_table_pdf_offline_preserves_page_provenance() {
         "Delta Polymers",
         "Ember Logistics",
     ] {
-        assert!(suppliers.contains(&s.to_string()), "missing {s} in {suppliers:?}");
+        assert!(
+            suppliers.contains(&s.to_string()),
+            "missing {s} in {suppliers:?}"
+        );
     }
     let rels: Vec<_> = relations(&out)
         .into_iter()

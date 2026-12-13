@@ -260,3 +260,54 @@ async fn known_entities_work_through_http_options() {
     let resp = app.oneshot(ask(json!([{"name": "x"}]))).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[test]
+fn known_entities_reads_wrapped_export_ontology_tool_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner_json = json!({
+        "format": "auto-ontology-mcp/v1",
+        "terms": [],
+        "known_entities": [
+            {
+                "type": "Organization",
+                "name": "Acme Corporation",
+                "aliases": ["Acme Corp", "ACME"],
+                "keys": {"ticker": "ACME"}
+            }
+        ]
+    });
+    let reply_json = json!({
+        "format": "json",
+        "document": inner_json.to_string()
+    });
+    let json_path = dir.path().join("export_reply.json");
+    std::fs::write(&json_path, reply_json.to_string()).unwrap();
+
+    let docs = write_docs(dir.path());
+    let pg = cli(&[
+        docs[0].as_str(),
+        "--schema",
+        "examples/team.schema.yaml",
+        "--offline",
+        "--known-entities",
+        json_path.to_str().unwrap(),
+    ]);
+    let want_id = stable_entity_id("Organization", "Acme Corporation");
+    let acme = entity(&pg, "Organization", "Acme Corporation");
+    assert_eq!(acme["id"], want_id.as_str());
+    assert_eq!(acme["properties"]["ticker"], "ACME");
+
+    // YAML-wrapped export_ontology(known_entities=true) reply also works through API options.
+    let inner_yaml = format!("format: auto-ontology-mcp/v1\nknown_entities:\n{KNOWN_YAML}");
+    let reply_yaml = json!({
+        "format": "yaml",
+        "document": inner_yaml
+    });
+    let opts = ontology_engine::schema::ExtractionOptions::parse(
+        &json!({ "known_entities": reply_yaml }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(opts.known_entities.len(), 1);
+    assert_eq!(opts.known_entities[0].name, "Acme Corporation");
+    assert_eq!(opts.known_entities[0].entity_type, "Organization");
+}

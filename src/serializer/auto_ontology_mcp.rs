@@ -16,7 +16,7 @@ use crate::pipeline::resolver::to_snake_case;
 /// The consumer this output is written for, stated in `meta.contract`.
 pub const CONTRACT: &str = "auto-ontology-mcp";
 /// Version of the tool-argument contract, stated in `meta.contract_version`.
-pub const CONTRACT_VERSION: &str = "1.2";
+pub const CONTRACT_VERSION: &str = "1.3";
 
 /// One line a downstream store can keep with a record: where the fact comes from and
 /// what accepted it.
@@ -308,6 +308,11 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
 /// One warning per kind of schema rule the store cannot keep, with its count and targets.
 fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
     let schema = &ir.schema;
+    let entity_names: BTreeSet<&str> = schema
+        .entity_types
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     let mut kinds: Vec<(&str, Vec<String>)> = Vec::new();
     let card: Vec<String> = schema
         .relation_types
@@ -315,11 +320,17 @@ fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
         .filter_map(|r| r.cardinality.as_ref().map(|c| format!("{} {c}", r.name)))
         .collect();
     kinds.push(("cardinality", card));
+    // Entity-level and column-level constraints are now preserved in `define_entity.ontology`
+    // and `define_entity.columns[].constraints`; only relation-targeted constraints are lost.
     kinds.push((
         "constraints",
         schema
             .constraints
             .iter()
+            .filter(|c| {
+                let (ty, _) = c.split_target();
+                !entity_names.contains(ty)
+            })
             .map(|c| format!("{} {}", c.kind, c.target))
             .collect(),
     ));
@@ -381,12 +392,64 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         let et = ir.schema.entity_types.iter().find(|t| t.name == type_name);
         let mut columns: Vec<Value> = Vec::new();
         let mut col_names: BTreeSet<String> = BTreeSet::new();
+        // Precompute declared keys (as column names) so columns can mark `key: true`.
+        let mut all_col_names: BTreeSet<String> = sn.columns.values().cloned().collect();
+        if all_col_names.is_empty() {
+            all_col_names.insert("name".to_string());
+        }
+        let keys: Vec<String> = match et.filter(|et| !et.keys.is_empty()) {
+            Some(et) => et.keys.iter().map(|k| column_name(k)).collect(),
+            None => ["name", "title"]
+                .into_iter()
+                .find(|k| all_col_names.contains(*k))
+                .map(str::to_string)
+                .or_else(|| all_col_names.iter().next().cloned())
+                .into_iter()
+                .collect(),
+        };
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| all_col_names.contains(k))
+            .collect();
+
+        let is_col_constraint_kind = |k: &str| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "unique" | "pattern" | "range"
+            )
+        };
+        let constraint_json = |c: &crate::schema::SchemaConstraint, include_target: bool| {
+            let mut obj = Map::new();
+            obj.insert("kind".into(), json!(c.kind));
+            if include_target {
+                obj.insert("target".into(), json!(c.target));
+            }
+            if !c.params.is_null() {
+                obj.insert("params".into(), c.params.clone());
+            }
+            Value::Object(obj)
+        };
+
         for prop in &sn.order {
             let name = sn.columns[prop].clone();
             if !col_names.insert(name.clone()) {
                 continue;
             }
             let display_name = to_display_name(&to_snake_case(prop));
+            let col_constraints: Vec<Value> = ir
+                .schema
+                .constraints
+                .iter()
+                .filter(|c| {
+                    let (ty, target_prop) = c.split_target();
+                    let p = target_prop.or_else(|| c.property());
+                    ty == type_name
+                        && p.is_some_and(|tp| tp == prop || column_name(tp) == name)
+                        && is_col_constraint_kind(&c.kind)
+                })
+                .map(|c| constraint_json(c, false))
+                .collect();
+            let is_key = keys.contains(&name);
             match et.and_then(|et| et.properties.get(prop)) {
                 Some(col_def) => {
                     let mut col = json!({
@@ -404,6 +467,12 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                     if let Some(ref d) = col_def.description {
                         col["description"] = json!(d);
                     }
+                    if is_key {
+                        col["key"] = json!(true);
+                    }
+                    if !col_constraints.is_empty() {
+                        col["constraints"] = json!(col_constraints);
+                    }
                     columns.push(col);
                 }
                 None => {
@@ -412,36 +481,78 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                         .and_then(|p| p.get(prop.as_str()))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    columns.push(json!({
+                    let mut col = json!({
                         "name": name,
                         "type": observed_type(values),
                         "display_name": display_name,
                         "required": false
-                    }));
+                    });
+                    if is_key {
+                        col["key"] = json!(true);
+                    }
+                    if !col_constraints.is_empty() {
+                        col["constraints"] = json!(col_constraints);
+                    }
+                    columns.push(col);
                 }
             }
         }
         if columns.is_empty() {
             col_names.insert("name".to_string());
-            columns.push(
-                json!({"name": "name", "type": "text", "display_name": "Name", "required": false}),
-            );
+            let mut col =
+                json!({"name": "name", "type": "text", "display_name": "Name", "required": false});
+            if keys.contains(&"name".to_string()) {
+                col["key"] = json!(true);
+            }
+            columns.push(col);
         }
 
-        let keys: Vec<String> = match et.filter(|et| !et.keys.is_empty()) {
-            Some(et) => et.keys.iter().map(|k| column_name(k)).collect(),
-            None => ["name", "title"]
-                .into_iter()
-                .find(|k| col_names.contains(*k))
-                .map(str::to_string)
-                .or_else(|| col_names.iter().next().cloned())
-                .into_iter()
-                .collect(),
-        };
-        let keys: Vec<String> = keys.into_iter().filter(|k| col_names.contains(k)).collect();
         keys_by_type.insert(type_name, keys.clone());
 
-        entity_defs.push(json!({
+        // Type-level ontology block (AOM-187): emitted only when at least one rule is present.
+        let mut ontology = Map::new();
+        if let Some(et) = et {
+            if let Some(ref parent) = et.subclass_of {
+                ontology.insert("subclass_of".into(), json!(parent));
+            }
+            if !et.disjoint_with.is_empty() {
+                ontology.insert("disjoint_with".into(), json!(et.disjoint_with));
+            }
+            if !et.keys.is_empty() && !keys.is_empty() {
+                ontology.insert("key".into(), json!(keys));
+            }
+            if let Some(iri) = et
+                .iri
+                .as_ref()
+                .filter(|_| et.iri_source != Some(crate::schema::IriSource::Builtin))
+            {
+                ontology.insert("iri".into(), json!(iri));
+            }
+            if !et.same_as.is_empty() {
+                ontology.insert("same_as".into(), json!(et.same_as));
+            }
+        }
+        let entity_constraints: Vec<Value> = ir
+            .schema
+            .constraints
+            .iter()
+            .filter(|c| {
+                let (ty, target_prop) = c.split_target();
+                if ty != type_name {
+                    return false;
+                }
+                let p = target_prop.or_else(|| c.property());
+                let emitted_on_col = p.is_some_and(|tp| col_names.contains(&column_name(tp)))
+                    && is_col_constraint_kind(&c.kind);
+                !emitted_on_col
+            })
+            .map(|c| constraint_json(c, true))
+            .collect();
+        if !entity_constraints.is_empty() {
+            ontology.insert("constraints".into(), json!(entity_constraints));
+        }
+
+        let mut def = json!({
             "name": type_name,
             "table": sn.table,
             "description": et
@@ -450,7 +561,11 @@ pub fn serialize(ir: &OntologyIR) -> Value {
             "keys": keys,
             "synonyms": et.map(|et| et.synonyms.clone()).unwrap_or_default(),
             "columns": columns
-        }));
+        });
+        if !ontology.is_empty() {
+            def["ontology"] = Value::Object(ontology);
+        }
+        entity_defs.push(def);
     }
 
     // 2. Records grouped by entity type -> `add_records` arguments
@@ -483,6 +598,18 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         }
         if let Some(l) = &ent.lineage {
             row.insert("_note".to_string(), Value::String(lineage_note(l)));
+        }
+        for (prop, meta_col) in [
+            ("valid_from", "_valid_from"),
+            ("valid_until", "_valid_until"),
+        ] {
+            if let Some(v) = ent.properties.get(prop).filter(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            }) {
+                row.insert(meta_col.to_string(), v.clone());
+            }
         }
         rows_by_entity
             .entry(ent.entity_type.clone())
@@ -689,9 +816,22 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         "auto_ontology_mcp serialized"
     );
 
+    let mut source = serde_json::to_value(&ir.source).unwrap_or_else(|_| json!({}));
+    if let Some(auth) = ir
+        .source
+        .tags
+        .get("authority")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = source.as_object_mut() {
+            obj.insert("authority".into(), Value::String(auth.to_string()));
+        }
+    }
+
     json!({
         "meta": meta,
-        "source": ir.source,
+        "source": source,
         "entities": entity_defs,
         "records": records,
         "concepts": concepts,
