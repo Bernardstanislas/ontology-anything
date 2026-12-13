@@ -1,171 +1,5 @@
 {
   "add_records": {
-    "$defs": {
-      "SourceInput": {
-        "properties": {
-          "author": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Author, organization, or speaker who created the source."
-          },
-          "authority": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Authority tier or provenance rank of the source (AOM-186)."
-          },
-          "content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Existing source id; omit to register a new source."
-          },
-          "kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Source format such as pdf, image, web, note, conversation, email, or book."
-          },
-          "original": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
-          },
-          "original_file": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
-          },
-          "original_text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
-          },
-          "published_on": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Publication or capture date in YYYY-MM-DD format."
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "What the source is about, in a sentence or two."
-          },
-          "tags": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Arbitrary key-value metadata tags attached to the source (AOM-186)."
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
-          },
-          "uri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path or URL of the original, when known."
-          }
-        },
-        "type": "object"
-      }
-    },
     "additionalProperties": false,
     "properties": {
       "create_missing_refs": {
@@ -179,7 +13,7 @@
       },
       "on_conflict": {
         "default": "update",
-        "description": "Conflict policy when a record matches an existing row by natural keys or identical values: 'update', 'skip', 'error', or 'flag'.",
+        "description": "Conflict policy when a record matches an existing row by natural keys or identical values: 'update', 'skip', 'error', or 'flag' (preserve both values in conflicts and mark disputed).",
         "enum": [
           "update",
           "skip",
@@ -189,7 +23,7 @@
         "type": "string"
       },
       "records": {
-        "description": "List of record objects mapping column names to values. Strings like '12,000원' or '2026/10/03' are normalized; ref columns accept an id, name (auto-created when create_missing_refs=true), or object. Optional per record: id (update row), _locator, _evidence, _note, _source, _valid_from, _valid_until, _status, _authorized_by, _authorized_at, _superseded_by, _retracted_reason.",
+        "description": "List of record objects mapping column names to values. Strings like '12,000\uc6d0' or '2026/10/03' are normalized; ref columns accept an id, name (auto-created when create_missing_refs=true), or object. Optional per record: id (update row), _locator, _evidence, _note, _source.",
         "items": {
           "additionalProperties": true,
           "type": "object"
@@ -202,7 +36,172 @@
             "type": "integer"
           },
           {
-            "$ref": "#/$defs/SourceInput"
+            "properties": {
+              "author": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Author, organization, or speaker who created the source."
+              },
+              "authority": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Authority grade of this source (e.g. 'official', 'primary', 'secondary', 'unverified', or a numeric rank)."
+              },
+              "content": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+              },
+              "id": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Existing source id; omit to register a new source."
+              },
+              "kind": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+              },
+              "original": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+              },
+              "original_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+              },
+              "original_text": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+              },
+              "published_on": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Publication or capture date in YYYY-MM-DD format."
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "What the source is about, in a sentence or two."
+              },
+              "tags": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Classification tags for this source (e.g. ['official', 'filing'] or {'team': 'platform'}), stored as JSON for conflict resolution priority."
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+              },
+              "uri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path or URL of the original, when known."
+              }
+            },
+            "type": "object"
           },
           {
             "type": "null"
@@ -219,414 +218,228 @@
     "type": "object"
   },
   "define_entity": {
-    "$defs": {
-      "EntityColumn": {
-        "properties": {
-          "cardinality": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Cardinality rule for a ref column (string or {min, max} object)."
-          },
-          "constraints": {
-            "anyOf": [
-              {
-                "items": {
-                  "anyOf": [
-                    {
-                      "type": "object"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ]
-                },
-                "type": "array"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Column-level constraints (AOM-187)."
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Meaning, unit or format."
-          },
-          "disjoint_with": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Disjoint property/column declarations."
-          },
-          "display_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Label in the user's words, e.g. 'Paid On'."
-          },
-          "enum": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Allowed enum values for this column."
-          },
-          "enum_values": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Allowed enum values for this column."
-          },
-          "iri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Vocabulary IRI for this column or ref relation."
-          },
-          "key": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Marks this column as part of the entity's natural key."
-          },
-          "max": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Maximum numeric value."
-          },
-          "min": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Minimum numeric value."
-          },
-          "name": {
-            "description": "snake_case English column name, e.g. 'paid_on', 'total_krw'. 'id' and '_*' are reserved.",
-            "type": "string"
-          },
-          "pattern": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Regular expression pattern for string values."
-          },
-          "required": {
-            "default": false,
-            "description": "Reject records without this value.",
-            "type": "boolean"
-          },
-          "same_as": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Equivalent property IRIs."
-          },
-          "subclass_of": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Parent property/relation name."
-          },
-          "type": {
-            "default": "text",
-            "description": "text, integer, number, date, datetime, boolean, or ref:<Entity> (e.g. 'ref:Merchant').",
-            "type": "string"
-          },
-          "unique": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Require unique values across rows."
-          },
-          "unit": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Unit of measure (e.g. 'USD', QUDT IRI)."
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "type": "object"
-      },
-      "OntologyRules": {
-        "additionalProperties": false,
-        "properties": {
-          "cardinality": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "constraints": {
-            "anyOf": [
-              {
-                "items": {
-                  "anyOf": [
-                    {
-                      "type": "object"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ]
-                },
-                "type": "array"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "disjoint_with": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "enum": {
-            "anyOf": [
-              {
-                "type": "array"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "iri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "same_as": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "subclass_of": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "unit": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          }
-        },
-        "type": "object"
-      }
-    },
     "additionalProperties": false,
     "properties": {
       "columns": {
         "anyOf": [
           {
             "items": {
-              "$ref": "#/$defs/EntityColumn"
+              "properties": {
+                "cardinality": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "How many values one record may hold, {'min': 0, 'max': 1}; max null means unbounded. Kept and exported."
+                },
+                "constraints": {
+                  "anyOf": [
+                    {
+                      "items": {},
+                      "type": "array"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Further rules as the source states them (text or objects such as {'pattern': '^[A-Z]{3}$'}); kept and exported as given."
+                },
+                "description": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Meaning, unit or format."
+                },
+                "disjoint_with": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Properties this column or relation can never share a value with, kept and exported."
+                },
+                "display_name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Label in the user's words, e.g. 'Paid On'."
+                },
+                "enum": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "number"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Closed list of allowed values from the source ontology; kept and exported, not enforced."
+                },
+                "enum_values": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Allowed values as the source lists them, e.g. ['Rust', 'Go']; kept in the schema and exported, not enforced on records."
+                },
+                "iri": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Global identifier (IRI) of this property, e.g. 'https://schema.org/birthDate'."
+                },
+                "key": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "True when this column identifies a record in the source ontology; kept and exported."
+                },
+                "name": {
+                  "description": "snake_case English column name, e.g. 'paid_on', 'total_krw'. 'id' and '_*' are reserved.",
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "description": "Reject records without this value.",
+                  "type": "boolean"
+                },
+                "same_as": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "IRIs or names of equivalent properties in other vocabularies (owl:equivalentProperty)."
+                },
+                "subclass_of": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Parent property (rdfs:subPropertyOf) of this column or relation, kept and exported."
+                },
+                "type": {
+                  "default": "text",
+                  "description": "text, integer, number, date, datetime, boolean, or ref:<Entity> (e.g. 'ref:Merchant').",
+                  "type": "string"
+                },
+                "unit": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Unit of measure of the values, e.g. 'kg', 'KRW', 'ms'; kept and exported."
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
             },
             "type": "array"
           },
@@ -675,20 +488,189 @@
         "description": "Natural-key column names (e.g. ['isbn']) used to upsert matching rows in add_records."
       },
       "name": {
-        "description": "Singular entity (Term) name, e.g. 'Receipt', 'Book', or '운동 기록'.",
+        "description": "Singular entity (Term) name, e.g. 'Receipt', 'Book', or '\uc6b4\ub3d9 \uae30\ub85d'.",
         "type": "string"
       },
       "ontology": {
         "anyOf": [
           {
-            "$ref": "#/$defs/OntologyRules"
+            "description": "Constraints a source ontology declares on a type; stored as given and exported by export_ontology.",
+            "properties": {
+              "cardinality": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "How many instances or values are allowed, {'min': 0, 'max': null}."
+              },
+              "constraints": {
+                "anyOf": [
+                  {
+                    "items": {},
+                    "type": "array"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Further rules as the source states them (text or objects), kept and exported as given."
+              },
+              "disjoint_with": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Types no instance of this one can also be (owl:disjointWith)."
+              },
+              "enum": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ]
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Closed list of the allowed instances or values of this type."
+              },
+              "iri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Global identifier (IRI) of this type, e.g. 'https://schema.org/Person'."
+              },
+              "key": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Identifying property name(s) of this type in the source ontology."
+              },
+              "same_as": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "IRIs or names of equivalent types in other vocabularies (owl:equivalentClass)."
+              },
+              "subclass_of": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Parent type name(s) (rdfs:subClassOf), e.g. 'Person'."
+              },
+              "unit": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Unit of measure this type is expressed in, e.g. 'USD'."
+              }
+            },
+            "type": "object"
           },
           {
             "type": "null"
           }
         ],
         "default": null,
-        "description": "Type-level ontology rules (AOM-187)."
+        "description": "Ontology constraints of this type (subclass_of, disjoint_with, cardinality, enum, key, unit, constraints, iri, same_as); an empty value removes one."
       },
       "synonyms": {
         "anyOf": [
@@ -724,461 +706,6 @@
     "type": "object"
   },
   "save_concept": {
-    "$defs": {
-      "OntologyRules": {
-        "additionalProperties": false,
-        "properties": {
-          "cardinality": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "constraints": {
-            "anyOf": [
-              {
-                "items": {
-                  "anyOf": [
-                    {
-                      "type": "object"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ]
-                },
-                "type": "array"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "disjoint_with": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "enum": {
-            "anyOf": [
-              {
-                "type": "array"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "iri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "same_as": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "subclass_of": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "unit": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          }
-        },
-        "type": "object"
-      },
-      "RelationInput": {
-        "properties": {
-          "authorized_at": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "ISO 8601 timestamp when this relation was authorized."
-          },
-          "authorized_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Reviewer or authority who approved this relation."
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Optional brief explanation of how the source Term relates to the target Term."
-          },
-          "evidence": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Quote that supports the link."
-          },
-          "relation": {
-            "description": "snake_case verb: is_a, part_of, has_part, instance_of, related_to, depends_on, causes, used_for, contrasts_with, same_as, example_of, ...",
-            "type": "string"
-          },
-          "retracted_reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Explanation recorded when this relation is retracted."
-          },
-          "status": {
-            "anyOf": [
-              {
-                "enum": [
-                  "unverified",
-                  "disputed",
-                  "authorized",
-                  "superseded",
-                  "retracted"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Fact-level approval status for this relation: unverified, disputed, authorized, superseded, or retracted."
-          },
-          "superseded_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Relation id that superseded this relation."
-          },
-          "target": {
-            "description": "Target Term name; created as an empty concept if it does not exist yet.",
-            "type": "string"
-          },
-          "valid_from": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "ISO year, year-month, date, or datetime when this relation became valid (e.g. '2025', '2025-01', or '2025-01-01')."
-          },
-          "valid_until": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "ISO year, year-month, date, or datetime when this relation stopped being valid."
-          }
-        },
-        "required": [
-          "relation",
-          "target"
-        ],
-        "type": "object"
-      },
-      "SourceInput": {
-        "properties": {
-          "author": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Author, organization, or speaker who created the source."
-          },
-          "authority": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Authority tier or provenance rank of the source (AOM-186)."
-          },
-          "content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Existing source id; omit to register a new source."
-          },
-          "kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Source format such as pdf, image, web, note, conversation, email, or book."
-          },
-          "original": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
-          },
-          "original_file": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
-          },
-          "original_text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
-          },
-          "published_on": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Publication or capture date in YYYY-MM-DD format."
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "What the source is about, in a sentence or two."
-          },
-          "tags": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Arbitrary key-value metadata tags attached to the source (AOM-186)."
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
-          },
-          "uri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path or URL of the original, when known."
-          }
-        },
-        "type": "object"
-      }
-    },
     "additionalProperties": false,
     "properties": {
       "append_body": {
@@ -1260,20 +787,324 @@
       "ontology": {
         "anyOf": [
           {
-            "$ref": "#/$defs/OntologyRules"
+            "description": "Constraints a source ontology declares on a type; stored as given and exported by export_ontology.",
+            "properties": {
+              "cardinality": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "How many instances or values are allowed, {'min': 0, 'max': null}."
+              },
+              "constraints": {
+                "anyOf": [
+                  {
+                    "items": {},
+                    "type": "array"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Further rules as the source states them (text or objects), kept and exported as given."
+              },
+              "disjoint_with": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Types no instance of this one can also be (owl:disjointWith)."
+              },
+              "enum": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ]
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Closed list of the allowed instances or values of this type."
+              },
+              "iri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Global identifier (IRI) of this type, e.g. 'https://schema.org/Person'."
+              },
+              "key": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Identifying property name(s) of this type in the source ontology."
+              },
+              "same_as": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "IRIs or names of equivalent types in other vocabularies (owl:equivalentClass)."
+              },
+              "subclass_of": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Parent type name(s) (rdfs:subClassOf), e.g. 'Person'."
+              },
+              "unit": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Unit of measure this type is expressed in, e.g. 'USD'."
+              }
+            },
+            "type": "object"
           },
           {
             "type": "null"
           }
         ],
         "default": null,
-        "description": "Type-level ontology rules (AOM-187)."
+        "description": "Ontology constraints of this type (subclass_of, disjoint_with, cardinality, enum, key, unit, constraints, iri, same_as); an empty value removes one."
       },
       "relations": {
         "anyOf": [
           {
             "items": {
-              "$ref": "#/$defs/RelationInput"
+              "properties": {
+                "authorized_at": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "ISO 8601 timestamp when this relation was authorized."
+                },
+                "authorized_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Reviewer or authority who approved this relation."
+                },
+                "description": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional brief explanation of how the source Term relates to the target Term."
+                },
+                "evidence": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Quote that supports the link."
+                },
+                "relation": {
+                  "description": "snake_case verb: is_a, part_of, has_part, instance_of, related_to, depends_on, causes, used_for, contrasts_with, same_as, example_of, ...",
+                  "type": "string"
+                },
+                "retracted_reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Explanation recorded when this relation is retracted."
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "unverified",
+                        "disputed",
+                        "authorized",
+                        "superseded",
+                        "retracted"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Fact-level approval status for this relation: unverified, disputed, authorized, superseded, or retracted."
+                },
+                "superseded_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Relation id that superseded this relation."
+                },
+                "target": {
+                  "description": "Target Term name; created as an empty concept if it does not exist yet.",
+                  "type": "string"
+                },
+                "valid_from": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "ISO year, year-month, date, or datetime when this relation became valid (e.g. '2025', '2025-01', or '2025-01-01')."
+                },
+                "valid_until": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "ISO year, year-month, date, or datetime when this relation stopped being valid."
+                }
+              },
+              "required": [
+                "relation",
+                "target"
+              ],
+              "type": "object"
             },
             "type": "array"
           },
@@ -1319,7 +1150,172 @@
             "type": "integer"
           },
           {
-            "$ref": "#/$defs/SourceInput"
+            "properties": {
+              "author": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Author, organization, or speaker who created the source."
+              },
+              "authority": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Authority grade of this source (e.g. 'official', 'primary', 'secondary', 'unverified', or a numeric rank)."
+              },
+              "content": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+              },
+              "id": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Existing source id; omit to register a new source."
+              },
+              "kind": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+              },
+              "original": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+              },
+              "original_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+              },
+              "original_text": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+              },
+              "published_on": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Publication or capture date in YYYY-MM-DD format."
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "What the source is about, in a sentence or two."
+              },
+              "tags": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Classification tags for this source (e.g. ['official', 'filing'] or {'team': 'platform'}), stored as JSON for conflict resolution priority."
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+              },
+              "uri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path or URL of the original, when known."
+              }
+            },
+            "type": "object"
           },
           {
             "type": "null"
@@ -1434,315 +1430,6 @@
     "type": "object"
   },
   "save_passages": {
-    "$defs": {
-      "PassageInput": {
-        "properties": {
-          "authorized_at": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "authorized_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "heading": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Section heading in the original; links then open the original at that heading."
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Existing passage id to update in place."
-          },
-          "kind": {
-            "default": "quote",
-            "description": "quote (words as written), summary (a section in other words) or note (the user's own comment).",
-            "enum": [
-              "quote",
-              "summary",
-              "note"
-            ],
-            "type": "string"
-          },
-          "locator": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Page, timestamp or line, e.g. 'p. 12', '00:13:20', 'line 40'."
-          },
-          "note": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Optional caveat or personal comment attached to this passage."
-          },
-          "retracted_reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "superseded_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "terms": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Terms (concepts or entities) the passage is about; missing ones are created as empty concepts."
-          },
-          "text": {
-            "description": "One idea from the source: verbatim words (kind='quote') or section summary (kind='summary'). Split long text into separate passages.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "type": "object"
-      },
-      "SourceInput": {
-        "properties": {
-          "author": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Author, organization, or speaker who created the source."
-          },
-          "authority": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Authority tier or provenance rank of the source (AOM-186)."
-          },
-          "content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Existing source id; omit to register a new source."
-          },
-          "kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Source format such as pdf, image, web, note, conversation, email, or book."
-          },
-          "original": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
-          },
-          "original_file": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
-          },
-          "original_text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
-          },
-          "published_on": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Publication or capture date in YYYY-MM-DD format."
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "What the source is about, in a sentence or two."
-          },
-          "tags": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Arbitrary key-value metadata tags attached to the source (AOM-186)."
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
-          },
-          "uri": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Path or URL of the original, when known."
-          }
-        },
-        "type": "object"
-      }
-    },
     "additionalProperties": false,
     "properties": {
       "delete_ids": {
@@ -1764,7 +1451,132 @@
         "anyOf": [
           {
             "items": {
-              "$ref": "#/$defs/PassageInput"
+              "properties": {
+                "authorized_at": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "ISO 8601 timestamp when this passage was authorized."
+                },
+                "authorized_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Reviewer or authority who approved this passage."
+                },
+                "heading": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Section heading in the original; links then open the original at that heading."
+                },
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Existing passage id to update in place."
+                },
+                "kind": {
+                  "default": "quote",
+                  "description": "quote (words as written), summary (a section in other words) or note (the user's own comment).",
+                  "enum": [
+                    "quote",
+                    "summary",
+                    "note"
+                  ],
+                  "type": "string"
+                },
+                "locator": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Page, timestamp or line, e.g. 'p. 12', '00:13:20', 'line 40'."
+                },
+                "note": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional caveat or personal comment attached to this passage."
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "unverified",
+                        "disputed",
+                        "authorized",
+                        "superseded",
+                        "retracted"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Fact-level approval status for this passage: unverified, disputed, authorized, superseded, or retracted."
+                },
+                "terms": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Terms (concepts or entities) the passage is about; missing ones are created as empty concepts."
+                },
+                "text": {
+                  "description": "One idea from the source: verbatim words (kind='quote') or section summary (kind='summary'). Split long text into separate passages.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
             },
             "type": "array"
           },
@@ -1786,7 +1598,172 @@
             "type": "integer"
           },
           {
-            "$ref": "#/$defs/SourceInput"
+            "properties": {
+              "author": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Author, organization, or speaker who created the source."
+              },
+              "authority": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Authority grade of this source (e.g. 'official', 'primary', 'secondary', 'unverified', or a numeric rank)."
+              },
+              "content": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+              },
+              "id": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Existing source id; omit to register a new source."
+              },
+              "kind": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+              },
+              "original": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+              },
+              "original_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+              },
+              "original_text": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+              },
+              "published_on": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Publication or capture date in YYYY-MM-DD format."
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "What the source is about, in a sentence or two."
+              },
+              "tags": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Classification tags for this source (e.g. ['official', 'filing'] or {'team': 'platform'}), stored as JSON for conflict resolution priority."
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+              },
+              "uri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Path or URL of the original, when known."
+              }
+            },
+            "type": "object"
           },
           {
             "type": "null"

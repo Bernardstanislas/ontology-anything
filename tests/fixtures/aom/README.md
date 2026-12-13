@@ -1,7 +1,7 @@
 # auto-ontology-mcp contract fixtures
 
-Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at commit
-`1c3c946369ef7b90c915d802c6f2e04b17b1681b`. `tests/aom_contract.rs` checks the
+Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at v0.8.0
+(commit `1c3c946369ef7b90c915d802c6f2e04b17b1681b`). `tests/aom_contract.rs` checks the
 `auto_ontology_mcp` output against them.
 
 - `tool_schemas.json`: the JSON Schema of the arguments of `define_entity`, `add_records`,

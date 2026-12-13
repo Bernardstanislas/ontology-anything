@@ -131,8 +131,19 @@ fn parse_calendar_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year as i32, month, day)
 }
 
+fn normalize_temporal_input(raw: &str) -> String {
+    raw.nfkc()
+        .map(|c| match c {
+            '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
+            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+            other => other,
+        })
+        .collect()
+}
+
 fn normalize_temporal_str(raw: &str) -> Option<String> {
-    let s = raw.trim();
+    let normalized = normalize_temporal_input(raw);
+    let s = normalized.trim();
     if s.is_empty() || !s.is_ascii() {
         return None;
     }
