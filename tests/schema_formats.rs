@@ -306,3 +306,77 @@ fn request_options_read_schema_text_with_the_same_loader() {
         o.schema_warnings
     );
 }
+
+#[test]
+fn prefixed_owl_xml_is_detected_and_loaded() {
+    let xml = r##"<?xml version="1.0"?>
+<owl:Ontology xmlns:owl="http://www.w3.org/2002/07/owl#" ontologyIRI="http://example.org/o">
+  <owl:Declaration><owl:Class IRI="#Person"/></owl:Declaration>
+</owl:Ontology>"##;
+    assert_eq!(detect(xml, "owx"), SchemaFormat::OwlXml);
+    let (schema, _, fmt) = schema_from_text(xml, "owx").unwrap();
+    assert_eq!(fmt, SchemaFormat::OwlXml);
+    assert!(schema.entity_types.iter().any(|e| e.name == "Person"));
+    schema.validate().unwrap();
+}
+
+#[test]
+fn sql_fk_reference_is_case_insensitive_and_disambiguates_shared_columns() {
+    let sql = r#"
+CREATE TABLE COMPANY (id INT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE person (id INT PRIMARY KEY, name TEXT, company_id INT NOT NULL REFERENCES company(id));
+CREATE TABLE project (id INT PRIMARY KEY, title TEXT, company_id INT REFERENCES company(id));
+"#;
+    let (schema, _, fmt) = schema_from_text(sql, "sql").unwrap();
+    assert_eq!(fmt, SchemaFormat::SqlDdl);
+    schema.validate().unwrap();
+    let targets: Vec<&str> = schema
+        .relation_types
+        .iter()
+        .map(|r| r.target.as_str())
+        .collect();
+    assert_eq!(targets, ["COMPANY", "COMPANY"]);
+    assert_eq!(schema.relation_types.len(), 2);
+    assert_ne!(schema.relation_types[0].name, schema.relation_types[1].name);
+}
+
+#[test]
+fn json_schema_two_defs_same_ref_property_validates() {
+    let js = r##"{
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$defs": {
+        "Company": {"type": "object", "properties": {"name": {"type": "string"}}},
+        "Person": {"type": "object", "required": ["company"], "properties": {"name": {"type": "string"}, "company": {"$ref": "#/$defs/Company"}}},
+        "Project": {"type": "object", "properties": {"title": {"type": "string"}, "company": {"$ref": "#/$defs/Company"}}}
+      }
+    }"##;
+    let (schema, _, fmt) = schema_from_text(js, "json").unwrap();
+    assert_eq!(fmt, SchemaFormat::JsonSchema);
+    schema.validate().unwrap();
+    assert_eq!(schema.relation_types.len(), 2);
+    assert_ne!(schema.relation_types[0].name, schema.relation_types[1].name);
+}
+
+#[test]
+fn manchester_composite_has_key_keeps_all_keys() {
+    let omn = r#"
+Prefix: : <http://example.org/o#>
+Class: Person
+    HasKey: first_name, last_name
+DataProperty: first_name
+    Domain: Person
+    Range: xsd:string
+DataProperty: last_name
+    Domain: Person
+    Range: xsd:string
+"#;
+    let (schema, _, fmt) = schema_from_text(omn, "omn").unwrap();
+    assert_eq!(fmt, SchemaFormat::Manchester);
+    schema.validate().unwrap();
+    let person = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Person")
+        .unwrap();
+    assert_eq!(person.keys, ["first_name", "last_name"]);
+}

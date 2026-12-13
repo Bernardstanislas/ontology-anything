@@ -799,13 +799,19 @@ impl Man {
                 continue;
             }
             let items = self.list(Man::desc)?;
+            if sec == "HasKey:" && kind == "Class" {
+                let mut args = Vec::with_capacity(items.len() + 1);
+                args.push(x.clone());
+                args.extend(items);
+                self.axioms.push(Node::App("HasKey".into(), args));
+                continue;
+            }
             for it in items {
                 let ax: Option<(&str, Vec<Node>)> = match (sec.as_str(), kind) {
                     ("SubClassOf:", "Class") => Some(("SubClassOf", vec![x.clone(), it])),
                     ("EquivalentTo:", "Class") => Some(("EquivalentClasses", vec![x.clone(), it])),
                     ("DisjointWith:", "Class") => Some(("DisjointClasses", vec![x.clone(), it])),
                     ("DisjointUnionOf:", "Class") => Some(("DisjointUnion", vec![x.clone(), it])),
-                    ("HasKey:", "Class") => Some(("HasKey", vec![x.clone(), it])),
                     ("Domain:", _) => Some((
                         if obj {
                             "ObjectPropertyDomain"

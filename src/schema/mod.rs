@@ -126,24 +126,31 @@ pub struct KnownEntity {
     pub keys: BTreeMap<String, Value>,
 }
 
-/// Reads a known-entities list from JSON or YAML text: a list of [`KnownEntity`], or an
-/// object holding it under `known_entities` or `entities`.
-pub fn parse_known_entities(raw: &str) -> std::result::Result<Vec<KnownEntity>, String> {
-    let t = raw.trim();
-    let v: Value = match serde_json::from_str(t) {
-        Ok(v) => v,
-        Err(e) if t.starts_with('[') || t.starts_with('{') => {
-            return Err(format!("invalid known entities JSON: {e}"))
-        }
-        Err(_) => {
-            serde_yaml::from_str(t).map_err(|e| format!("invalid known entities YAML: {e}"))?
-        }
-    };
+/// Extracts a known-entities list from a parsed JSON/YAML value: a list of [`KnownEntity`],
+/// an object holding it under `known_entities` or `entities`, or an `export_ontology`
+/// tool reply (`{"format": "json"|"yaml", "document": "..."}`) whose `document` holds one.
+pub fn known_entities_from_value(v: Value) -> std::result::Result<Vec<KnownEntity>, String> {
     let list = match v {
-        Value::Object(mut m) => m
-            .remove("known_entities")
-            .or_else(|| m.remove("entities"))
-            .ok_or("known entities: expected a list, or an object with `known_entities`")?,
+        Value::Null => return Ok(Vec::new()),
+        Value::Object(mut m) => {
+            if let Some(list) = m.remove("known_entities").or_else(|| m.remove("entities")) {
+                list
+            } else if let Some(doc) = m.get("document").and_then(Value::as_str) {
+                let inner: Value = match m.get("format").and_then(Value::as_str) {
+                    Some("yaml") | Some("yml") => serde_yaml::from_str(doc)
+                        .or_else(|_| serde_json::from_str(doc))
+                        .map_err(|e| format!("known entities: invalid wrapped document: {e}"))?,
+                    _ => serde_json::from_str(doc)
+                        .or_else(|_| serde_yaml::from_str(doc))
+                        .map_err(|e| format!("known entities: invalid wrapped document: {e}"))?,
+                };
+                return known_entities_from_value(inner);
+            } else {
+                return Err(
+                    "known entities: expected a list, or an object with `known_entities`".into(),
+                );
+            }
+        }
         other => other,
     };
     let out: Vec<KnownEntity> =
@@ -157,6 +164,34 @@ pub fn parse_known_entities(raw: &str) -> std::result::Result<Vec<KnownEntity>, 
         }
     }
     Ok(out)
+}
+
+/// Reads a known-entities list from JSON or YAML text: a list of [`KnownEntity`], an
+/// object holding it under `known_entities` or `entities`, or an `export_ontology`
+/// tool reply wrapping a JSON or YAML document.
+pub fn parse_known_entities(raw: &str) -> std::result::Result<Vec<KnownEntity>, String> {
+    let t = raw.trim();
+    let v: Value = match serde_json::from_str(t) {
+        Ok(v) => v,
+        Err(e) if t.starts_with('[') || t.starts_with('{') => {
+            return Err(format!("invalid known entities JSON: {e}"))
+        }
+        Err(_) => {
+            serde_yaml::from_str(t).map_err(|e| format!("invalid known entities YAML: {e}"))?
+        }
+    };
+    known_entities_from_value(v)
+}
+
+fn deserialize_known_entities_any<'de, D>(d: D) -> std::result::Result<Vec<KnownEntity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => known_entities_from_value(v).map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -192,7 +227,11 @@ pub struct ExtractionOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_iri: Option<String>,
     /// Entities the caller already knows; see [`KnownEntity`]. Applied after any strategy.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_known_entities_any",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub known_entities: Vec<KnownEntity>,
     /// Evidence verifier: `exact` (default), `fuzzy`, `off`, or a registered plugin's
     /// name. Empty means `exact`.

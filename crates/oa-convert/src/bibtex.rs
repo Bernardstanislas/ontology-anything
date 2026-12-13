@@ -414,7 +414,12 @@ pub(crate) fn convert(text: &str) -> crate::Result<Extracted> {
             .map(clean_bib_value)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| e.cite_key.clone());
-        let quote = format!("@{} {{{}}}: {}", e.entry_type, e.cite_key, clip_chars(&title, 180));
+        let quote = format!(
+            "@{} {{{}}}: {}",
+            e.entry_type,
+            e.cite_key,
+            clip_chars(&title, 180)
+        );
         let pk = g.node(
             format!("pub:{}", e.cite_key.to_ascii_lowercase()),
             "Publication",
@@ -518,12 +523,40 @@ mod tests {
 "#;
         assert!(sniff_bibtex(bib));
         let ex = convert(bib).unwrap();
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Publication" && n.name == "Grounded Ontology Extraction"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Person" && n.name == "Alice Park"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Person" && n.name == "Hana Kim"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Venue" && n.name == "Proceedings of ACL"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Organization" && n.name == "Association for Computational Linguistics"));
-        assert_eq!(ex.graph.edges.iter().filter(|e| e.kind == "AUTHORED").count(), 2);
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Publication" && n.name == "Grounded Ontology Extraction"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Person" && n.name == "Alice Park"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Person" && n.name == "Hana Kim"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Venue" && n.name == "Proceedings of ACL"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Organization"
+                && n.name == "Association for Computational Linguistics"));
+        assert_eq!(
+            ex.graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == "AUTHORED")
+                .count(),
+            2
+        );
         assert!(ex.graph.edges.iter().any(|e| e.kind == "PUBLISHED_IN"));
         assert!(ex.graph.edges.iter().any(|e| e.kind == "PUBLISHED_BY"));
     }

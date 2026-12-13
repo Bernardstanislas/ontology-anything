@@ -322,7 +322,12 @@ pub(crate) fn pptx(data: &[u8]) -> crate::Result<Document> {
                         crate::odt::markdown_table(&tbl),
                     ));
                 }
-                if paras.is_empty() && doc.segments.last().is_none_or(|s| s.locator.slide != Some(n)) {
+                if paras.is_empty()
+                    && doc
+                        .segments
+                        .last()
+                        .is_none_or(|s| s.locator.slide != Some(n))
+                {
                     debug!(slide = n, "slide has no text");
                 }
             }
@@ -430,7 +435,9 @@ fn is_excel_date_fmt(code: &str) -> bool {
             clean.push(c.to_ascii_lowercase());
         }
     }
-    let has_date = clean.contains("yy") || clean.contains("dd") || (clean.contains('d') && clean.contains('m'));
+    let has_date = clean.contains("yy")
+        || clean.contains("dd")
+        || (clean.contains('d') && clean.contains('m'));
     let has_num = clean.contains('#') || clean.contains('0');
     has_date && !has_num
 }
@@ -617,7 +624,8 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
                     }
                     ctype = ev.attr("t").unwrap_or("n").to_string();
                     is_date_cell = ctype == "n"
-                        && ev.attr("s")
+                        && ev
+                            .attr("s")
                             .and_then(|s| s.parse::<usize>().ok())
                             .is_some_and(|idx| date_styles.contains(&idx));
                     value.clear();

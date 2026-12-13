@@ -18,7 +18,7 @@
 //! Everything else that states a rule (other `CHECK`s, triggers, views, functions,
 //! `ON DELETE` actions...) is counted by kind and returned as warnings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::turtle::upper_snake;
 use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
@@ -780,6 +780,8 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
     let names: Vec<String> = r.tables.iter().map(|t| entity_name(&t.name)).collect();
     let mut entity_types: Vec<EntityTypeDef> = Vec::new();
     let mut relation_types: Vec<RelationTypeDef> = Vec::new();
+    let mut used_rel_names: HashSet<String> = HashSet::new();
+    let mut fk_rel_names: HashMap<(String, String), String> = HashMap::new();
     for t in &r.tables {
         let ent = entity_name(&t.name);
         // A foreign key column is the relation, not a property (unless it is a key).
@@ -842,19 +844,42 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             disjoint_with,
         });
         for (col, target) in &t.fks {
-            let target_ent = entity_name(target);
-            if !names.contains(&target_ent) {
-                debug_unknown(&ent, col, target);
+            let target_ent = r
+                .tables
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(target))
+                .map(|x| entity_name(&x.name))
+                .or_else(|| {
+                    let candidate = entity_name(target);
+                    names
+                        .iter()
+                        .find(|n| n.eq_ignore_ascii_case(&candidate))
+                        .cloned()
+                });
+            let target_name = match target_ent {
+                Some(t) => t,
+                None => {
+                    debug_unknown(&ent, col, target);
+                    "*".into()
+                }
+            };
+            let base_rel = relation_name(col);
+            let mut rel_name = base_rel.clone();
+            if !used_rel_names.insert(rel_name.clone()) {
+                let prefixed = format!("{}_{}", relation_name(&t.name), base_rel);
+                rel_name = prefixed.clone();
+                let mut n = 2usize;
+                while !used_rel_names.insert(rel_name.clone()) {
+                    rel_name = format!("{prefixed}_{n}");
+                    n += 1;
+                }
             }
+            fk_rel_names.insert((ent.clone(), col.clone()), rel_name.clone());
             relation_types.push(RelationTypeDef {
-                name: relation_name(col),
+                name: rel_name,
                 description: None,
                 source: ent.clone(),
-                target: if names.contains(&target_ent) {
-                    target_ent
-                } else {
-                    "*".into()
-                },
+                target: target_name,
                 properties: BTreeMap::new(),
                 cardinality: Some("many_to_one".into()),
                 iri: None,
@@ -864,16 +889,10 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             });
         }
     }
-    let fk_columns: Vec<(String, String)> = r
-        .tables
-        .iter()
-        .flat_map(|t| t.fks.iter().map(|(c, _)| (entity_name(&t.name), c.clone())))
-        .collect();
     required_links_to_counts(&mut r.constraints, &relation_types, |ent, col| {
-        fk_columns
-            .iter()
-            .any(|(e, c)| e == ent && c == col)
-            .then(|| relation_name(col))
+        fk_rel_names
+            .get(&(ent.to_string(), col.to_string()))
+            .cloned()
     });
     let warnings = r
         .unread

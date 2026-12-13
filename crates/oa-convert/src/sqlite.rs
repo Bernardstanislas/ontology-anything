@@ -313,8 +313,7 @@ fn walk_table_btree(
                 let Ok(psize) = usize::try_from(psize_u64) else {
                     continue;
                 };
-                if let Some(payload) =
-                    read_cell_payload(data, hdr, page, cell_off + n1 + n2, psize)
+                if let Some(payload) = read_cell_payload(data, hdr, page, cell_off + n1 + n2, psize)
                 {
                     if let Some(vals) = decode_record(&payload, hdr.encoding) {
                         out.push((rowid_u64 as i64, vals));
@@ -521,7 +520,9 @@ pub(crate) fn parse_create_table(name: &str, sql: &str) -> TableDef {
         // Table-level constraints: CONSTRAINT <name> ... / PRIMARY KEY / FOREIGN KEY / UNIQUE / CHECK
         let constraint_body = if upper.starts_with("CONSTRAINT ") {
             let after = item["CONSTRAINT ".len()..].trim_start();
-            take_ident(after).map(|(_, r)| r.trim_start()).unwrap_or(item)
+            take_ident(after)
+                .map(|(_, r)| r.trim_start())
+                .unwrap_or(item)
         } else {
             item
         };
@@ -742,13 +743,22 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
     let mut tables: Vec<(TableDef, u32)> = Vec::new();
     let mut views: Vec<(String, String)> = Vec::new();
     for (_, vals) in schema_rows {
-        let kind = vals.first().and_then(SqlVal::as_str_lossy).unwrap_or_default();
-        let name = vals.get(1).and_then(SqlVal::as_str_lossy).unwrap_or_default();
+        let kind = vals
+            .first()
+            .and_then(SqlVal::as_str_lossy)
+            .unwrap_or_default();
+        let name = vals
+            .get(1)
+            .and_then(SqlVal::as_str_lossy)
+            .unwrap_or_default();
         let rootpage = match vals.get(3) {
             Some(SqlVal::Int(r)) if *r > 0 => *r as u32,
             _ => 0,
         };
-        let sql = vals.get(4).and_then(SqlVal::as_str_lossy).unwrap_or_default();
+        let sql = vals
+            .get(4)
+            .and_then(SqlVal::as_str_lossy)
+            .unwrap_or_default();
         if name.is_empty() || name.starts_with("sqlite_") {
             continue;
         }
@@ -766,8 +776,15 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
     // (table_lower, col_lower, value_str) -> node_key
     let mut pk_index: HashMap<(String, String, String), String> = HashMap::new();
     // Deferred FK links: (from_key, fk_col, fk_val, target_table, target_col, at, quote)
-    let mut pending_fks: Vec<(String, String, String, String, Option<String>, Locator, String)> =
-        Vec::new();
+    let mut pending_fks: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Locator,
+        String,
+    )> = Vec::new();
     // Also track tables that had zero rows so schema-only DBs still emit Table entities.
     let mut table_nodes: HashMap<String, String> = HashMap::new();
     let mut empty_tables: Vec<TableDef> = Vec::new();
@@ -856,7 +873,10 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
                 }
             }
             // Index rowid + primary key + all unique-looking id columns for FK lookup.
-            pk_index.insert((t_low.clone(), "rowid".to_string(), rowid.to_string()), nk.clone());
+            pk_index.insert(
+                (t_low.clone(), "rowid".to_string(), rowid.to_string()),
+                nk.clone(),
+            );
             for (i, c) in tdef.cols.iter().enumerate() {
                 let c_low = c.to_ascii_lowercase();
                 let is_pk = tdef.pk_cols.iter().any(|p| p.eq_ignore_ascii_case(c)) || c_low == "id";
@@ -868,7 +888,11 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
             }
             // Record FK links for second pass (after all tables are indexed).
             for fk in &tdef.fks {
-                if let Some(i) = tdef.cols.iter().position(|c| c.eq_ignore_ascii_case(&fk.col)) {
+                if let Some(i) = tdef
+                    .cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&fk.col))
+                {
                     if let Some(vs) = vals.get(i).and_then(SqlVal::as_str_lossy) {
                         pending_fks.push((
                             nk.clone(),
@@ -976,7 +1000,10 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
 /// Parses a `.sql` schema / migration / query script into a deterministic [`Graph`] of
 /// `Table`, `View` and `Function` nodes with `REFERENCES` (foreign keys) and `READS_FROM`
 /// (view/query FROM & JOIN sources) relations and exact 1-based line provenance.
-pub(crate) fn extract_sql_script(text: &str, file: Option<&str>) -> crate::Result<crate::structured::Extracted> {
+pub(crate) fn extract_sql_script(
+    text: &str,
+    file: Option<&str>,
+) -> crate::Result<crate::structured::Extracted> {
     let mut g = Graph::default();
     let mut stmts: Vec<(u32, String)> = Vec::new();
     let mut cur = String::new();

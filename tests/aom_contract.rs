@@ -23,12 +23,26 @@ fn tool_schemas() -> Value {
 }
 
 /// A JSON Schema subset validator: `type`, `required`, `properties`, `items`, `enum`,
-/// `additionalProperties`, `anyOf`. Returns every violation with its path.
+/// `additionalProperties`, `anyOf`, `$defs` / `$ref`. Returns every violation with its path.
 fn validate(schema: &Value, v: &Value, path: &str, errs: &mut Vec<String>) {
+    validate_with_root(schema, schema, v, path, errs);
+}
+
+fn validate_with_root(root: &Value, schema: &Value, v: &Value, path: &str, errs: &mut Vec<String>) {
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        if let Some(name) = r.strip_prefix("#/$defs/") {
+            if let Some(target) = root.get("$defs").and_then(|d| d.get(name)) {
+                validate_with_root(root, target, v, path, errs);
+                return;
+            }
+        }
+        errs.push(format!("{path}: unresolved $ref `{r}`"));
+        return;
+    }
     if let Some(any) = schema.get("anyOf").and_then(Value::as_array) {
         let ok = any.iter().any(|s| {
             let mut e = Vec::new();
-            validate(s, v, path, &mut e);
+            validate_with_root(root, s, v, path, &mut e);
             e.is_empty()
         });
         if !ok {
@@ -77,12 +91,14 @@ fn validate(schema: &Value, v: &Value, path: &str, errs: &mut Vec<String>) {
         }
         for (k, val) in obj {
             match props.and_then(|p| p.get(k)) {
-                Some(s) => validate(s, val, &format!("{path}.{k}"), errs),
+                Some(s) => validate_with_root(root, s, val, &format!("{path}.{k}"), errs),
                 None => match schema.get("additionalProperties") {
                     Some(Value::Bool(false)) => {
                         errs.push(format!("{path}: unexpected property `{k}`"))
                     }
-                    Some(s @ Value::Object(_)) => validate(s, val, &format!("{path}.{k}"), errs),
+                    Some(s @ Value::Object(_)) => {
+                        validate_with_root(root, s, val, &format!("{path}.{k}"), errs)
+                    }
                     _ => {}
                 },
             }
@@ -90,7 +106,7 @@ fn validate(schema: &Value, v: &Value, path: &str, errs: &mut Vec<String>) {
     }
     if let (Value::Array(items), Some(s)) = (v, schema.get("items")) {
         for (i, it) in items.iter().enumerate() {
-            validate(s, it, &format!("{path}[{i}]"), errs);
+            validate_with_root(root, s, it, &format!("{path}[{i}]"), errs);
         }
     }
 }
@@ -195,7 +211,19 @@ fn check_contract(out: &Value, ctx: &str) {
         }
         columns_of.insert(name, cols);
     }
-    let meta_keys = ["_locator", "_evidence", "_note", "_source"];
+    let meta_keys = [
+        "_locator",
+        "_evidence",
+        "_note",
+        "_source",
+        "_valid_from",
+        "_valid_until",
+        "_status",
+        "_authorized_by",
+        "_authorized_at",
+        "_superseded_by",
+        "_retracted_reason",
+    ];
     for r in out["records"].as_array().unwrap() {
         assert_valid("add_records", r, &schemas);
         // The batch source is the output's `source`.
@@ -674,9 +702,11 @@ fn store_loss_warnings_name_each_kind_with_its_count() {
     let ws = warnings(&out);
     let card = warning(&ws, "cardinality (3)");
     assert!(card.contains("MANAGES one_to_one"), "{card}");
-    let cons = warning(&ws, "constraints (2)");
+    // `unique Product.name` is now preserved in `define_entity.columns[].constraints`;
+    // only relation-targeted constraints like `irreflexive MANAGES` remain warned.
+    let cons = warning(&ws, "constraints (1)");
     assert!(
-        cons.contains("unique Product.name") && cons.contains("irreflexive MANAGES"),
+        cons.contains("irreflexive MANAGES") && !cons.contains("unique Product.name"),
         "{cons}"
     );
 
@@ -860,7 +890,7 @@ relation_types:
     }
     check_contract(&out, "held and temporal");
 
-    // Records preserve valid_from / valid_until.
+    // Records preserve valid_from / valid_until and also emit AOM-186 _valid_from / _valid_until.
     let person_rec = out["records"]
         .as_array()
         .unwrap()
@@ -870,6 +900,8 @@ relation_types:
         .clone();
     assert_eq!(person_rec["valid_from"], "2020-01-01");
     assert_eq!(person_rec["valid_until"], "2024-12-31");
+    assert_eq!(person_rec["_valid_from"], "2020-01-01");
+    assert_eq!(person_rec["_valid_until"], "2024-12-31");
 
     // Concept relations preserve valid_from / valid_until.
     let alice = out["concepts"]
@@ -907,12 +939,167 @@ relation_types:
     assert_eq!(violation["type"], "FOUNDED");
     assert_eq!(violation["name"], "Unknown Contractor -> Acme Corp");
     assert_eq!(violation["reason"], "schema_violation");
-    assert_eq!(
-        violation["quote"],
-        "Unknown contractor founded Acme Corp."
-    );
+    assert_eq!(violation["quote"], "Unknown contractor founded Acme Corp.");
     assert_eq!(violation["source_name"], "Unknown Contractor");
     assert_eq!(violation["target_name"], "Acme Corp");
     assert_eq!(violation["source_type"], "Person");
     assert_eq!(violation["target_type"], "Company");
+}
+
+#[test]
+fn contract_1_3_round_trips_define_entity_ontology_column_constraints_and_source_authority() {
+    use ontology_engine::ir::{
+        Entity, ExtractionMeta, Modality, OntologyIR, ProposedExtensions, SourceMetadata,
+    };
+    use std::collections::BTreeMap;
+
+    let schema: OntologySchema = serde_yaml::from_str(
+        r#"
+entity_types:
+  - name: Agent
+    properties:
+      name: { type: string, required: true }
+  - name: Person
+    subclass_of: Agent
+    disjoint_with: [Organization]
+    iri: https://schema.org/Person
+    iri_source: user
+    same_as: [http://xmlns.com/foaf/0.1/Person]
+    keys: [email]
+    properties:
+      name: { type: string, required: true }
+      email: { type: string, required: true }
+      salary: { type: number, unit: USD }
+  - name: Organization
+    disjoint_with: [Person]
+    keys: [name]
+    properties:
+      name: { type: string, required: true }
+relation_types:
+  - { name: WORKS_AT, source: Person, target: Organization }
+constraints:
+  - { kind: unique, target: Person.email }
+  - { kind: pattern, target: Person.email, params: { pattern: "^[^@]+@[^@]+$" } }
+  - { kind: range, target: Person.salary, params: { min: 0 } }
+  - { kind: relation_count, target: Person, params: { relation: WORKS_AT, min: 1 } }
+"#,
+    )
+    .unwrap();
+
+    let mut person_props = BTreeMap::new();
+    person_props.insert("name".into(), json!("Alice Park"));
+    person_props.insert("email".into(), json!("alice@example.com"));
+    person_props.insert("salary".into(), json!(120000));
+
+    let mut tags = BTreeMap::new();
+    tags.insert("authority".into(), "primary".into());
+    tags.insert("department".into(), "hr".into());
+
+    let ir = OntologyIR {
+        meta: ExtractionMeta {
+            input_modality: Modality::Text,
+            schema_mode: ontology_engine::schema::SchemaMode::Strict,
+            extraction_strategy: "schema_driven".into(),
+            cache_hit: false,
+            provider: "offline".into(),
+            model_used: "none".into(),
+            elapsed_ms: 1,
+            cost_usd: None,
+            tokens_in: None,
+            tokens_out: None,
+            ai_calls: None,
+            route: Some("deterministic".into()),
+            warnings: vec![],
+            partial: false,
+            source_blake3: None,
+            source_tags: tags.clone(),
+            verifier: Some("exact".into()),
+        },
+        schema,
+        entities: vec![Entity {
+            lineage: None,
+            id: "person_1".into(),
+            entity_type: "Person".into(),
+            properties: person_props,
+            aliases: vec![],
+            provenance: vec![],
+            confidence: Some(1.0),
+        }],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "HR Directory".into(),
+            kind: "note".into(),
+            tags,
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "contract 1.3 ontology + authority");
+
+    // source.authority is emitted alongside source.tags.
+    assert_eq!(out["source"]["authority"], "primary");
+    assert_eq!(out["source"]["tags"]["authority"], "primary");
+    assert_eq!(out["source"]["tags"]["department"], "hr");
+
+    let entities = out["entities"].as_array().unwrap();
+    // Agent has no type-level ontology rules -> no empty `ontology` object.
+    let agent = entities.iter().find(|e| e["name"] == "Agent").unwrap();
+    assert!(
+        agent.get("ontology").is_none(),
+        "empty ontology must be omitted: {agent}"
+    );
+
+    // Person has ontology block and column key/constraints.
+    let person = entities.iter().find(|e| e["name"] == "Person").unwrap();
+    assert_eq!(person["ontology"]["subclass_of"], "Agent");
+    assert_eq!(person["ontology"]["disjoint_with"], json!(["Organization"]));
+    assert_eq!(person["ontology"]["key"], json!(["email"]));
+    assert_eq!(person["ontology"]["iri"], "https://schema.org/Person");
+    assert_eq!(
+        person["ontology"]["same_as"],
+        json!(["http://xmlns.com/foaf/0.1/Person"])
+    );
+    assert_eq!(
+        person["ontology"]["constraints"].as_array().unwrap().len(),
+        1
+    );
+
+    let cols = person["columns"].as_array().unwrap();
+    let email_col = cols.iter().find(|c| c["name"] == "email").unwrap();
+    assert_eq!(email_col["key"], true);
+    assert_eq!(email_col["constraints"].as_array().unwrap().len(), 2);
+    let salary_col = cols.iter().find(|c| c["name"] == "salary").unwrap();
+    assert_eq!(salary_col["constraints"].as_array().unwrap().len(), 1);
+
+    // All entity/column constraints were preserved -> no store loss warning about constraints.
+    assert!(
+        !warnings(&out).iter().any(|w| w.contains("no constraints")),
+        "{:#?}",
+        warnings(&out)
+    );
+
+    // Round-trip: serialize -> schema_from_aom preserves ontology rules and column constraints.
+    let (back, back_warnings) =
+        ontology_engine::schema::aom::schema_from_aom_with_warnings(&out).unwrap();
+    assert!(back_warnings.is_empty(), "{back_warnings:#?}");
+    back.validate().unwrap();
+    let back_person = back
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Person")
+        .unwrap();
+    assert_eq!(back_person.subclass_of.as_deref(), Some("Agent"));
+    assert_eq!(back_person.disjoint_with, ["Organization"]);
+    assert_eq!(back_person.keys, ["email"]);
+    assert_eq!(
+        back_person.iri.as_deref(),
+        Some("https://schema.org/Person")
+    );
+    assert_eq!(back_person.same_as, ["http://xmlns.com/foaf/0.1/Person"]);
+    assert_eq!(back.constraints.len(), 4, "{:#?}", back.constraints);
 }

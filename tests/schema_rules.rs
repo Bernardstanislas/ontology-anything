@@ -350,3 +350,121 @@ fn auto_ontology_mcp_output_reads_back_with_disjoint_with_and_units() {
         "http://qudt.org/vocab/unit/USD"
     );
 }
+
+#[test]
+fn aom_187_export_ontology_block_and_column_rules_are_read() {
+    let doc = json!({
+        "format": "auto-ontology-mcp/v1",
+        "terms": [
+            {
+                "name": "Agent",
+                "table": "agent",
+                "spec": {
+                    "table": "agent",
+                    "keys": ["name"],
+                    "columns": [{"name": "name", "type": "text", "required": true}]
+                }
+            },
+            {
+                "name": "Organization",
+                "table": "organization",
+                "spec": {
+                    "table": "organization",
+                    "keys": ["name"],
+                    "columns": [{"name": "name", "type": "text", "required": true}]
+                }
+            },
+            {
+                "name": "Person",
+                "table": "person",
+                "ontology": {
+                    "subclass_of": "Agent",
+                    "disjoint_with": ["Organization"],
+                    "key": ["email"],
+                    "iri": "https://schema.org/Person",
+                    "same_as": ["http://xmlns.com/foaf/0.1/Person"],
+                    "enum": {"level": ["junior", "senior"]},
+                    "unit": {"salary": "USD"},
+                    "constraints": [
+                        {"pattern": "^[^@]+@[^@]+$", "on": "email"},
+                        "salary must be less than manager salary"
+                    ]
+                },
+                "spec": {
+                    "table": "person",
+                    "columns": [
+                        {"name": "name", "type": "text", "required": true},
+                        {"name": "email", "type": "text", "key": true, "constraints": {"unique": true}},
+                        {"name": "level", "type": "text"},
+                        {"name": "salary", "type": "number", "constraints": [{"min": 0, "max": 1000000}]},
+                        {
+                            "name": "employer_id",
+                            "type": "ref:Organization",
+                            "cardinality": {"min": 1, "max": 1},
+                            "iri": "https://schema.org/worksFor",
+                            "same_as": ["http://xmlns.com/foaf/0.1/workplaceHomepage"],
+                            "subclass_of": "AFFILIATED_WITH",
+                            "constraints": [{"irreflexive": true}]
+                        }
+                    ]
+                }
+            }
+        ]
+    });
+
+    let (schema, ws) = ontology_engine::schema::aom::schema_from_aom_with_warnings(&doc).unwrap();
+    schema.validate().unwrap();
+
+    let person = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Person")
+        .unwrap();
+    assert_eq!(person.subclass_of.as_deref(), Some("Agent"));
+    assert_eq!(person.disjoint_with, ["Organization"]);
+    assert_eq!(person.keys, ["email"]);
+    assert_eq!(person.iri.as_deref(), Some("https://schema.org/Person"));
+    assert_eq!(
+        person.iri_source,
+        Some(ontology_engine::schema::IriSource::User)
+    );
+    assert_eq!(person.same_as, ["http://xmlns.com/foaf/0.1/Person"]);
+    assert_eq!(
+        person.properties["level"].enum_values,
+        Some(vec!["junior".into(), "senior".into()])
+    );
+    assert_eq!(person.properties["salary"].unit.as_deref(), Some("USD"));
+
+    let emp = schema
+        .relation_types
+        .iter()
+        .find(|r| r.name == "EMPLOYER")
+        .unwrap();
+    assert_eq!(emp.cardinality.as_deref(), Some("many_to_one"));
+    assert_eq!(emp.iri.as_deref(), Some("https://schema.org/worksFor"));
+    assert_eq!(
+        emp.iri_source,
+        Some(ontology_engine::schema::IriSource::User)
+    );
+    assert_eq!(emp.same_as, ["http://xmlns.com/foaf/0.1/workplaceHomepage"]);
+    assert_eq!(emp.subclass_of.as_deref(), Some("AFFILIATED_WITH"));
+
+    let has = |kind: &str, target: &str| {
+        schema
+            .constraints
+            .iter()
+            .any(|c| c.kind == kind && c.target == target)
+    };
+    assert!(has("unique", "Person.email"), "{:#?}", schema.constraints);
+    assert!(has("pattern", "Person.email"), "{:#?}", schema.constraints);
+    assert!(has("range", "Person.salary"), "{:#?}", schema.constraints);
+    assert!(has("relation_count", "Person"), "{:#?}", schema.constraints);
+    assert!(has("irreflexive", "EMPLOYER"), "{:#?}", schema.constraints);
+
+    // Only the free-text constraint cannot be checked and produces an unread warning.
+    assert_eq!(ws.len(), 1, "{ws:#?}");
+    assert!(
+        ws[0].contains("salary must be less than manager salary"),
+        "{ws:#?}"
+    );
+}

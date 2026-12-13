@@ -50,10 +50,7 @@ enum Col {
         rel: Option<(String, bool)>,
     },
     /// A declared property of the referenced entity in column `owner_col` (wide row).
-    EntityProp {
-        owner_col: usize,
-        prop: String,
-    },
+    EntityProp { owner_col: usize, prop: String },
     /// Nothing in the schema; kept as an undeclared property outside strict mode.
     Extra(String),
 }
@@ -122,7 +119,10 @@ fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<Col> {
     let named = schema.entity_types.iter().find(|et| {
         et.name != row_ty
             && type_names(et).iter().any(|n| {
-                *n == f || format!("{n}name") == f || format!("{n}id") == f || format!("{n}title") == f
+                *n == f
+                    || format!("{n}name") == f
+                    || format!("{n}id") == f
+                    || format!("{n}title") == f
             })
     });
     let link = |ty: &str| -> Option<(String, bool)> {
@@ -203,7 +203,9 @@ fn ref_entity_prop(
     // 1. Prefixed with a referenced entity column's header or type name/synonym.
     let mut prefixed: Vec<(usize, String)> = Vec::new();
     for (i, col) in cols.iter().enumerate() {
-        let Col::Entity { ty, .. } = col else { continue };
+        let Col::Entity { ty, .. } = col else {
+            continue;
+        };
         let Some(et) = schema.entity_types.iter().find(|e| e.name == *ty) else {
             continue;
         };
@@ -244,7 +246,9 @@ fn ref_entity_prop(
     // 2. Unprefixed property declared on exactly one referenced entity column's type.
     let mut unprefixed: Vec<(usize, String)> = Vec::new();
     for (i, col) in cols.iter().enumerate() {
-        let Col::Entity { ty, .. } = col else { continue };
+        let Col::Entity { ty, .. } = col else {
+            continue;
+        };
         let Some(et) = schema.entity_types.iter().find(|e| e.name == *ty) else {
             continue;
         };
@@ -677,9 +681,7 @@ fn looks_like_data_row(cells: &[String]) -> bool {
     cells.iter().any(|c| {
         let t = c.trim();
         !t.is_empty()
-            && (t.chars().any(|ch| ch.is_ascii_digit())
-                || t.starts_with('$')
-                || t.ends_with('%'))
+            && (t.chars().any(|ch| ch.is_ascii_digit()) || t.starts_with('$') || t.ends_with('%'))
     })
 }
 
@@ -984,16 +986,26 @@ relation_types:
 
         let facts = extract(&text, "application/pdf", &schema, &idx, SchemaMode::Strict)
             .expect("multipage PDF pipe table should be extracted");
-        assert_eq!(facts.tables_mapped, 1, "all three pages stitch into one logical table");
+        assert_eq!(
+            facts.tables_mapped, 1,
+            "all three pages stitch into one logical table"
+        );
 
         let contracts: Vec<&Entity> = facts
             .entities
             .iter()
             .filter(|e| e.entity_type == "Contract")
             .collect();
-        assert_eq!(contracts.len(), 4, "repeated header must not become an entity");
+        assert_eq!(
+            contracts.len(),
+            4,
+            "repeated header must not become an entity"
+        );
         assert_eq!(facts.relations.len(), 4);
-        assert!(facts.relations.iter().all(|r| r.relation_type == "WITH_SUPPLIER"));
+        assert!(facts
+            .relations
+            .iter()
+            .all(|r| r.relation_type == "WITH_SUPPLIER"));
 
         let pos = |cid: &str| {
             contracts
@@ -1007,7 +1019,10 @@ relation_types:
         assert!(pos("C-3002") < page2_start);
         assert!(pos("C-3003") >= page2_start && pos("C-3003") < page3_start);
         assert!(pos("C-3004") >= page3_start);
-        assert!(!facts.prose.is_empty(), "surrounding prose must be preserved");
+        assert!(
+            !facts.prose.is_empty(),
+            "surrounding prose must be preserved"
+        );
     }
 
     #[test]
@@ -1061,8 +1076,14 @@ C-5002,Freight SLA,125000,2024-08-15,Pending,Cobalt Freight,Germany,Logistics,Jo
                     && e.properties.get("contract_id") == Some(&Value::String("C-5001".into()))
             })
             .expect("C-5001 contract");
-        assert_eq!(c1.properties.get("title"), Some(&Value::String("Alloy Supply".into())));
-        assert_eq!(c1.properties.get("status"), Some(&Value::String("Active".into())));
+        assert_eq!(
+            c1.properties.get("title"),
+            Some(&Value::String("Alloy Supply".into()))
+        );
+        assert_eq!(
+            c1.properties.get("status"),
+            Some(&Value::String("Active".into()))
+        );
         assert!(c1.properties.get("value_usd").is_some_and(Value::is_number));
         assert!(!c1.properties.contains_key("supplier_country"));
         assert!(!c1.properties.contains_key("owner_email"));
@@ -1075,8 +1096,14 @@ C-5002,Freight SLA,125000,2024-08-15,Pending,Cobalt Freight,Germany,Logistics,Jo
                     && e.properties.get("name") == Some(&Value::String("Borealis Metals".into()))
             })
             .expect("Borealis Metals company");
-        assert_eq!(company.properties.get("country"), Some(&Value::String("Sweden".into())));
-        assert_eq!(company.properties.get("industry"), Some(&Value::String("Mining".into())));
+        assert_eq!(
+            company.properties.get("country"),
+            Some(&Value::String("Sweden".into()))
+        );
+        assert_eq!(
+            company.properties.get("industry"),
+            Some(&Value::String("Mining".into()))
+        );
 
         let person = facts
             .entities
@@ -1086,15 +1113,24 @@ C-5002,Freight SLA,125000,2024-08-15,Pending,Cobalt Freight,Germany,Logistics,Jo
                     && e.properties.get("name") == Some(&Value::String("Elena Vance".into()))
             })
             .expect("Elena Vance person");
-        assert_eq!(person.properties.get("role"), Some(&Value::String("VP Procurement".into())));
-        assert_eq!(person.properties.get("email"), Some(&Value::String("elena@borealis.se".into())));
+        assert_eq!(
+            person.properties.get("role"),
+            Some(&Value::String("VP Procurement".into()))
+        );
+        assert_eq!(
+            person.properties.get("email"),
+            Some(&Value::String("elena@borealis.se".into()))
+        );
 
         let rel_types: Vec<&str> = facts
             .relations
             .iter()
             .map(|r| r.relation_type.as_str())
             .collect();
-        assert_eq!(rel_types.iter().filter(|&&t| t == "WITH_SUPPLIER").count(), 2);
+        assert_eq!(
+            rel_types.iter().filter(|&&t| t == "WITH_SUPPLIER").count(),
+            2
+        );
         assert_eq!(rel_types.iter().filter(|&&t| t == "OWNED_BY").count(), 2);
         assert_eq!(rel_types.iter().filter(|&&t| t == "WORKS_FOR").count(), 2);
     }

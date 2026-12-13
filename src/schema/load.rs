@@ -123,8 +123,9 @@ pub fn detect(raw: &str, ext: &str) -> SchemaFormat {
                 return SchemaFormat::RdfXml;
             }
             if local == "Ontology" {
-                // `<Ontology xmlns="…owl#">` is OWL/XML; `<owl:Ontology>` as a root is RDF/XML.
-                return if root.contains(':') {
+                // `<Ontology xmlns="…owl#">` and `<owl:Ontology xmlns:owl="…owl#">` are OWL/XML;
+                // `<owl:Ontology>` with the RDF namespace is RDF/XML.
+                return if root.contains(':') && t.contains(turtle::RDF) {
                     SchemaFormat::RdfXml
                 } else {
                     SchemaFormat::OwlXml

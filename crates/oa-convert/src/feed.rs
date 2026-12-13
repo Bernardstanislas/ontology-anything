@@ -123,7 +123,9 @@ pub(crate) fn convert(text: &str, file: Option<&str>) -> crate::Result<Extracted
                         "title" if cur.title.is_empty() => cur.title = val,
                         "link" if cur.link.is_empty() && !val.is_empty() => cur.link = val,
                         "guid" | "id" if cur.id.is_empty() => cur.id = val,
-                        "pubdate" | "published" | "updated" | "date" if cur.published.is_empty() => {
+                        "pubdate" | "published" | "updated" | "date"
+                            if cur.published.is_empty() =>
+                        {
                             cur.published = val
                         }
                         "description" | "summary" | "content" if cur.summary.is_empty() => {
@@ -313,10 +315,26 @@ mod tests {
 </channel></rss>"#;
         assert!(sniff_feed(rss));
         let ex = convert(rss, Some("blog.rss")).unwrap();
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Feed" && n.name == "Acme Blog"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Article" && n.name == "Ontology Engine 1.0"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Person" && n.name == "Alice Park"));
-        assert!(ex.graph.nodes.iter().any(|n| n.kind == "Topic" && n.name == "Rust"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Feed" && n.name == "Acme Blog"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Article" && n.name == "Ontology Engine 1.0"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Person" && n.name == "Alice Park"));
+        assert!(ex
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Topic" && n.name == "Rust"));
         assert!(ex.graph.edges.iter().any(|e| e.kind == "AUTHORED_BY"));
         assert!(ex.graph.edges.iter().any(|e| e.kind == "TAGGED_WITH"));
     }

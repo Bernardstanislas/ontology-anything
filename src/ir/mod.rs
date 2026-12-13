@@ -864,8 +864,7 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
                         if !t.aliases.contains(&old) {
                             t.aliases.push(old);
                         }
-                        t.properties
-                            .insert("name".to_string(), Value::String(new));
+                        t.properties.insert("name".to_string(), Value::String(new));
                     } else if !old.eq_ignore_ascii_case(&new) && !t.aliases.contains(&new) {
                         t.aliases.push(new);
                     }
@@ -873,8 +872,7 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
                 t.provenance.extend(e.provenance);
                 for a in e.aliases {
                     if !t.aliases.contains(&a)
-                        && t.display_name()
-                            .is_none_or(|n| !n.eq_ignore_ascii_case(&a))
+                        && t.display_name().is_none_or(|n| !n.eq_ignore_ascii_case(&a))
                     {
                         t.aliases.push(a);
                     }
