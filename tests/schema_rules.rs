@@ -1,0 +1,352 @@
+//! Schema rules survive `--schema` into the `property_graph` output, and the ones that
+//! cannot be read are reported instead of dropped. Two schemas say the same kinds of rule:
+//! `tests/fixtures/aom/export_with_rules.json` (an auto-ontology-mcp `export_ontology`
+//! document) and `tests/fixtures/property_graph/owl-rules.ttl` (OWL in Turtle). Each
+//! states `subclass_of`, `disjoint_with`, `cardinality`, `enum`, `key`, `unit`,
+//! `constraints`, `iri` and `same_as`, plus rules this reader cannot hold.
+//!
+//! Then `--mode open`: the same input read with the schema withheld, so a schema rule
+//! that bent the `strict` facts (a relation whose ends are swapped) shows up as a
+//! difference between the two runs. Offline: the strategy is `held_plugin.py`, which
+//! follows the schema's direction when it is shown and the document's when it is not.
+
+use serde_json::{json, Value};
+use std::process::{Command, Output};
+
+use ontology_engine::serializer::property_graph::{CONTRACT, CONTRACT_VERSION};
+
+const PG: &str = "tests/fixtures/property_graph";
+const AOM_RULES: &str = "tests/fixtures/aom/export_with_rules.json";
+const OWL_RULES: &str = "tests/fixtures/property_graph/owl-rules.ttl";
+
+fn run(schema: &str, mode: &str, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .args(["extract", &format!("{PG}/held.txt"), "--schema", schema])
+        .args(["--strategy", &format!("{PG}/held_plugin.py"), "-m", mode])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn json_of(out: &Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+}
+
+fn named<'a>(v: &'a Value, list: &str, name: &str) -> &'a Value {
+    v["schema"][list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("no {list} {name}: {}", v["schema"]))
+}
+
+fn has_constraint(v: &Value, want: Value) -> bool {
+    v["schema"]["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| {
+            want.as_object()
+                .unwrap()
+                .iter()
+                .all(|(k, x)| c.get(k) == Some(x))
+        })
+}
+
+fn warnings(v: &Value) -> Vec<String> {
+    v["meta"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn export_ontology_rules_are_kept_in_property_graph() {
+    let out = run(AOM_RULES, "hybrid", &[]);
+    let v = json_of(&out);
+    assert_eq!(v["meta"]["contract_version"], CONTRACT_VERSION);
+
+    let person = named(&v, "entity_types", "Person");
+    assert_eq!(person["subclass_of"], "Agent");
+    assert_eq!(person["iri"], "https://schema.org/Person");
+    assert_eq!(person["iri_source"], "user");
+    assert_eq!(
+        person["same_as"],
+        json!(["http://xmlns.com/foaf/0.1/Person"])
+    );
+    assert_eq!(person["disjoint_with"], json!(["Organization"]));
+    assert_eq!(
+        named(&v, "entity_types", "Organization")["disjoint_with"],
+        json!(["Person"])
+    );
+    assert!(person["keys"].as_array().unwrap().contains(&json!("email")));
+    assert_eq!(
+        person["properties"]["level"]["enum_values"],
+        json!(["junior", "senior"])
+    );
+    assert_eq!(person["properties"]["salary"]["unit"], "USD");
+    assert_eq!(
+        person["properties"]["height"]["unit"],
+        "http://qudt.org/vocab/unit/CentiM"
+    );
+    // A ref column is many-to-one by default; the export's join says this one is 1:1.
+    assert_eq!(
+        named(&v, "relation_types", "EMPLOYER")["cardinality"],
+        "many_to_one"
+    );
+    assert_eq!(
+        named(&v, "relation_types", "BADGE")["cardinality"],
+        "one_to_one"
+    );
+    for c in [
+        json!({"kind": "unique", "target": "Person.email"}),
+        json!({"kind": "pattern", "target": "Person.email"}),
+        json!({"kind": "range", "target": "Person.salary", "params": {"min": 0}}),
+        json!({"kind": "range", "target": "Organization.headcount", "params": {"min": 1}}),
+    ] {
+        assert!(has_constraint(&v, c.clone()), "{c}: {}", v["schema"]);
+    }
+}
+
+#[test]
+fn owl_turtle_rules_are_kept_in_property_graph() {
+    let v = json_of(&run(OWL_RULES, "hybrid", &[]));
+    let employee = named(&v, "entity_types", "Employee");
+    assert_eq!(employee["subclass_of"], "Agent");
+    assert_eq!(employee["iri"], "http://example.org/hr#Employee");
+    assert_eq!(employee["same_as"], json!(["https://schema.org/Person"]));
+    // owl:AllDisjointClasses ( Employee Team Product ): each with the other two.
+    assert_eq!(employee["disjoint_with"], json!(["Team", "Product"]));
+    assert_eq!(
+        named(&v, "entity_types", "Product")["disjoint_with"],
+        json!(["Employee", "Team"])
+    );
+    assert_eq!(employee["keys"][0], "email", "owl:hasKey ( ex:email )");
+    assert_eq!(
+        employee["properties"]["level"]["enum_values"],
+        json!(["junior", "senior"])
+    );
+    assert_eq!(
+        employee["properties"]["salary"]["unit"],
+        "http://qudt.org/vocab/unit/USD"
+    );
+    // owl:minCardinality 1 on a datatype property.
+    assert_eq!(employee["properties"]["email"]["required"], true);
+    assert_eq!(
+        named(&v, "relation_types", "MEMBER_OF")["cardinality"],
+        "many_to_one"
+    );
+    // Functional and inverse functional.
+    assert_eq!(
+        named(&v, "relation_types", "BADGE")["cardinality"],
+        "one_to_one"
+    );
+    let mentors = named(&v, "relation_types", "MENTORS");
+    assert_eq!(mentors["iri"], "http://example.org/hr#mentors");
+    assert_eq!(mentors["same_as"], json!(["https://schema.org/mentor"]));
+    assert!(has_constraint(
+        &v,
+        json!({"kind": "irreflexive", "target": "MENTORS"})
+    ));
+    assert!(has_constraint(
+        &v,
+        json!({"kind": "relation_count", "target": "Employee",
+               "params": {"relation": "MEMBER_OF", "max": 1}})
+    ));
+}
+
+#[test]
+fn rules_the_schema_cannot_read_are_warned_on_stderr_and_in_meta() {
+    let out = run(AOM_RULES, "hybrid", &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let v = json_of(&out);
+    let ws = warnings(&v);
+    for unread in [
+        "Person.height.check",
+        "Person.defined_by",
+        "Badge disjoint_with Unicorn",
+        "'foreign_check'",
+    ] {
+        assert!(
+            ws.iter().any(|w| w.contains(unread)),
+            "meta.warnings lacks {unread}: {ws:#?}"
+        );
+        assert!(stderr.contains(unread), "stderr lacks {unread}: {stderr}");
+    }
+    assert_eq!(ws.len(), 4, "{ws:#?}");
+
+    let out = run(OWL_RULES, "hybrid", &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let ws = warnings(&json_of(&out));
+    for unread in ["owl:inverseOf", "sh:NodeShape", "sh:targetClass"] {
+        assert!(
+            ws.iter().any(|w| w.contains(unread)),
+            "meta.warnings lacks {unread}: {ws:#?}"
+        );
+        assert!(stderr.contains(unread), "stderr lacks {unread}: {stderr}");
+    }
+    // Every OWL rule the file states and the schema holds is not reported.
+    for read in [
+        "disjoint",
+        "equivalent",
+        "hasKey",
+        "oneOf",
+        "Restriction",
+        "Irreflexive",
+        "InverseFunctional",
+    ] {
+        assert!(
+            !ws.iter().any(|w| w.contains(read)),
+            "{read} reported as not read: {ws:#?}"
+        );
+    }
+}
+
+/// `(type, source name, target name, quote)` of every relation.
+fn facts(v: &Value) -> Vec<(String, String, String, String)> {
+    let name = |id: &Value| {
+        v["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| &e["id"] == id)
+            .map(|e| e["properties"]["name"].as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    let mut out: Vec<_> = v["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["type"].as_str().unwrap().to_string(),
+                name(&r["source_id"]),
+                name(&r["target_id"]),
+                r["provenance"][0]["evidence"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn open_mode_extracts_free_of_the_schema_in_property_graph_form() {
+    let schema = format!("{PG}/held.schema.yaml");
+    let open = json_of(&run(&schema, "open", &[]));
+    assert_eq!(open["meta"]["contract"], CONTRACT);
+    assert_eq!(open["meta"]["contract_version"], CONTRACT_VERSION);
+    assert_eq!(open["meta"]["schema_mode"], "auto");
+    for key in ["meta", "schema", "entities", "relations"] {
+        assert!(open.get(key).is_some(), "open output has no {key}");
+    }
+    // Entities with their quotes, as the document names them.
+    let entities: Vec<(String, String)> = open["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert!(
+                e["provenance"][0]["evidence"].is_string(),
+                "entity without a quote: {e}"
+            );
+            (
+                e["type"].as_str().unwrap().to_string(),
+                e["properties"]["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(entities.contains(&("Patient".into(), "Elliot Marsh".into())));
+    assert!(entities.contains(&("Medication".into(), "ticagrelor".into())));
+    // Relations in the document's direction, each with its quote, and nothing held.
+    let rel = |t: &str, s: &str, o: &str, q: &str| {
+        (t.to_string(), s.to_string(), o.to_string(), q.to_string())
+    };
+    assert_eq!(
+        facts(&open),
+        [
+            rel(
+                "PRESCRIBED",
+                "Ana Ruiz",
+                "ticagrelor",
+                "Ana Ruiz prescribed it"
+            ),
+            rel(
+                "TAKES",
+                "Elliot Marsh",
+                "ticagrelor",
+                "Elliot Marsh takes ticagrelor"
+            ),
+        ]
+    );
+    assert!(open.get("held").is_none(), "{}", open["held"]);
+    // The output schema is what was found, not the schema file's swapped TAKES.
+    let takes = named(&open, "relation_types", "TAKES");
+    assert_eq!(
+        (&takes["source"], &takes["target"]),
+        (&json!("Patient"), &json!("Medication"))
+    );
+
+    // Strict on the same input bends TAKES to the schema's swapped ends: the contrast
+    // Meta Ontology Lean looks for.
+    let strict = json_of(&run(&schema, "strict", &[]));
+    assert!(facts(&strict).contains(&rel(
+        "TAKES",
+        "ticagrelor",
+        "Elliot Marsh",
+        "Elliot Marsh takes ticagrelor"
+    )));
+
+    // `unconstrained` is the same mode, and gives the same facts.
+    let alias = json_of(&run(&schema, "unconstrained", &[]));
+    assert_eq!(facts(&alias), facts(&open));
+}
+
+#[test]
+fn open_mode_keeps_the_schema_files_warnings_and_refuses_the_direction_check() {
+    let open = json_of(&run(OWL_RULES, "open", &[]));
+    assert!(
+        warnings(&open).iter().any(|w| w.contains("owl:inverseOf")),
+        "{:#?}",
+        warnings(&open)
+    );
+    let out = run(
+        &format!("{PG}/held.schema.yaml"),
+        "open",
+        &["--check-direction"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--check-direction needs --mode strict"));
+}
+
+#[test]
+fn auto_ontology_mcp_output_reads_back_with_disjoint_with_and_units() {
+    let out = run(OWL_RULES, "hybrid", &["-f", "auto_ontology_mcp"]);
+    let aom = json_of(&out);
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("aom.json");
+    std::fs::write(&p, aom.to_string()).unwrap();
+    let back = json_of(&run(p.to_str().unwrap(), "hybrid", &[]));
+    let employee = named(&back, "entity_types", "Employee");
+    assert_eq!(employee["disjoint_with"], json!(["Team", "Product"]));
+    assert_eq!(
+        employee["properties"]["salary"]["unit"],
+        "http://qudt.org/vocab/unit/USD"
+    );
+}

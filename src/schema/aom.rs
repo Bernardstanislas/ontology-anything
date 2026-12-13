@@ -8,26 +8,33 @@
 //! * a list of `define_entity` arguments (`name`, `table`, `keys`, `columns`), or an
 //!   object holding one under `entities` (the `entities` of our `auto_ontology_mcp` output).
 //!
-//! Columns become properties, `keys` become keys, `enum_values` stay enum values, and
-//! each `ref:<Entity>` column (or `type: ref` with `ref: <Entity>`) becomes a many-to-one
-//! relation type named after the column (`employer_id` -> `EMPLOYER`).
+//! Columns become properties, `keys` (or `key`) become keys, `enum_values` (or `enum`)
+//! stay enum values, `unit` stays the unit, and each `ref:<Entity>` column (or `type: ref`
+//! with `ref: <Entity>`) becomes a relation type named after the column (`employer_id` ->
+//! `EMPLOYER`), many-to-one unless the column or the export's join gives a `cardinality`.
+//! A column's `unique`, `pattern`, `min` and `max`, and the `constraints` of a Term or of
+//! the export's root, become schema constraints. A Term (or its `spec`) may also write
+//! `subclass_of` / `is_a`, `disjoint_with`, `same_as` and `iri` as keys.
 //!
 //! Links between two entity Terms (the export's `term_relations`, or the `relations` of
 //! a `save_concept` named after an entity in our own output) are schema too: `is_a`
-//! becomes `subclass_of`, `same_as` becomes `same_as` (Meta Ontology Lean writes its
+//! becomes `subclass_of`, `disjoint_with` stays `disjoint_with`, `same_as` becomes `same_as` (Meta Ontology Lean writes its
 //! checked mappings this way), and any other verb a relation type, named from its
 //! `Relation type <NAME> from ...` description when our output wrote it. A `## Ontology`
 //! section in an entity Term's body gives back the `iri` and `same_as` the user declared.
-//! What the export holds but this reader does not turn into schema is listed in the
-//! warnings by kind and count.
+//! What the export holds but this reader does not turn into schema (an unknown rule key,
+//! a constraint the schema cannot check, a link to a type that is not there) is listed
+//! in the warnings by kind and count, never dropped quietly.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::info;
 
 use crate::serializer::auto_ontology_mcp::{ONTOLOGY_HEADING, RELATION_TYPE_PREFIX};
 
-use super::{EntityTypeDef, IriSource, OntologySchema, PropertyDef, RelationTypeDef};
+use super::{
+    EntityTypeDef, IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+};
 
 /// The `format` value of an auto-ontology-mcp export.
 pub const EXPORT_FORMAT: &str = "auto-ontology-mcp/v1";
@@ -111,6 +118,65 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A string or a list of strings, as a list.
+fn str_or_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(_)) => opt_str(v).into_iter().collect(),
+        _ => str_list(v),
+    }
+}
+
+/// Keys a column may carry: what auto-ontology-mcp writes, plus the rules this reader
+/// keeps (`enum_values` / `enum`, `unit`, `unique`, `pattern`, `min`, `max`, and
+/// `cardinality` on a ref column). Any other key is reported as not read.
+const COLUMN_KEYS: &[&str] = &[
+    "name",
+    "column",
+    "type",
+    "display_name",
+    "description",
+    "required",
+    "ref",
+    "ref_table",
+    "default",
+    "enum_values",
+    "enum",
+    "unit",
+    "unique",
+    "pattern",
+    "min",
+    "max",
+    "cardinality",
+];
+
+/// Keys an entity Term, its `spec` or a `define_entity` item may carry, rules included
+/// (`subclass_of` / `is_a`, `disjoint_with`, `same_as`, `iri`, `keys` / `key`,
+/// `constraints`). Any other key is reported as not read.
+const TERM_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "synonyms",
+    "kind",
+    "status",
+    "table",
+    "columns",
+    "sql_attributes",
+    "spec",
+    "body",
+    "label",
+    "builtin",
+    "delete",
+    "force",
+    "keys",
+    "key",
+    "subclass_of",
+    "is_a",
+    "disjoint_with",
+    "same_as",
+    "iri",
+    "constraints",
+];
+
 fn opt_str(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)
         .map(str::trim)
@@ -127,6 +193,8 @@ fn entity_from_columns(
     keys: Vec<String>,
     columns: &[Value],
     rels: &mut Vec<RelationTypeDef>,
+    constraints: &mut Vec<(String, Value)>,
+    unread: &mut Unread,
 ) -> EntityTypeDef {
     let mut properties = BTreeMap::new();
     for c in columns {
@@ -135,6 +203,38 @@ fn entity_from_columns(
         };
         if col == "id" || col.starts_with('_') {
             continue;
+        }
+        for k in c.as_object().into_iter().flat_map(|m| m.keys()) {
+            if !COLUMN_KEYS.contains(&k.as_str()) {
+                unread.add("column rule keys", format!("{name}.{col}.{k}"));
+            }
+        }
+        // Column rules the schema keeps as constraints on `Type.column`.
+        if c.get("unique").and_then(Value::as_bool) == Some(true) {
+            constraints.push((name.to_string(), json!({"kind": "unique", "target": col})));
+        }
+        if let Some(p) = c.get("pattern").filter(|p| !p.is_null()) {
+            constraints.push((
+                name.to_string(),
+                json!({"kind": "pattern", "target": col, "params": {"pattern": p}}),
+            ));
+        }
+        let (min, max) = (
+            c.get("min").filter(|v| !v.is_null()),
+            c.get("max").filter(|v| !v.is_null()),
+        );
+        if min.is_some() || max.is_some() {
+            let mut params = serde_json::Map::new();
+            if let Some(v) = min {
+                params.insert("min".into(), v.clone());
+            }
+            if let Some(v) = max {
+                params.insert("max".into(), v.clone());
+            }
+            constraints.push((
+                name.to_string(),
+                json!({"kind": "range", "target": col, "params": params}),
+            ));
         }
         let raw_type = c.get("type").and_then(Value::as_str).unwrap_or("text");
         let target = raw_type
@@ -155,7 +255,9 @@ fn entity_from_columns(
                     source: name.to_string(),
                     target,
                     properties: BTreeMap::new(),
-                    cardinality: Some("many_to_one".to_string()),
+                    cardinality: Some(
+                        opt_str(c.get("cardinality")).unwrap_or_else(|| "many_to_one".to_string()),
+                    ),
                     iri: None,
                     iri_source: None,
                     same_as: Vec::new(),
@@ -170,20 +272,29 @@ fn entity_from_columns(
                 prop_type: prop_type(raw_type).to_string(),
                 required: c.get("required").and_then(Value::as_bool).unwrap_or(false),
                 description,
-                enum_values: c.get("enum_values").and_then(|e| {
-                    e.as_array().map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                }),
+                enum_values: c
+                    .get("enum_values")
+                    .or_else(|| c.get("enum"))
+                    .and_then(|e| {
+                        e.as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|x| match x {
+                                    Value::String(s) => Some(s.clone()),
+                                    Value::Null => None,
+                                    other => Some(other.to_string()),
+                                })
+                                .collect()
+                        })
+                    }),
+                unit: opt_str(c.get("unit")),
             },
         );
     }
-    let keys = keys
-        .into_iter()
-        .filter(|k| properties.contains_key(k))
-        .collect();
+    let (keys, missing): (Vec<String>, Vec<String>) =
+        keys.into_iter().partition(|k| properties.contains_key(k));
+    for k in missing {
+        unread.add("keys naming no column", format!("{name}.{k}"));
+    }
     EntityTypeDef {
         name: name.to_string(),
         description,
@@ -194,6 +305,7 @@ fn entity_from_columns(
         iri_source: None,
         same_as: Vec::new(),
         subclass_of: None,
+        disjoint_with: Vec::new(),
     }
 }
 
@@ -287,6 +399,114 @@ impl Unread {
     }
 }
 
+/// The rules an entity Term, its `spec` or a `define_entity` item writes as keys:
+/// `subclass_of` / `is_a`, `disjoint_with` and `same_as` become links (checked with the
+/// export's own links in [`apply_links`]), `iri` the type's IRI, and `constraints` go to
+/// `constraints` with this type as their owner. Unknown keys are reported in `unread`.
+fn term_rules(
+    et: &mut EntityTypeDef,
+    obj: &Value,
+    links: &mut Vec<Link>,
+    constraints: &mut Vec<(String, Value)>,
+    unread: &mut Unread,
+) {
+    let Some(map) = obj.as_object() else {
+        return;
+    };
+    for k in map.keys() {
+        if !TERM_KEYS.contains(&k.as_str()) {
+            unread.add("entity rule keys", format!("{}.{k}", et.name));
+        }
+    }
+    for (key, relation) in [
+        ("subclass_of", "is_a"),
+        ("is_a", "is_a"),
+        ("disjoint_with", "disjoint_with"),
+        ("same_as", "same_as"),
+    ] {
+        for target in str_or_list(map.get(key)) {
+            links.push(Link {
+                source: et.name.clone(),
+                relation: relation.to_string(),
+                target,
+                description: None,
+            });
+        }
+    }
+    if let Some(iri) = opt_str(map.get("iri")) {
+        if et.iri.is_none() {
+            et.iri = Some(iri);
+            et.iri_source = Some(IriSource::User);
+        }
+    }
+    for c in map
+        .get("constraints")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        constraints.push((et.name.clone(), c.clone()));
+    }
+}
+
+/// Turns `(owner, {kind, target, params})` pairs into constraints the schema checks.
+/// A target without a type is the owner's (`email` on `Person` -> `Person.email`); keys
+/// beside `kind` and `target` are the params when `params` is absent. A constraint the
+/// schema cannot hold (unknown kind, unknown type) is reported instead of dropped quietly.
+fn read_constraints(schema: &mut OntologySchema, raw: Vec<(String, Value)>, unread: &mut Unread) {
+    let entity_names: HashSet<String> =
+        schema.entity_types.iter().map(|e| e.name.clone()).collect();
+    let rel_names: HashSet<String> = schema
+        .relation_types
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    for (owner, c) in raw {
+        let Some(kind) = opt_str(c.get("kind").or_else(|| c.get("type"))) else {
+            unread.add("constraints", format!("{owner}: {c}"));
+            continue;
+        };
+        let target = opt_str(c.get("target"))
+            .or_else(|| opt_str(c.get("column")).or_else(|| opt_str(c.get("property"))))
+            .unwrap_or_else(|| owner.clone());
+        let named = |t: &str| entity_names.contains(t) || rel_names.contains(t);
+        let target = if target.contains('.') || named(&target) || owner.is_empty() {
+            target
+        } else {
+            format!("{owner}.{target}")
+        };
+        let params = match c.get("params") {
+            Some(p) => p.clone(),
+            None => {
+                let rest: serde_json::Map<String, Value> = c
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| {
+                        !["kind", "type", "target", "column", "property"].contains(&k.as_str())
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if rest.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(rest)
+                }
+            }
+        };
+        let sc = SchemaConstraint {
+            kind,
+            target,
+            params,
+        };
+        match schema.check_constraint(&sc, &entity_names, &rel_names) {
+            Ok(()) if !schema.constraints.contains(&sc) => schema.constraints.push(sc),
+            Ok(()) => {}
+            Err(e) => unread.add("constraints", e.to_string()),
+        }
+    }
+}
+
 /// Turns links between entity types into `subclass_of`, `same_as` and relation types,
 /// and body sections into IRIs; everything else is counted in `unread`.
 fn apply_links(
@@ -326,6 +546,12 @@ fn apply_links(
                     Some(_) => unread.add("second is_a of an entity type", text),
                 }
             }
+            "disjoint_with" if target_is_type && l.target != et.name => {
+                if !et.disjoint_with.contains(&l.target) {
+                    et.disjoint_with.push(l.target);
+                }
+            }
+            "disjoint_with" => unread.add("disjoint_with naming no other entity type", text),
             "same_as" if target_is_type || looks_like_iri(&l.target) => {
                 if l.target != et.name && !et.same_as.contains(&l.target) {
                     et.same_as.push(l.target);
@@ -379,18 +605,36 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
     let mut links: Vec<Link> = Vec::new();
     let mut bodies: HashMap<String, String> = HashMap::new();
     let mut unread = Unread::default();
+    // (owner type, raw constraint); the export may also list them at its root.
+    let mut constraints: Vec<(String, Value)> = v
+        .get("constraints")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| (String::new(), c.clone()))
+        .collect();
+    // Table -> entity type, to match a join with the ref column it comes from.
+    let mut entity_of_table: HashMap<String, String> = HashMap::new();
     let (mut skipped_builtin, mut skipped_concepts) = (0usize, 0usize);
+    let keys_of = |o: &Value| {
+        let mut k = str_or_list(o.get("keys"));
+        k.extend(str_or_list(o.get("key")));
+        k
+    };
     if let Some(list) = define_entity_list(v) {
         for d in list {
             let name = opt_str(d.get("name")).ok_or("define_entity item without a name")?;
-            let et = entity_from_columns(
+            let mut et = entity_from_columns(
                 &name,
                 opt_str(d.get("description")),
                 str_list(d.get("synonyms")),
-                str_list(d.get("keys")),
+                keys_of(d),
                 d["columns"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                 &mut relation_types,
+                &mut constraints,
+                &mut unread,
             );
+            term_rules(&mut et, d, &mut links, &mut constraints, &mut unread);
             entity_types.push(et);
         }
         // Our own output: the `save_concept` calls named after an entity type.
@@ -432,14 +676,27 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                     }
                     continue;
                 }
-                let et = entity_from_columns(
+                let mut keys = keys_of(spec);
+                for k in keys_of(t) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                let mut et = entity_from_columns(
                     &name,
                     description,
                     synonyms,
-                    str_list(spec.get("keys")),
+                    keys,
                     spec["columns"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                     &mut relation_types,
+                    &mut constraints,
+                    &mut unread,
                 );
+                term_rules(&mut et, t, &mut links, &mut constraints, &mut unread);
+                term_rules(&mut et, spec, &mut links, &mut constraints, &mut unread);
+                if let Some(tb) = opt_str(spec.get("table")).or_else(|| opt_str(t.get("table"))) {
+                    entity_of_table.insert(tb, name.clone());
+                }
                 if let Some(b) = opt_str(t.get("body")) {
                     bodies.insert(name, b);
                 }
@@ -450,14 +707,20 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                 skipped_concepts += 1;
             } else {
                 // A database Term: its mapped columns, untyped in the export.
-                let et = entity_from_columns(
+                let mut et = entity_from_columns(
                     &name,
                     description,
                     synonyms,
-                    Vec::new(),
+                    keys_of(t),
                     t["columns"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                     &mut relation_types,
+                    &mut constraints,
+                    &mut unread,
                 );
+                term_rules(&mut et, t, &mut links, &mut constraints, &mut unread);
+                if let Some(tb) = opt_str(t.get("table")) {
+                    entity_of_table.insert(tb, name.clone());
+                }
                 if let Some(b) = opt_str(t.get("body")) {
                     bodies.insert(name, b);
                 }
@@ -481,8 +744,27 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
             let internal = src.split('.').nth(1).is_some_and(|c| c.starts_with('_'))
                 || builtin_tables.contains(&table_of(&src))
                 || builtin_tables.contains(&table_of(&dst));
-            if !internal {
-                unread.add("table relationships", format!("{src} = {dst}"));
+            if internal {
+                continue;
+            }
+            // The join a ref column makes: its cardinality is that relation type's.
+            let ref_rel = src.split_once('.').and_then(|(tb, col)| {
+                let source = entity_of_table.get(tb)?;
+                let target = entity_of_table.get(&table_of(&dst))?;
+                let name = relation_name(col);
+                relation_types
+                    .iter_mut()
+                    .find(|r| r.source == *source && r.target == *target && r.name == name)
+            });
+            match ref_rel {
+                Some(rel) => {
+                    if let Some(c) = opt_str(r.get("cardinality"))
+                        .filter(|c| super::Cardinality::parse(c).is_some())
+                    {
+                        rel.cardinality = Some(c);
+                    }
+                }
+                None => unread.add("table relationships", format!("{src} = {dst}")),
             }
         }
         for (key, kind) in [
@@ -520,6 +802,17 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
     if entity_types.is_empty() {
         return Err("auto-ontology-mcp export has no entity with columns".to_string());
     }
+    let mut schema = OntologySchema {
+        entity_types,
+        relation_types,
+        constraints: Vec::new(),
+    };
+    read_constraints(&mut schema, constraints, &mut unread);
+    let OntologySchema {
+        entity_types,
+        relation_types,
+        constraints,
+    } = schema;
     let warnings = unread.warnings();
     info!(
         entity_types = entity_types.len(),
@@ -529,6 +822,11 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
             .filter(|e| e.subclass_of.is_some())
             .count(),
         same_as = entity_types.iter().map(|e| e.same_as.len()).sum::<usize>(),
+        disjoint_with = entity_types
+            .iter()
+            .map(|e| e.disjoint_with.len())
+            .sum::<usize>(),
+        constraints = constraints.len(),
         dangling_refs = before - relation_types.len(),
         skipped_builtin,
         skipped_concepts,
@@ -539,7 +837,7 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
         OntologySchema {
             entity_types,
             relation_types,
-            constraints: Vec::new(),
+            constraints,
         },
         warnings,
     ))

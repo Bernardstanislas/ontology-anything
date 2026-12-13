@@ -78,6 +78,7 @@ fn schema() -> OntologySchema {
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
     let ent = |n: &str| EntityTypeDef {
@@ -90,6 +91,7 @@ fn schema() -> OntologySchema {
         properties: name_prop.clone(),
         keys: vec!["name".into()],
         synonyms: vec![],
+        disjoint_with: Vec::new(),
     };
     let rel = |n: &str, s: &str, t: &str| RelationTypeDef {
         iri: None,

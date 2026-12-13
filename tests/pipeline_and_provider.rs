@@ -100,6 +100,7 @@ fn strict_schema() -> OntologySchema {
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
     person_props.insert(
@@ -109,6 +110,7 @@ fn strict_schema() -> OntologySchema {
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
 
@@ -120,6 +122,7 @@ fn strict_schema() -> OntologySchema {
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
 
@@ -135,6 +138,7 @@ fn strict_schema() -> OntologySchema {
                 properties: person_props,
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
             EntityTypeDef {
                 iri: None,
@@ -146,6 +150,7 @@ fn strict_schema() -> OntologySchema {
                 properties: project_props,
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
         ],
         relation_types: vec![RelationTypeDef {

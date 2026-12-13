@@ -148,7 +148,8 @@ struct ExtractArgs {
     /// Ontology schema (JSON or YAML). Defaults the mode to `hybrid`
     #[arg(short, long)]
     schema: Option<PathBuf>,
-    /// Schema mode [default: hybrid with --schema, auto without]
+    /// Schema mode [default: hybrid with --schema, auto without]. `open` extracts free of
+    /// the schema (for a side-by-side check against `strict`)
     #[arg(short, long, value_enum)]
     mode: Option<Mode>,
     /// Extraction strategy: a registered name (see `ontology-anything strategies`) or the
@@ -233,11 +234,17 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Mode {
     Strict,
     Hybrid,
     Auto,
+    /// Free extraction: the `--schema` file is read and checked, but the strategy never
+    /// sees it, so entities, relations and their quotes come out as the source states
+    /// them. Run it beside `strict` on the same input to catch a schema rule (such as a
+    /// relation with its ends swapped) that bent the strict facts.
+    #[value(alias = "unconstrained")]
+    Open,
 }
 
 fn main() -> ExitCode {
@@ -362,9 +369,28 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     let (schema, schema_warnings) = match args.schema.as_deref() {
         Some(p) => {
             let (s, w) = cli::load_schema_with_warnings(p)?;
+            // Rules the schema could not hold are said here too, not only in `meta.warnings`.
+            for w in &w {
+                eprintln!("warning: {w}");
+            }
             (Some(s), w)
         }
         None => (None, Vec::new()),
+    };
+    let open = args.mode == Some(Mode::Open);
+    if open && args.check_direction {
+        return Err(
+            "--check-direction needs --mode strict: open mode never shows the schema".into(),
+        );
+    }
+    // Open mode: the schema file is still read (its warnings stay), then withheld.
+    let schema = if open {
+        if schema.is_some() {
+            info!("open mode: the schema is not given to the strategy");
+        }
+        None
+    } else {
+        schema
     };
     if args.offline && schema.is_none() && !cli::reads_without_model(&args.file) {
         return Err(
@@ -376,7 +402,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     let schema_mode = match (args.mode, schema.is_some()) {
         (Some(Mode::Strict), _) => SchemaMode::Strict,
         (Some(Mode::Hybrid), _) => SchemaMode::Hybrid,
-        (Some(Mode::Auto), _) | (None, false) => SchemaMode::Auto,
+        (Some(Mode::Auto | Mode::Open), _) | (None, false) => SchemaMode::Auto,
         (None, true) => SchemaMode::Hybrid,
     };
     let options = ExtractionOptions {

@@ -29,6 +29,7 @@ fn entity_def(name: &str) -> EntityTypeDef {
         iri_source: None,
         same_as: Vec::new(),
         subclass_of: None,
+        disjoint_with: Vec::new(),
     }
 }
 

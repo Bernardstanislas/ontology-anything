@@ -1,0 +1,33 @@
+@prefix ex: <http://example.org/hr#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix unit: <http://qudt.org/vocab/unit/> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+
+ex:Agent a owl:Class .
+ex:Employee a owl:Class ;
+    rdfs:subClassOf ex:Agent ;
+    owl:equivalentClass <https://schema.org/Person> ;
+    owl:hasKey ( ex:email ) ;
+    rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:memberOf ; owl:maxCardinality 1 ] ,
+                    [ a owl:Restriction ; owl:onProperty ex:email ; owl:minCardinality 1 ] .
+ex:Team a owl:Class ; rdfs:subClassOf ex:Agent .
+ex:Product a owl:Class .
+[] a owl:AllDisjointClasses ; owl:members ( ex:Employee ex:Team ex:Product ) .
+
+ex:name a owl:DatatypeProperty ; rdfs:domain ex:Agent ; rdfs:range xsd:string .
+ex:email a owl:DatatypeProperty ; rdfs:domain ex:Employee ; rdfs:range xsd:string .
+ex:salary a owl:DatatypeProperty ; rdfs:domain ex:Employee ; rdfs:range xsd:decimal ; qudt:unit unit:USD .
+ex:level a owl:DatatypeProperty ; rdfs:domain ex:Employee ;
+    rdfs:range [ a rdfs:Datatype ; owl:oneOf ( "junior" "senior" ) ] .
+ex:memberOf a owl:ObjectProperty , owl:FunctionalProperty ; rdfs:domain ex:Employee ; rdfs:range ex:Team .
+ex:badge a owl:ObjectProperty , owl:FunctionalProperty , owl:InverseFunctionalProperty ;
+    rdfs:domain ex:Employee ; rdfs:range ex:Product .
+ex:mentors a owl:ObjectProperty , owl:IrreflexiveProperty ; rdfs:domain ex:Employee ; rdfs:range ex:Employee ;
+    owl:equivalentProperty <https://schema.org/mentor> .
+ex:manages a owl:ObjectProperty ; rdfs:domain ex:Employee ; rdfs:range ex:Product ; owl:inverseOf ex:managedBy .
+
+ex:EmployeeShape a sh:NodeShape ; sh:targetClass ex:Employee .

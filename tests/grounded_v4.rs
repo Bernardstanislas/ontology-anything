@@ -66,6 +66,7 @@ fn open_schema() -> OntologySchema {
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
     OntologySchema {
@@ -80,6 +81,7 @@ fn open_schema() -> OntologySchema {
                 properties: name_prop.clone(),
                 keys: vec!["name".into()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
             EntityTypeDef {
                 iri: None,
@@ -91,6 +93,7 @@ fn open_schema() -> OntologySchema {
                 properties: name_prop.clone(),
                 keys: vec!["name".into()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
             EntityTypeDef {
                 iri: None,
@@ -102,6 +105,7 @@ fn open_schema() -> OntologySchema {
                 properties: name_prop,
                 keys: vec!["name".into()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
         ],
         relation_types: vec![

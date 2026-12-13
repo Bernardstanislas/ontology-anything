@@ -223,6 +223,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
             required: true,
             description: None,
             enum_values: None,
+            unit: None,
         },
     );
     let schema = OntologySchema {
@@ -237,6 +238,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 properties: props.clone(),
                 keys: vec!["name".into()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
             EntityTypeDef {
                 iri: None,
@@ -248,6 +250,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 properties: props,
                 keys: vec!["name".into()],
                 synonyms: vec![],
+                disjoint_with: Vec::new(),
             },
         ],
         relation_types: vec![RelationTypeDef {
