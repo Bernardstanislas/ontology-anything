@@ -27,6 +27,13 @@ pub(crate) fn sniff_gpx(head: &str) -> bool {
     probe.contains("<gpx")
 }
 
+pub(crate) fn sniff_kml(head: &str) -> bool {
+    let probe = &head[..head.len().min(2048)];
+    let low = probe.to_ascii_lowercase();
+    low.contains("<kml")
+        || (low.contains("<placemark") && low.contains("opengis.net/kml"))
+}
+
 fn file_stem(file: Option<&str>) -> Option<String> {
     let f = file?.replace('\\', "/");
     let base = f.rsplit('/').next()?.to_string();
@@ -562,6 +569,206 @@ fn path_props(g: &mut Graph, k: &str, p: &Path) {
             eles.iter().copied().fold(f64::MIN, f64::max),
         );
     }
+}
+
+/// Parses KML `<coordinates>` whitespace-separated `lon,lat[,alt]` tuples.
+fn parse_kml_coords(raw: &str) -> Vec<(f64, f64, Option<f64>)> {
+    raw.split_whitespace()
+        .filter_map(|tok| {
+            let mut it = tok.split(',');
+            let lon: f64 = it.next()?.trim().parse().ok()?;
+            let lat: f64 = it.next()?.trim().parse().ok()?;
+            let alt: Option<f64> = it.next().and_then(|s| s.trim().parse().ok());
+            Some((lon, lat, alt))
+        })
+        .collect()
+}
+
+/// KML geographic markup (Google Earth / GIS): extracts `Document` (`Dataset`),
+/// `Placemark` (`Place` with point/line/polygon geometry, bbox, centroid, length_km),
+/// `CONTAINS` and point-in-polygon `LOCATED_IN` relations with line provenance.
+pub(crate) fn kml(text: &str, file: Option<&str>) -> crate::Result<Extracted> {
+    use crate::xml::{walk, Ev};
+
+    #[derive(Default)]
+    struct Placemark {
+        name: String,
+        desc: String,
+        geom_type: String,
+        coords: Vec<(f64, f64, Option<f64>)>,
+        line: u32,
+    }
+
+    let pm_lines: Vec<u32> = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| l.contains("<Placemark").then_some(i as u32 + 1))
+        .collect();
+
+    let mut doc_name = String::new();
+    let mut placemarks: Vec<Placemark> = Vec::new();
+    let mut in_pm = false;
+    let mut cur = Placemark::default();
+    let mut cur_geom = String::new();
+    let mut buf = String::new();
+
+    let res = walk(text, |ev| match ev {
+        Ev::Start { ref name, .. } => {
+            buf.clear();
+            match name.as_str() {
+                "Placemark" => {
+                    in_pm = true;
+                    cur = Placemark {
+                        line: pm_lines.get(placemarks.len()).copied().unwrap_or(1),
+                        ..Placemark::default()
+                    };
+                    cur_geom.clear();
+                }
+                "Point" | "LineString" | "Polygon" if in_pm => {
+                    cur_geom = name.clone();
+                    if cur.geom_type.is_empty() {
+                        cur.geom_type = name.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ev::Text(t) => buf.push_str(&t),
+        Ev::End { ref name } => {
+            let val = buf.trim().to_string();
+            match name.as_str() {
+                "name" if in_pm && cur.name.is_empty() => cur.name = val,
+                "name" if !in_pm && doc_name.is_empty() => doc_name = val,
+                "description" if in_pm && cur.desc.is_empty() => cur.desc = val,
+                "coordinates" if in_pm && cur.coords.is_empty() => {
+                    cur.coords = parse_kml_coords(&val);
+                }
+                "Placemark" if in_pm => {
+                    in_pm = false;
+                    if !cur.name.is_empty() || !cur.coords.is_empty() {
+                        placemarks.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
+    });
+    if let Err(e) = res {
+        if placemarks.is_empty() {
+            return Err(crate::malformed("kml", e));
+        }
+    }
+    if placemarks.is_empty() {
+        return Err(crate::Error::Empty("kml"));
+    }
+
+    let ds_name = if !doc_name.is_empty() {
+        doc_name
+    } else {
+        file_stem(file).unwrap_or_else(|| "KML".to_string())
+    };
+    let mut g = Graph::default();
+    let ds_loc = Locator {
+        line: Some(1),
+        ..Locator::default()
+    };
+    let dk = g.node(
+        format!("dataset:{ds_name}"),
+        "Dataset",
+        &ds_name,
+        &ds_loc,
+        &ds_name,
+    );
+    g.prop(&dk, "format", "kml");
+    g.prop(&dk, "placemarks", placemarks.len() as u64);
+
+    let mut points: Vec<(String, (f64, f64), Locator, String)> = Vec::new();
+    let mut polys: Vec<(String, Ring)> = Vec::new();
+    for (i, pm) in placemarks.iter().enumerate() {
+        let name = if pm.name.is_empty() {
+            format!("Placemark {}", i + 1)
+        } else {
+            pm.name.clone()
+        };
+        let at = Locator {
+            line: Some(pm.line),
+            ..Locator::default()
+        };
+        let quote = if pm.desc.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}: {}", crate::graph::clip_chars(&pm.desc, 160))
+        };
+        let pk = g.node(format!("placemark:{i}"), "Place", &name, &at, &quote);
+        if !pm.desc.is_empty() {
+            g.prop(&pk, "description", crate::graph::clip_chars(&pm.desc, 300));
+        }
+        if !pm.geom_type.is_empty() {
+            g.prop(&pk, "geometry_type", pm.geom_type.as_str());
+        }
+        if pm.geom_type == "Point" && !pm.coords.is_empty() {
+            let (lon, lat, alt) = pm.coords[0];
+            g.prop(&pk, "longitude", lon);
+            g.prop(&pk, "latitude", lat);
+            if let Some(a) = alt {
+                g.prop(&pk, "elevation_m", a);
+            }
+            points.push((pk.clone(), (lon, lat), at.clone(), quote.clone()));
+        } else if !pm.coords.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for &(x, y, _) in &pm.coords {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            let n = pm.coords.len() as f64;
+            let cx = pm.coords.iter().map(|p| p.0).sum::<f64>() / n;
+            let cy = pm.coords.iter().map(|p| p.1).sum::<f64>() / n;
+            g.prop(
+                &pk,
+                "bbox",
+                vec![round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6)],
+            );
+            g.prop(&pk, "longitude", round(cx, 6));
+            g.prop(&pk, "latitude", round(cy, 6));
+            g.prop(&pk, "vertices", pm.coords.len() as u64);
+            if pm.geom_type == "LineString" && pm.coords.len() >= 2 {
+                let km: f64 = pm
+                    .coords
+                    .windows(2)
+                    .map(|w| haversine((w[0].1, w[0].0), (w[1].1, w[1].0)))
+                    .sum();
+                g.prop(&pk, "length_km", round(km, 3));
+            }
+            if pm.geom_type == "Polygon" && pm.coords.len() >= 3 {
+                let ring: Ring = pm.coords.iter().map(|&(x, y, _)| (x, y)).collect();
+                polys.push((pk.clone(), ring));
+            }
+        }
+        g.edge("CONTAINS", &dk, &pk, &at, &quote);
+    }
+    if points.len().saturating_mul(polys.len()) <= MAX_CONTAINMENT_PAIRS {
+        for (pk, pt, at, quote) in &points {
+            for (polyk, ring) in &polys {
+                if inside(*pt, ring) {
+                    g.edge("LOCATED_IN", pk, polyk, at, quote);
+                }
+            }
+        }
+    }
+    info!(
+        placemarks = placemarks.len(),
+        points = points.len(),
+        polygons = polys.len(),
+        "kml read"
+    );
+    Ok(Extracted {
+        graph: g,
+        prose: Vec::new(),
+        title: Some(ds_name),
+    })
 }
 
 #[cfg(test)]

@@ -49,15 +49,57 @@ fn unescape(v: &str) -> String {
     out
 }
 
-/// Unfolds continuation lines (leading space or tab) and splits each property.
+/// Decodes vCard/iCal quoted-printable value (`=EA=B9=80...`) using the property's charset.
+fn decode_qp_value(raw: &str, charset: Option<&str>) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            if let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let Ok(v) = u8::from_str_radix(&format!("{}{}", h as char, l as char), 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    crate::eml::decode_charset(&out, charset)
+}
+
+/// Unfolds continuation lines (leading space/tab, plus vCard 2.1 quoted-printable trailing `=`)
+/// and splits each property.
 fn props(text: &str) -> Vec<Prop> {
     let mut lines: Vec<(u32, String)> = Vec::new();
+    let mut qp_cont = false;
     for (i, l) in text.lines().enumerate() {
         let l = l.trim_end_matches('\r');
+        if qp_cont && !lines.is_empty() {
+            let last = &mut lines.last_mut().unwrap().1;
+            if let Some(stripped) = l.strip_suffix('=') {
+                last.push_str(stripped);
+                qp_cont = true;
+            } else {
+                last.push_str(l);
+                qp_cont = false;
+            }
+            continue;
+        }
         if (l.starts_with(' ') || l.starts_with('\t')) && !lines.is_empty() {
             lines.last_mut().unwrap().1.push_str(&l[1..]);
         } else if !l.trim().is_empty() {
-            lines.push((i as u32 + 1, l.to_string()));
+            let is_qp_line = l
+                .split_once(':')
+                .is_some_and(|(h, _)| h.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
+            if is_qp_line && l.ends_with('=') {
+                lines.push((i as u32 + 1, l[..l.len() - 1].to_string()));
+                qp_cont = true;
+            } else {
+                lines.push((i as u32 + 1, l.to_string()));
+            }
         }
     }
     let mut out = Vec::with_capacity(lines.len());
@@ -77,16 +119,28 @@ fn props(text: &str) -> Vec<Prop> {
         let name = parts.next().unwrap_or("");
         // vCard groups: `item1.EMAIL`.
         let name = name.rsplit('.').next().unwrap_or(name).to_ascii_uppercase();
-        let params = parts
+        let params: Vec<(String, String)> = parts
             .map(|p| match p.split_once('=') {
                 Some((k, v)) => (k.to_ascii_uppercase(), v.to_string()),
                 None => ("TYPE".to_string(), p.to_string()),
             })
             .collect();
+        let is_qp = params.iter().any(|(k, v)| {
+            (k == "ENCODING" || k == "TYPE") && v.eq_ignore_ascii_case("QUOTED-PRINTABLE")
+        });
+        let charset = params
+            .iter()
+            .find(|(k, _)| k == "CHARSET")
+            .map(|(_, v)| v.trim_matches('"'));
+        let decoded_value = if is_qp {
+            decode_qp_value(value, charset)
+        } else {
+            value.to_string()
+        };
         out.push(Prop {
             name,
             params,
-            value: value.to_string(),
+            value: decoded_value,
             line,
             raw: raw.clone(),
         });
@@ -156,10 +210,13 @@ pub(crate) fn ics(text: &str) -> crate::Result<Extracted> {
         )
     });
     let mut events = 0usize;
+    let mut todos = 0usize;
     let mut i = 0;
     while i < all.len() {
         let p = &all[i];
-        if !(p.name == "BEGIN" && p.value.trim().eq_ignore_ascii_case("VEVENT")) {
+        let is_event = p.name == "BEGIN" && p.value.trim().eq_ignore_ascii_case("VEVENT");
+        let is_todo = p.name == "BEGIN" && p.value.trim().eq_ignore_ascii_case("VTODO");
+        if !is_event && !is_todo {
             i += 1;
             continue;
         }
@@ -170,7 +227,7 @@ pub(crate) fn ics(text: &str) -> crate::Result<Extracted> {
         while i < all.len() {
             let q = &all[i];
             if q.name == "BEGIN" {
-                depth += 1; // VALARM inside an event
+                depth += 1; // VALARM inside an event/todo
             } else if q.name == "END" {
                 if depth == 0 {
                     break;
@@ -182,8 +239,61 @@ pub(crate) fn ics(text: &str) -> crate::Result<Extracted> {
             i += 1;
         }
         i += 1;
-        events += 1;
         let get = |n: &str| body.iter().find(|q| q.name == n);
+        if is_todo {
+            todos += 1;
+            let summary = get("SUMMARY")
+                .map(|q| unescape(&q.value))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Task {todos}"));
+            let due = get("DUE").map(|q| ical_time(&q.value));
+            let uid = get("UID").map(|q| q.value.trim().to_string());
+            let anchor = get("SUMMARY").unwrap_or(&begin);
+            let key = format!(
+                "task:{}",
+                uid.clone()
+                    .unwrap_or_else(|| format!("{summary}@{}", due.clone().unwrap_or_default()))
+            );
+            let tk = g.node(key, "Task", &summary, &anchor.at(), &anchor.raw);
+            if let Some(d) = due {
+                g.prop(&tk, "due", d);
+            }
+            for (prop, name) in [
+                ("DESCRIPTION", "description"),
+                ("STATUS", "status"),
+                ("PRIORITY", "priority"),
+                ("PERCENT-COMPLETE", "percent_complete"),
+            ] {
+                if let Some(q) = get(prop) {
+                    let v = unescape(&q.value);
+                    g.prop(&tk, name, crate::graph::clip_chars(&v, 500));
+                }
+            }
+            if let Some(u) = uid {
+                g.prop(&tk, "uid", u);
+            }
+            for q in body.iter().filter(|q| q.name == "ORGANIZER") {
+                if let Some(pk) = party(&mut g, q) {
+                    g.edge("ORGANIZES", &pk, &tk, &q.at(), &q.raw);
+                }
+            }
+            for q in body.iter().filter(|q| q.name == "ATTENDEE") {
+                if let Some(pk) = party(&mut g, q) {
+                    g.edge("ASSIGNED_TO", &tk, &pk, &q.at(), &q.raw);
+                }
+            }
+            if let (Some(ck), Some((_, cp))) = (&cal_key, &calendar) {
+                g.edge(
+                    "PART_OF",
+                    &tk,
+                    ck,
+                    &anchor.at(),
+                    &format!("{} / {}", cp.raw, anchor.raw),
+                );
+            }
+            continue;
+        }
+        events += 1;
         let summary = get("SUMMARY")
             .map(|q| unescape(&q.value))
             .filter(|s| !s.trim().is_empty())
@@ -260,12 +370,13 @@ pub(crate) fn ics(text: &str) -> crate::Result<Extracted> {
             );
         }
     }
-    if events == 0 {
-        debug!("calendar has no VEVENT");
+    if events == 0 && todos == 0 {
+        debug!("calendar has no VEVENT or VTODO");
         return Err(crate::Error::Empty("ics"));
     }
     info!(
         events,
+        todos,
         nodes = g.nodes.len(),
         edges = g.edges.len(),
         "calendar read"

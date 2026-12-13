@@ -163,15 +163,28 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
     Ok(doc)
 }
 
-/// Paragraph texts of a DrawingML part (a slide or a notes page), skipping fields such
-/// as the slide number.
-fn drawing_paragraphs(xml: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
+/// Slide content: paragraphs outside tables, plus any `<a:tbl>` tables as row lists.
+fn drawing_content(xml: &str) -> Result<(Vec<String>, Vec<Vec<Vec<String>>>), String> {
+    let mut paras = Vec::new();
+    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
     let mut para = String::new();
     let mut in_t = false;
     let mut fld = 0usize;
+    let mut tbl_depth = 0usize;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+
     walk(xml, |ev| match ev {
         Ev::Start { ref name, .. } => match name.as_str() {
+            "tbl" => {
+                tbl_depth += 1;
+                if tbl_depth == 1 {
+                    rows.clear();
+                }
+            }
+            "tr" if tbl_depth == 1 => row.clear(),
+            "tc" if tbl_depth == 1 => cell.clear(),
             "p" => para.clear(),
             "t" => in_t = true,
             "fld" => fld += 1,
@@ -186,14 +199,41 @@ fn drawing_paragraphs(xml: &str) -> Result<Vec<String>, String> {
             "p" => {
                 let t = para.trim();
                 if !t.is_empty() {
-                    out.push(t.to_string());
+                    if tbl_depth > 0 {
+                        if !cell.is_empty() {
+                            cell.push(' ');
+                        }
+                        cell.push_str(t);
+                    } else {
+                        paras.push(t.to_string());
+                    }
                 }
                 para.clear();
+            }
+            "tc" if tbl_depth == 1 => row.push(std::mem::take(&mut cell)),
+            "tr" if tbl_depth == 1 => {
+                if row.iter().any(|c| !c.is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            "tbl" => {
+                tbl_depth = tbl_depth.saturating_sub(1);
+                if tbl_depth == 0 && !rows.is_empty() {
+                    tables.push(std::mem::take(&mut rows));
+                }
             }
             _ => {}
         },
     })?;
-    Ok(out)
+    Ok((paras, tables))
+}
+
+/// Paragraph texts of a DrawingML part (a slide or a notes page), skipping fields such
+/// as the slide number.
+fn drawing_paragraphs(xml: &str) -> Result<Vec<String>, String> {
+    Ok(drawing_content(xml)?.0)
 }
 
 fn trailing_number(path: &str) -> u32 {
@@ -260,18 +300,32 @@ pub(crate) fn pptx(data: &[u8]) -> crate::Result<Document> {
                 continue;
             }
         };
-        match drawing_paragraphs(&xml) {
-            Ok(paras) if !paras.is_empty() => {
-                doc.segments.push(Segment::text(
-                    Role::Body,
-                    Locator {
-                        slide: Some(n),
-                        ..Locator::default()
-                    },
-                    paras.join("\n"),
-                ));
+        match drawing_content(&xml) {
+            Ok((paras, tables)) => {
+                if !paras.is_empty() {
+                    doc.segments.push(Segment::text(
+                        Role::Body,
+                        Locator {
+                            slide: Some(n),
+                            ..Locator::default()
+                        },
+                        paras.join("\n"),
+                    ));
+                }
+                for tbl in tables {
+                    doc.segments.push(Segment::text(
+                        Role::Table,
+                        Locator {
+                            slide: Some(n),
+                            ..Locator::default()
+                        },
+                        crate::odt::markdown_table(&tbl),
+                    ));
+                }
+                if paras.is_empty() && doc.segments.last().is_none_or(|s| s.locator.slide != Some(n)) {
+                    debug!(slide = n, "slide has no text");
+                }
             }
-            Ok(_) => debug!(slide = n, "slide has no text"),
             Err(e) => doc.warn(format!("slide {n} is damaged: {e}")),
         }
         // Speaker notes live in a notesSlide part linked from the slide's rels.
@@ -344,10 +398,126 @@ fn csv_field(s: &str) -> String {
 const SHEET_ROWS_PER_SEGMENT: usize = 50;
 const SHEET_CHARS_PER_SEGMENT: usize = 4000;
 
+/// True when an Excel custom number format code represents a date/time (ignoring
+/// quoted literals and bracketed color/locale tags).
+fn is_excel_date_fmt(code: &str) -> bool {
+    let mut clean = String::new();
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut escape = false;
+    for c in code.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if c == '\\' {
+            escape = true;
+            continue;
+        }
+        if c == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if !in_quote && c == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if !in_quote && c == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_quote && !in_bracket {
+            clean.push(c.to_ascii_lowercase());
+        }
+    }
+    let has_date = clean.contains("yy") || clean.contains("dd") || (clean.contains('d') && clean.contains('m'));
+    let has_num = clean.contains('#') || clean.contains('0');
+    has_date && !has_num
+}
+
+/// Indices into `xl/styles.xml` `<cellXfs>` that format numbers as Excel serial dates.
+fn excel_date_styles(zip: &mut Archive) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    let Ok(xml) = zip.text("xl/styles.xml") else {
+        return out;
+    };
+    let mut custom_dates = std::collections::HashSet::new();
+    let mut in_cell_xfs = false;
+    let mut xf_idx = 0usize;
+    let _ = walk(&xml, |ev| match ev {
+        Ev::Start { ref name, .. } => match name.as_str() {
+            "numFmt" => {
+                if let (Some(id), Some(code)) = (
+                    ev.attr("numFmtId").and_then(|v| v.parse::<u32>().ok()),
+                    ev.attr("formatCode"),
+                ) {
+                    if is_excel_date_fmt(code) {
+                        custom_dates.insert(id);
+                    }
+                }
+            }
+            "cellXfs" => in_cell_xfs = true,
+            "xf" if in_cell_xfs => {
+                if let Some(id) = ev.attr("numFmtId").and_then(|v| v.parse::<u32>().ok()) {
+                    // Built-in Excel date/datetime formats: 14..=22, 45..=47.
+                    if (14..=22).contains(&id) || custom_dates.contains(&id) {
+                        out.insert(xf_idx);
+                    }
+                }
+                xf_idx += 1;
+            }
+            _ => {}
+        },
+        Ev::End { ref name } if name == "cellXfs" => in_cell_xfs = false,
+        _ => {}
+    });
+    out
+}
+
+/// Converts an Excel serial date number (1900 or 1904 date system) to ISO 8601.
+fn excel_serial_to_iso(serial: f64, date1904: bool) -> Option<String> {
+    if !serial.is_finite() || !(1.0..=2_958_465.0).contains(&serial) {
+        return None;
+    }
+    let days_part = serial.floor() as i64;
+    let frac = serial - (days_part as f64);
+    // Unix epoch 1970-01-01 is Excel serial 25569 (1900 system, with Lotus 1-2-3 leap bug)
+    // or 24107 (1904 Mac system).
+    let unix_days = if date1904 {
+        days_part - 24107
+    } else if days_part < 60 {
+        days_part - 25568
+    } else {
+        days_part - 25569
+    };
+    let z = unix_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    let secs = (frac * 86_400.0).round() as u32;
+    if secs > 0 && secs < 86_400 {
+        Some(format!(
+            "{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        ))
+    } else {
+        Some(format!("{year:04}-{m:02}-{d:02}"))
+    }
+}
+
 pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "xlsx")?;
     let mut doc = Document::new(Format::Xlsx);
     doc.title = core_title(&mut zip);
+    let date_styles = excel_date_styles(&mut zip);
 
     let mut shared: Vec<String> = Vec::new();
     if let Ok(xml) = zip.text("xl/sharedStrings.xml") {
@@ -383,9 +553,14 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
         .map(|(id, t, _)| (id, resolve("xl", &t)))
         .collect();
     let mut sheets: Vec<(String, String)> = Vec::new();
+    let mut date1904 = false;
     let _ = walk(&wb, |ev| {
         if let Ev::Start { ref name, .. } = ev {
-            if name == "sheet" {
+            if name == "workbookPr" {
+                if matches!(ev.attr("date1904"), Some("1" | "true" | "TRUE")) {
+                    date1904 = true;
+                }
+            } else if name == "sheet" {
                 let sname = ev.attr("name").unwrap_or("Sheet").to_string();
                 if let Some(p) = ev.attr("r:id").and_then(|id| map.get(id)) {
                     sheets.push((sname, p.clone()));
@@ -418,6 +593,7 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
         let mut rows: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
         let (mut row_no, mut col_no) = (0u32, 0u32);
         let mut ctype = String::new();
+        let mut is_date_cell = false;
         let mut value = String::new();
         let mut in_v = false;
         let mut in_inline = false;
@@ -440,6 +616,10 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
                         None => col_no += 1,
                     }
                     ctype = ev.attr("t").unwrap_or("n").to_string();
+                    is_date_cell = ctype == "n"
+                        && ev.attr("s")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|idx| date_styles.contains(&idx));
                     value.clear();
                 }
                 "v" => in_v = true,
@@ -469,6 +649,12 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
                                 "FALSE".to_string()
                             }
                         }
+                        "n" if is_date_cell => value
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(|serial| excel_serial_to_iso(serial, date1904))
+                            .unwrap_or_else(|| value.clone()),
                         _ => value.clone(),
                     };
                     if !v.trim().is_empty() {

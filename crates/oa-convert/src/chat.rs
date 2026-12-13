@@ -256,11 +256,48 @@ pub(crate) fn sniff_json(head: &str) -> Option<Kind> {
                 .all(|m| m.get("author").is_some() && m.get("timestamp").is_some());
         return ok.then_some(Kind::Discord);
     }
+    // Telegram Desktop export JSON: `{"name": "...", "type": "personal_chat"|"...", "messages": [...]}`
+    if probe.contains("\"messages\"") && probe.contains("\"type\"") {
+        let v: Value = serde_json::from_str(head).ok()?;
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let msgs = v.get("messages")?.as_array()?;
+        let looks_tg_type = ty.contains("chat")
+            || ty.contains("group")
+            || ty.contains("channel")
+            || ty == "saved_messages";
+        let ok = looks_tg_type
+            && msgs.iter().take(5).any(|m| {
+                m.get("id").is_some()
+                    && (m.get("date").is_some() || m.get("date_unixtime").is_some())
+                    && m.get("text").is_some()
+            });
+        if ok {
+            return Some(Kind::Telegram);
+        }
+    }
     None
+}
+
+/// KakaoTalk macOS CSV export opens with `Date,User,Message`.
+pub(crate) fn is_kakao_csv(head: &str) -> bool {
+    let first = head.lines().next().unwrap_or("").trim().trim_matches('"');
+    if !first.eq_ignore_ascii_case("Date,User,Message") {
+        return false;
+    }
+    head.lines().skip(1).take(5).any(|l| {
+        let t = l.trim();
+        t.len() >= 19
+            && t.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && t.as_bytes().get(4) == Some(&b'-')
+            && t.contains(',')
+    })
 }
 
 /// KakaoTalk or WhatsApp text export, when most of the first lines are message lines.
 pub(crate) fn sniff_text(head: &str) -> Option<Kind> {
+    if is_kakao_csv(head) {
+        return Some(Kind::KakaoTalk);
+    }
     let lines: Vec<&str> = head
         .lines()
         .map(str::trim)
@@ -515,6 +552,129 @@ pub(crate) fn discord(text: &str, file: Option<&str>) -> crate::Result<Extracted
 }
 
 // ---------------------------------------------------------------------------------------
+// Telegram Desktop JSON export
+// ---------------------------------------------------------------------------------------
+
+fn telegram_text_and_mentions(val: &Value) -> (String, Vec<String>) {
+    match val {
+        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Array(items) => {
+            let mut text = String::new();
+            let mut mentions = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) => text.push_str(s),
+                    Value::Object(map) => {
+                        let piece = map.get("text").and_then(Value::as_str).unwrap_or("");
+                        text.push_str(piece);
+                        if map.get("type").and_then(Value::as_str) == Some("mention") {
+                            let who = piece.trim_start_matches('@').trim();
+                            if !who.is_empty() {
+                                mentions.push(who.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (text, mentions)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+pub(crate) fn telegram(text: &str, file: Option<&str>) -> crate::Result<Extracted> {
+    let v: Value = serde_json::from_str(text).map_err(|e| crate::malformed("telegram", e))?;
+    let arr = v
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| crate::malformed("telegram", "no messages array"))?;
+    let conv = v
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| file_stem(file))
+        .unwrap_or_else(|| "Telegram chat".to_string());
+    let mut times: HashMap<String, String> = HashMap::new();
+    for m in arr {
+        let id = m.get("id").map(|x| match x {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        });
+        if let (Some(id), Some(dt)) = (
+            id.filter(|s| !s.is_empty()),
+            m.get("date").and_then(Value::as_str),
+        ) {
+            times.insert(id, dt.to_string());
+        }
+    }
+    let mut msgs = Vec::new();
+    for (i, m) in arr.iter().enumerate() {
+        if m.get("type").and_then(Value::as_str) == Some("service") {
+            continue;
+        }
+        let author = m
+            .get("from")
+            .or_else(|| m.get("actor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(author) = author else {
+            continue;
+        };
+        let id = m
+            .get("id")
+            .map(|x| match x {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => format!("#{i}"),
+            })
+            .unwrap_or_else(|| format!("#{i}"));
+        let at = m
+            .get("date")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                m.get("date_unixtime")
+                    .and_then(Value::as_str)
+                    .and_then(unix_iso)
+            })
+            .unwrap_or_default();
+        let parent = m.get("reply_to_message_id").and_then(|x| match x {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        let (body, mentions) = m
+            .get("text")
+            .map(telegram_text_and_mentions)
+            .unwrap_or_default();
+        msgs.push(Msg {
+            id,
+            author: author.clone(),
+            quote: format!("{author}: {}", clip(&body, 200)),
+            text: body,
+            loc: Locator {
+                timestamp: (!at.is_empty()).then(|| at.clone()),
+                thread: parent.as_ref().and_then(|p| times.get(p).cloned()),
+                pointer: Some(format!("/messages/{i}")),
+                ..Locator::default()
+            },
+            at,
+            parent,
+            mentions,
+        });
+    }
+    if msgs.is_empty() {
+        return Err(crate::Error::Empty("telegram"));
+    }
+    Ok(build(Kind::Telegram, &conv, msgs, file))
+}
+
+// ---------------------------------------------------------------------------------------
 // KakaoTalk
 // ---------------------------------------------------------------------------------------
 
@@ -572,7 +732,100 @@ fn kakao_line(l: &str) -> Option<(Option<Ymd>, Hms, String, String)> {
     ))
 }
 
+/// Parses a KakaoTalk macOS CSV export (`Date,User,Message` with quoted multiline rows).
+fn kakaotalk_csv(text: &str, file: Option<&str>) -> crate::Result<Extracted> {
+    let mut msgs: Vec<Msg> = Vec::new();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut row_idx = 0usize;
+
+    while i < n {
+        let row_line = line;
+        let mut fields: Vec<String> = Vec::new();
+        loop {
+            let mut field = String::new();
+            if i < n && bytes[i] == b'"' {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'"' {
+                        if i + 1 < n && bytes[i + 1] == b'"' {
+                            field.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        let ch = text[i..].chars().next().unwrap();
+                        field.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                while i < n && bytes[i] != b',' && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            } else {
+                let start = i;
+                while i < n && bytes[i] != b',' && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                field.push_str(&text[start..i]);
+            }
+            fields.push(field);
+            if i < n && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < n && bytes[i] == b'\r' {
+                i += 1;
+            }
+            if i < n && bytes[i] == b'\n' {
+                i += 1;
+                line += 1;
+            }
+            break;
+        }
+        row_idx += 1;
+        if row_idx == 1 {
+            continue; // header `Date,User,Message`
+        }
+        if fields.len() < 3 {
+            continue;
+        }
+        let raw_date = fields[0].trim();
+        let user = fields[1].trim();
+        let body = fields[2].trim();
+        if raw_date.is_empty() || user.is_empty() {
+            continue;
+        }
+        let at = raw_date.replace(' ', "T");
+        let quote = format!("{raw_date}, {user}: {}", clip(body, 180));
+        mention_push(
+            &mut msgs,
+            row_line,
+            at,
+            user.to_string(),
+            body.to_string(),
+            &quote,
+        );
+    }
+    if msgs.is_empty() {
+        return Err(crate::Error::Empty("kakaotalk"));
+    }
+    link_mentions(&mut msgs);
+    let conv = file_stem(file).unwrap_or_else(|| "KakaoTalk chat".to_string());
+    Ok(build(Kind::KakaoTalk, &conv, msgs, file))
+}
+
 pub(crate) fn kakaotalk(text: &str, file: Option<&str>) -> crate::Result<Extracted> {
+    if is_kakao_csv(text) {
+        return kakaotalk_csv(text, file);
+    }
     let mut conv: Option<String> = None;
     let mut date: Option<(u32, u32, u32)> = None;
     let mut msgs: Vec<Msg> = Vec::new();
@@ -706,20 +959,31 @@ fn whatsapp_line(l: &str) -> Option<([u32; 3], Hms, String, String)> {
 
 pub(crate) fn whatsapp(text: &str, file: Option<&str>) -> crate::Result<Extracted> {
     let lines: Vec<&str> = text.lines().collect();
-    // Day-first when any first date number is above 12.
-    let day_first = lines
+    // Year-first (`YYYY-MM-DD` / `YYYY. M. D.`) when the first number is a 4-digit year;
+    // otherwise day-first when any first date number is above 12.
+    let year_first = lines
         .iter()
         .filter_map(|l| whatsapp_line(l))
-        .any(|(d, ..)| d[0] > 12);
+        .any(|(d, ..)| d[0] >= 1900);
+    let day_first = !year_first
+        && lines
+            .iter()
+            .filter_map(|l| whatsapp_line(l))
+            .any(|(d, ..)| d[0] > 12);
     let mut msgs: Vec<Msg> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let lt = raw.trim_end_matches('\r').trim();
         let line = i as u32 + 1;
         match whatsapp_line(lt) {
             Some((d, (h, mi, s), name, body)) => {
-                let (a, b, y) = (d[0], d[1], d[2]);
-                let (mo, dd) = if day_first { (b, a) } else { (a, b) };
-                let y = if y < 100 { 2000 + y } else { y };
+                let (y, mo, dd) = if year_first || d[0] >= 1900 {
+                    (d[0], d[1], d[2])
+                } else {
+                    let (a, b, yr) = (d[0], d[1], d[2]);
+                    let (mo, dd) = if day_first { (b, a) } else { (a, b) };
+                    let y = if yr < 100 { 2000 + yr } else { yr };
+                    (y, mo, dd)
+                };
                 let at = iso(y, mo, dd, h, mi, s);
                 mention_push(&mut msgs, line, at, name, body, lt);
             }

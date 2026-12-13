@@ -100,12 +100,25 @@ fn parquet_names() -> Vec<u8> {
     out
 }
 
-/// Inputs whose facts are read without a model and name no person: source code and
-/// map features. They must still extract.
+/// Inputs whose facts are read without a model and name no person: source code, SQL
+/// schemas, and map features. They must still extract.
 const NO_PERSON: &[&str] = &[
     "py", "pyi", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "rs", "go", "java",
-    "geojson",
+    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "cs", "kt", "kts", "swift", "sql",
+    "geojson", "kml",
 ];
+
+fn sqlite_sample() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sample.sqlite");
+    let st = Command::new("sqlite3")
+        .arg(&db)
+        .arg("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO people VALUES (1, 'Alice Park');")
+        .status()
+        .expect("sqlite3 is installed");
+    assert!(st.success(), "sqlite3 could not make sample db");
+    std::fs::read(db).unwrap()
+}
 
 /// A real file of each type; text and documents mention [`NAME`].
 fn sample(ext: &str) -> Vec<u8> {
@@ -119,6 +132,8 @@ fn sample(ext: &str) -> Vec<u8> {
         "json" => b(r#"[{"name":"Alice Park","project":"Atlas"}]"#),
         "jsonl" | "ndjson" => b("{\"name\":\"Alice Park\",\"project\":\"Atlas\"}\n"),
         "yaml" | "yml" => b("- name: Alice Park\n  project: Atlas\n"),
+        "xml" => b("<team><member><name>Alice Park</name><project>Atlas</project></member></team>"),
+        "toml" => b("[[members]]\nname = \"Alice Park\"\nproject = \"Atlas\"\n"),
         "html" | "htm" => b("<html><head><style>p{}</style></head><body><p>Alice Park leads Project Atlas.</p></body></html>"),
         "xhtml" => b(r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Alice Park leads Project Atlas.</p></body></html>"#),
         "png" => image(F::Png),
@@ -136,8 +151,13 @@ fn sample(ext: &str) -> Vec<u8> {
         "hwpx" => fixtures::hwpx("Atlas", para, &[]),
         "eml" => fixtures::eml().into_bytes(),
         "odt" => fixtures::odt("Atlas", &[(false, "Alice Park leads Project Atlas.")], &[]),
+        "ods" => fixtures::ods("Atlas", &[("Team", &[&["name", "project"], &["Alice Park", "Atlas"]])]),
+        "odp" => fixtures::odp("Atlas", &[(&["Alice Park leads Project Atlas."], &[], None)]),
         "rtf" => b("{\\rtf1\\ansi Alice Park leads Project Atlas.\\par}"),
         "zip" => fixtures::zip_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
+        "tar" => fixtures::tar_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
+        "tgz" | "gz" => fixtures::tar_gz_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
+        "sqlite" | "sqlite3" | "db" => sqlite_sample(),
         "parquet" => parquet_names(),
         "py" | "pyi" => b("def lead(project):\n    return assign(project)\n\ndef assign(p):\n    return p\n"),
         "js" | "mjs" | "cjs" | "jsx" => b("function lead(p) { return assign(p); }\nfunction assign(p) { return p; }\n"),
@@ -145,11 +165,22 @@ fn sample(ext: &str) -> Vec<u8> {
         "rs" => b("fn lead() { assign(); }\nfn assign() {}\n"),
         "go" => b("package atlas\n\nfunc Lead() { assign() }\nfunc assign() {}\n"),
         "java" => b("class Atlas { void lead() { assign(); } void assign() {} }\n"),
+        "c" | "h" => b("#include <stdio.h>\nint assign(int x) { return x; }\nint lead(void) { return assign(1); }\n"),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => b("#include <string>\nclass Atlas { void lead() { assign(); } void assign() {} };\n"),
+        "cs" => b("using System;\nnamespace Atlas { class Runner { void Lead() { Assign(); } void Assign() {} } }\n"),
+        "kt" | "kts" => b("package atlas\nclass Runner { fun lead() { assign() } fun assign() {} }\n"),
+        "swift" => b("import Foundation\nclass Atlas { func lead() { assign() } func assign() {} }\n"),
+        "sql" => b("CREATE TABLE teams (id INT PRIMARY KEY, name TEXT);\nCREATE TABLE projects (id INT PRIMARY KEY, team_id INT REFERENCES teams(id));\n"),
         "ipynb" => b(r#"{"nbformat":4,"metadata":{},"cells":[{"cell_type":"markdown","source":"Alice Park leads Project Atlas."},{"cell_type":"code","source":"def lead():\n    pass\n"}]}"#),
         "ics" | "ical" => b("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Atlas review\nATTENDEE;CN=Alice Park:mailto:a@x.io\nEND:VEVENT\nEND:VCALENDAR\n"),
         "vcf" | "vcard" => b("BEGIN:VCARD\nVERSION:3.0\nFN:Alice Park\nORG:Atlas\nEND:VCARD\n"),
         "geojson" => b(r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Atlas HQ"},"geometry":{"type":"Point","coordinates":[127.0,37.5]}}]}"#),
         "gpx" => b(r#"<?xml version="1.0"?><gpx version="1.1"><metadata><name>Atlas ride</name><author><name>Alice Park</name></author></metadata><wpt lat="37.5" lon="127.0"><name>HQ</name></wpt></gpx>"#),
+        "kml" => b(r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Atlas Map</name><Placemark><name>Atlas HQ</name><Point><coordinates>127.0,37.5,0</coordinates></Point></Placemark></Document></kml>"#),
+        "mbox" => b("From alice@x.io Mon Dec 14 09:00:00 2026\nFrom: Alice Park <alice@x.io>\nTo: Bob Lee <bob@x.io>\nSubject: Atlas\nDate: Mon, 14 Dec 2026 09:00:00 +0000\n\nHi Bob\n"),
+        "rss" => b(r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Atlas</title><item><title>Launch</title><author>alice@x.io (Alice Park)</author></item></channel></rss>"#),
+        "atom" => b(r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atlas</title><entry><title>Launch</title><author><name>Alice Park</name></author></entry></feed>"#),
+        "bib" => b("@article{atlas26,\n  title = {Atlas},\n  author = {Park, Alice},\n  journal = {Systems},\n  year = {2026}\n}\n"),
         "wav" => audio("wav", &[]),
         "mp3" => audio("mp3", &[]),
         "m4a" => audio("m4a", &["-c:a", "aac"]),

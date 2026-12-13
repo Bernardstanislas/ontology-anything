@@ -381,18 +381,32 @@ fn quoted_printable(input: &[u8], header: bool) -> Vec<u8> {
     out
 }
 
-/// UTF-8 and ASCII are read as is; Latin-1 / Windows-1252 map bytes to code points;
-/// anything else falls back to lossy UTF-8.
-fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
+/// Decodes bytes using the declared charset (UTF-8, EUC-KR/CP949, Shift_JIS, ISO-2022-JP,
+/// GBK, Big5, Windows-125x, Latin-1, etc.) via `encoding_rs`.
+pub(crate) fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     let cs = charset.unwrap_or("utf-8").trim().to_ascii_lowercase();
-    match cs.as_str() {
-        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii"
-            if std::str::from_utf8(bytes).is_err() =>
-        {
-            bytes.iter().map(|&b| b as char).collect()
+    if cs.is_empty() || cs == "utf-8" || cs == "utf8" || cs == "us-ascii" || cs == "ascii" {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
         }
-        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
+    let mapped = match cs.as_str() {
+        "ks_c_5601-1987" | "ksc5601" | "cp949" | "ms949" | "x-windows-949" => "euc-kr",
+        "cp932" | "ms932" | "x-sjis" => "shift_jis",
+        "cp936" | "gb2312" => "gbk",
+        "cp950" => "big5",
+        other => other,
+    };
+    if let Some(enc) = encoding_rs::Encoding::for_label(mapped.as_bytes()) {
+        let (decoded, _, _) = enc.decode(bytes);
+        return decoded.into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decodes RFC 2047 encoded words such as `=?UTF-8?B?7ZWc6riA?=`.
+pub(crate) fn decode_header_words(s: &str) -> String {
+    decode_words(s)
 }
 
 /// Decodes RFC 2047 encoded words such as `=?UTF-8?B?7ZWc6riA?=`.

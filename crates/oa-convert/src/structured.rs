@@ -17,6 +17,11 @@ pub enum Lang {
     Rust,
     Go,
     Java,
+    C,
+    Cpp,
+    CSharp,
+    Kotlin,
+    Swift,
 }
 
 impl Lang {
@@ -28,6 +33,11 @@ impl Lang {
             Lang::Rust => "rust",
             Lang::Go => "go",
             Lang::Java => "java",
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+            Lang::CSharp => "csharp",
+            Lang::Kotlin => "kotlin",
+            Lang::Swift => "swift",
         }
     }
 
@@ -41,6 +51,11 @@ impl Lang {
             "rust" => Lang::Rust,
             "go" | "golang" => Lang::Go,
             "java" => Lang::Java,
+            "c" => Lang::C,
+            "c++" | "cpp" | "cxx" => Lang::Cpp,
+            "c#" | "csharp" | "cs" => Lang::CSharp,
+            "kotlin" | "kt" => Lang::Kotlin,
+            "swift" => Lang::Swift,
             _ => return None,
         })
     }
@@ -50,15 +65,21 @@ impl Lang {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Code(Lang),
+    Sql,
     Ipynb,
     Ics,
     Vcard,
     GeoJson,
     Gpx,
+    Kml,
     Slack,
     Discord,
+    Telegram,
     KakaoTalk,
     WhatsApp,
+    Mbox,
+    Feed,
+    BibTex,
 }
 
 /// File extensions of each kind, with the MIME type the engine uses for it.
@@ -76,6 +97,18 @@ pub const EXTENSIONS: &[(&str, &str)] = &[
     ("rs", "text/x-rust"),
     ("go", "text/x-go"),
     ("java", "text/x-java"),
+    ("c", "text/x-c"),
+    ("h", "text/x-c"),
+    ("cpp", "text/x-c++"),
+    ("cc", "text/x-c++"),
+    ("cxx", "text/x-c++"),
+    ("hpp", "text/x-c++"),
+    ("hh", "text/x-c++"),
+    ("cs", "text/x-csharp"),
+    ("kt", "text/x-kotlin"),
+    ("kts", "text/x-kotlin"),
+    ("swift", "text/x-swift"),
+    ("sql", "application/sql"),
     ("ipynb", "application/x-ipynb+json"),
     ("ics", "text/calendar"),
     ("ical", "text/calendar"),
@@ -83,6 +116,11 @@ pub const EXTENSIONS: &[(&str, &str)] = &[
     ("vcard", "text/vcard"),
     ("geojson", "application/geo+json"),
     ("gpx", "application/gpx+xml"),
+    ("kml", "application/vnd.google-earth.kml+xml"),
+    ("mbox", "application/mbox"),
+    ("rss", "application/rss+xml"),
+    ("atom", "application/atom+xml"),
+    ("bib", "application/x-bibtex"),
 ];
 
 impl Kind {
@@ -94,30 +132,47 @@ impl Kind {
             Kind::Code(Lang::Rust) => "text/x-rust",
             Kind::Code(Lang::Go) => "text/x-go",
             Kind::Code(Lang::Java) => "text/x-java",
+            Kind::Code(Lang::C) => "text/x-c",
+            Kind::Code(Lang::Cpp) => "text/x-c++",
+            Kind::Code(Lang::CSharp) => "text/x-csharp",
+            Kind::Code(Lang::Kotlin) => "text/x-kotlin",
+            Kind::Code(Lang::Swift) => "text/x-swift",
+            Kind::Sql => "application/sql",
             Kind::Ipynb => "application/x-ipynb+json",
             Kind::Ics => "text/calendar",
             Kind::Vcard => "text/vcard",
             Kind::GeoJson => "application/geo+json",
             Kind::Gpx => "application/gpx+xml",
+            Kind::Kml => "application/vnd.google-earth.kml+xml",
             Kind::Slack => "application/x-slack-export+json",
             Kind::Discord => "application/x-discord-export+json",
+            Kind::Telegram => "application/x-telegram-export+json",
             Kind::KakaoTalk => "text/x-kakaotalk",
             Kind::WhatsApp => "text/x-whatsapp",
+            Kind::Mbox => "application/mbox",
+            Kind::Feed => "application/rss+xml",
+            Kind::BibTex => "application/x-bibtex",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Code(l) => l.name(),
+            Kind::Sql => "sql",
             Kind::Ipynb => "ipynb",
             Kind::Ics => "ics",
             Kind::Vcard => "vcard",
             Kind::GeoJson => "geojson",
             Kind::Gpx => "gpx",
+            Kind::Kml => "kml",
             Kind::Slack => "slack",
             Kind::Discord => "discord",
+            Kind::Telegram => "telegram",
             Kind::KakaoTalk => "kakaotalk",
             Kind::WhatsApp => "whatsapp",
+            Kind::Mbox => "mbox",
+            Kind::Feed => "feed",
+            Kind::BibTex => "bibtex",
         }
     }
 
@@ -141,15 +196,26 @@ impl Kind {
             "text/x-rust" | "text/rust" => Kind::Code(Lang::Rust),
             "text/x-go" => Kind::Code(Lang::Go),
             "text/x-java" | "text/x-java-source" => Kind::Code(Lang::Java),
+            "text/x-c" | "text/x-csrc" | "text/x-chdr" => Kind::Code(Lang::C),
+            "text/x-c++" | "text/x-c++src" | "text/x-c++hdr" => Kind::Code(Lang::Cpp),
+            "text/x-csharp" | "text/x-c#" => Kind::Code(Lang::CSharp),
+            "text/x-kotlin" => Kind::Code(Lang::Kotlin),
+            "text/x-swift" => Kind::Code(Lang::Swift),
+            "application/sql" | "text/x-sql" => Kind::Sql,
             "application/x-ipynb+json" => Kind::Ipynb,
             "text/calendar" => Kind::Ics,
             "text/vcard" | "text/x-vcard" | "text/directory" => Kind::Vcard,
             "application/geo+json" | "application/vnd.geo+json" => Kind::GeoJson,
             "application/gpx+xml" => Kind::Gpx,
+            "application/vnd.google-earth.kml+xml" => Kind::Kml,
             "application/x-slack-export+json" => Kind::Slack,
             "application/x-discord-export+json" => Kind::Discord,
+            "application/x-telegram-export+json" => Kind::Telegram,
             "text/x-kakaotalk" => Kind::KakaoTalk,
             "text/x-whatsapp" => Kind::WhatsApp,
+            "application/mbox" => Kind::Mbox,
+            "application/rss+xml" | "application/atom+xml" => Kind::Feed,
+            "application/x-bibtex" | "text/x-bibtex" => Kind::BibTex,
             _ => return None,
         })
     }
@@ -178,6 +244,12 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
         return Some(k);
     }
     let c = claimed_base.as_deref().unwrap_or("");
+    let head = text.trim_start_matches('\u{feff}').trim_start();
+    // KakaoTalk macOS exports arrive as `.csv` (`Date,User,Message`); sniff them before
+    // skipping CSV so they go to the chat reader automatically.
+    if c.contains("csv") && crate::chat::is_kakao_csv(head) {
+        return Some(Kind::KakaoTalk);
+    }
     // Tables and markup keep their own readers.
     if c.contains("csv")
         || c.contains("tab-separated")
@@ -188,7 +260,6 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
     {
         return None;
     }
-    let head = text.trim_start_matches('\u{feff}').trim_start();
     let plain = c.is_empty() || c == "text/plain";
     let kind = if head.starts_with('{') || head.starts_with('[') {
         crate::chat::sniff_json(head)
@@ -201,9 +272,23 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
     } else if starts_with_ci(head, "BEGIN:VCARD") {
         Some(Kind::Vcard)
     } else if head.starts_with('<') {
-        crate::geo::sniff_gpx(head).then_some(Kind::Gpx)
+        if crate::geo::sniff_gpx(head) {
+            Some(Kind::Gpx)
+        } else if crate::geo::sniff_kml(head) {
+            Some(Kind::Kml)
+        } else if crate::feed::sniff_feed(head) {
+            Some(Kind::Feed)
+        } else {
+            None
+        }
     } else if plain {
-        crate::chat::sniff_text(head)
+        if crate::mbox::sniff_mbox(head) {
+            Some(Kind::Mbox)
+        } else if crate::bibtex::sniff_bibtex(head) {
+            Some(Kind::BibTex)
+        } else {
+            crate::chat::sniff_text(head)
+        }
     } else {
         None
     };
@@ -243,15 +328,21 @@ pub fn extract(text: &str, kind: Kind, file: Option<&str>) -> crate::Result<Extr
                 ..Extracted::default()
             }
         }
+        Kind::Sql => crate::sqlite::extract_sql_script(text, file)?,
         Kind::Ipynb => crate::notebook::convert(text, file)?,
         Kind::Ics => crate::pim::ics(text)?,
         Kind::Vcard => crate::pim::vcard(text)?,
         Kind::GeoJson => crate::geo::geojson(text, file)?,
         Kind::Gpx => crate::geo::gpx(text, file)?,
+        Kind::Kml => crate::geo::kml(text, file)?,
         Kind::Slack => crate::chat::slack(text, file)?,
         Kind::Discord => crate::chat::discord(text, file)?,
+        Kind::Telegram => crate::chat::telegram(text, file)?,
         Kind::KakaoTalk => crate::chat::kakaotalk(text, file)?,
         Kind::WhatsApp => crate::chat::whatsapp(text, file)?,
+        Kind::Mbox => crate::mbox::convert(text)?,
+        Kind::Feed => crate::feed::convert(text, file)?,
+        Kind::BibTex => crate::bibtex::convert(text)?,
     };
     if let Some(f) = file.filter(|f| !f.is_empty()) {
         out.graph.set_file(f);

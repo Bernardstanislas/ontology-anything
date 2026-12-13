@@ -15,16 +15,19 @@
 //! ```
 
 pub mod archive;
+mod bibtex;
 mod cfb;
 mod chat;
 mod cid_tables;
 mod code;
 mod eml;
 mod epub;
+mod feed;
 mod geo;
 pub mod graph;
 mod html;
 mod hwp;
+mod mbox;
 mod notebook;
 mod odt;
 mod ooxml;
@@ -34,6 +37,7 @@ mod pdf_layout;
 mod pdf_vertical;
 mod pim;
 mod rtf;
+pub mod sqlite;
 pub mod structured;
 mod xml;
 mod zipx;
@@ -63,12 +67,16 @@ pub enum Format {
     Hwpx,
     /// OpenDocument text (LibreOffice Writer).
     Odt,
+    /// OpenDocument spreadsheet (LibreOffice Calc).
+    Ods,
+    /// OpenDocument presentation (LibreOffice Impress).
+    Odp,
     /// Rich Text Format.
     Rtf,
 }
 
 impl Format {
-    pub const ALL: [Format; 10] = [
+    pub const ALL: [Format; 12] = [
         Format::Pdf,
         Format::Docx,
         Format::Pptx,
@@ -78,6 +86,8 @@ impl Format {
         Format::Hwp,
         Format::Hwpx,
         Format::Odt,
+        Format::Ods,
+        Format::Odp,
         Format::Rtf,
     ];
 
@@ -96,6 +106,8 @@ impl Format {
             Format::Hwp => "application/x-hwp",
             Format::Hwpx => hwp::HWPX_MIMETYPE,
             Format::Odt => odt::ODT_MIMETYPE,
+            Format::Ods => odt::ODS_MIMETYPE,
+            Format::Odp => odt::ODP_MIMETYPE,
             Format::Rtf => "application/rtf",
         }
     }
@@ -111,6 +123,8 @@ impl Format {
             Format::Hwp => "hwp",
             Format::Hwpx => "hwpx",
             Format::Odt => "odt",
+            Format::Ods => "ods",
+            Format::Odp => "odp",
             Format::Rtf => "rtf",
         }
     }
@@ -528,7 +542,7 @@ impl Document {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not a PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, ODT or RTF file")]
+    #[error("not a PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, ODT, ODS, ODP or RTF file")]
     Unsupported,
     #[error("cannot read this {format} file: {reason}")]
     Protected {
@@ -597,6 +611,8 @@ pub fn convert_as(data: &[u8], format: Format) -> Result<Document> {
         Format::Hwp => hwp::hwp5(data)?,
         Format::Hwpx => hwp::hwpx(data)?,
         Format::Odt => odt::convert(data)?,
+        Format::Ods => odt::ods(data)?,
+        Format::Odp => odt::odp(data)?,
         Format::Rtf => rtf::convert(data)?,
     };
     if doc.segments.is_empty() {

@@ -121,6 +121,19 @@ pub fn detect_modality(
                         || ct.contains("xhtml")
                         || ct.contains("xml")
                         || ct.contains("toml")
+                        || ct.contains("sql")
+                        || ct.contains("mbox")
+                        || ct.contains("bibtex")
+                        || {
+                            #[cfg(feature = "documents")]
+                            {
+                                oa_convert::Kind::from_mime(&ct).is_some()
+                            }
+                            #[cfg(not(feature = "documents"))]
+                            {
+                                false
+                            }
+                        }
                 })
                 .map(|ct| {
                     ct.split(';')
@@ -167,10 +180,21 @@ fn modality_from_mime(mime: &str) -> Option<Modality> {
 /// `Subject:` stay text.
 #[cfg(feature = "documents")]
 fn detect_document(data: &[u8], claimed: Option<&str>) -> Option<Result<(Modality, String)>> {
+    if oa_convert::sqlite::is_sqlite(data) {
+        return Some(Ok((Modality::Text, structured::SQLITE_MIME.to_string())));
+    }
     let Some(format) = oa_convert::sniff(data) else {
-        // Any other ZIP is an archive of files, each read on its own.
-        return oa_convert::archive::is_zip(data)
-            .then(|| Ok((Modality::Text, structured::ZIP_MIME.to_string())));
+        // Plain archives (ZIP, TAR.GZ, TAR): each contained file is read on its own.
+        if oa_convert::archive::is_zip(data) {
+            return Some(Ok((Modality::Text, structured::ZIP_MIME.to_string())));
+        }
+        if oa_convert::archive::is_tar_gz(data) {
+            return Some(Ok((Modality::Text, structured::TAR_GZ_MIME.to_string())));
+        }
+        if oa_convert::archive::is_tar(data) {
+            return Some(Ok((Modality::Text, structured::TAR_MIME.to_string())));
+        }
+        return None;
     };
     if format == oa_convert::Format::Eml {
         let claimed_base = claimed.map(|c| {
@@ -374,8 +398,23 @@ pub(crate) fn parts_at(
     if detected_mime == parquet::PARQUET_MIME {
         return parquet::preprocess_parquet(data, cfg);
     }
+    if detected_mime == structured::SQLITE_MIME {
+        return structured::preprocess_sqlite(data, file);
+    }
     if detected_mime == structured::ZIP_MIME {
-        return structured::preprocess_zip(data, file, cfg, walk);
+        return structured::preprocess_archive(data, structured::ArchiveKind::Zip, file, cfg, walk);
+    }
+    if detected_mime == structured::TAR_MIME {
+        return structured::preprocess_archive(data, structured::ArchiveKind::Tar, file, cfg, walk);
+    }
+    if detected_mime == structured::TAR_GZ_MIME {
+        return structured::preprocess_archive(
+            data,
+            structured::ArchiveKind::TarGz,
+            file,
+            cfg,
+            walk,
+        );
     }
     if let Some(format) = oa_convert::Format::from_mime(&detected_mime) {
         return document::preprocess_document(data, format, cfg);
