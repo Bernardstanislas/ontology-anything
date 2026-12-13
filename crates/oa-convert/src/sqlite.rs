@@ -116,15 +116,19 @@ fn decode_text(bytes: &[u8], encoding: u32) -> String {
     match encoding {
         2 => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
         3 => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
@@ -262,6 +266,7 @@ fn read_cell_payload(
     (out.len() == payload_size).then_some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_table_btree(
     data: &[u8],
     hdr: &Header,
@@ -441,7 +446,7 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
             }
             '-' if chars.peek() == Some(&'-') => {
                 // Skip `--` line comments.
-                while let Some(ch) = chars.next() {
+                for ch in chars.by_ref() {
                     if ch == '\n' {
                         cur.push(' ');
                         break;
@@ -775,8 +780,7 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
     let mut total_rows = 0usize;
     // (table_lower, col_lower, value_str) -> node_key
     let mut pk_index: HashMap<(String, String, String), String> = HashMap::new();
-    // Deferred FK links: (from_key, fk_col, fk_val, target_table, target_col, at, quote)
-    let mut pending_fks: Vec<(
+    type PendingFk = (
         String,
         String,
         String,
@@ -784,7 +788,9 @@ pub fn extract(data: &[u8], file: Option<&str>) -> crate::Result<Graph> {
         Option<String>,
         Locator,
         String,
-    )> = Vec::new();
+    );
+    // Deferred FK links: (from_key, fk_col, fk_val, target_table, target_col, at, quote)
+    let mut pending_fks: Vec<PendingFk> = Vec::new();
     // Also track tables that had zero rows so schema-only DBs still emit Table entities.
     let mut table_nodes: HashMap<String, String> = HashMap::new();
     let mut empty_tables: Vec<TableDef> = Vec::new();
@@ -1014,7 +1020,7 @@ pub(crate) fn extract_sql_script(
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if !in_single && !in_double && c == '-' && chars.peek() == Some(&'-') {
-            while let Some(ch) = chars.next() {
+            for ch in chars.by_ref() {
                 if ch == '\n' {
                     line += 1;
                     cur.push('\n');

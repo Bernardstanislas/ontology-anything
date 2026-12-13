@@ -906,6 +906,7 @@ pub fn ods(title: &str, sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
 }
 
 /// An OpenDocument presentation (`.odp`) with slides (`(paragraphs, table_rows, notes)`).
+#[allow(clippy::type_complexity)]
 pub fn odp(title: &str, slides: &[(&[&str], &[&[&str]], Option<&str>)]) -> Vec<u8> {
     let mut pages = String::new();
     for (i, (paras, table, notes)) in slides.iter().enumerate() {

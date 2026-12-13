@@ -2,14 +2,17 @@
 //! exports, calendars, contacts, GeoJSON, GPX). Every strategy gets the same result: the
 //! facts fitted to the request's schema mode, with zero model calls.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde_json::json;
 use tracing::{debug, info};
 
 use crate::ir::{
-    ExtractionMeta, Modality, OntologyIR, ProposedEntityType, ProposedExtensions,
-    ProposedRelationType, SourceMetadata,
+    resolve_held_ends, Entity, ExtractionMeta, HeldEnds, HeldFact, HeldReason, Modality,
+    OntologyIR, ProposedEntityType, ProposedExtensions, ProposedRelationType, Relation,
+    SourceMetadata,
 };
+use crate::pipeline::validator::validate_graph;
 use crate::preprocess::Prebuilt;
 use crate::schema::{
     EntityTypeDef, ExtractionOptions, OntologySchema, RelationTypeDef, SchemaMode,
@@ -59,6 +62,15 @@ fn schema_entity<'a>(schema: &'a OntologySchema, ty: &str) -> Option<&'a str> {
         .map(|t| t.name.as_str())
 }
 
+fn endpoint_matches(schema: &OntologySchema, actual: &str, declared: &str) -> bool {
+    if declared == "*" || declared.eq_ignore_ascii_case(actual) {
+        return true;
+    }
+    let canon_actual = schema_entity(schema, actual).unwrap_or(actual);
+    let canon_declared = schema_entity(schema, declared).unwrap_or(declared);
+    schema.is_a(canon_actual, canon_declared)
+}
+
 fn schema_relation<'a>(
     schema: &'a OntologySchema,
     ty: &str,
@@ -70,10 +82,76 @@ fn schema_relation<'a>(
         .iter()
         .find(|r| {
             r.name.eq_ignore_ascii_case(ty)
-                && r.source.eq_ignore_ascii_case(src)
-                && r.target.eq_ignore_ascii_case(dst)
+                && endpoint_matches(schema, src, &r.source)
+                && endpoint_matches(schema, dst, &r.target)
         })
         .map(|r| r.name.as_str())
+}
+
+fn rel_label(entities: &[Entity], r: &Relation) -> String {
+    let name = |id: &str| {
+        entities
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(Entity::display_name)
+            .unwrap_or_else(|| id.to_string())
+    };
+    format!("{} -> {}", name(&r.source_id), name(&r.target_id))
+}
+
+fn held_entity(e: &Entity, reason: HeldReason, detail: Option<serde_json::Value>) -> HeldFact {
+    HeldFact {
+        kind: "entity".to_string(),
+        fact_type: e.entity_type.clone(),
+        name: e.display_name().unwrap_or_else(|| e.id.clone()),
+        reason,
+        confidence: e.confidence,
+        provenance: e.provenance.first().cloned(),
+        detail,
+        ends: HeldEnds::default(),
+    }
+}
+
+fn held_relation(
+    r: &Relation,
+    entities: &[Entity],
+    reason: HeldReason,
+    detail: Option<serde_json::Value>,
+) -> HeldFact {
+    HeldFact {
+        kind: "relation".to_string(),
+        fact_type: r.relation_type.clone(),
+        name: rel_label(entities, r),
+        reason,
+        confidence: r.confidence,
+        provenance: r.provenance.first().cloned(),
+        detail,
+        ends: HeldEnds::of(r, entities),
+    }
+}
+
+fn violation_reason(code: &str) -> Option<HeldReason> {
+    match code {
+        "DISJOINT_TYPE_CONFLICT" => Some(HeldReason::TypeConflict),
+        "CONSTRAINT_UNIQUE" | "CARDINALITY_VIOLATION" => Some(HeldReason::Conflict),
+        "MISSING_REQUIRED_PROPERTY"
+        | "CONSTRAINT_REQUIRED"
+        | "ENUM_VIOLATION"
+        | "CONSTRAINT_ENUM"
+        | "CONSTRAINT_RANGE"
+        | "CONSTRAINT_PATTERN"
+        | "CONSTRAINT_IRREFLEXIVE" => Some(HeldReason::SchemaViolation),
+        _ => None,
+    }
+}
+
+fn reason_priority(r: HeldReason) -> u8 {
+    match r {
+        HeldReason::TypeConflict => 3,
+        HeldReason::Conflict => 2,
+        HeldReason::SchemaViolation => 1,
+        _ => 0,
+    }
 }
 
 /// The prebuilt facts as a result. `user_schema` is the schema the caller sent (not one a
@@ -90,15 +168,28 @@ pub fn prebuilt_ir(
     let (mut entities, mut relations) = (p.entities, p.relations);
     let (before_e, before_r) = (entities.len(), relations.len());
     let mut ext = ProposedExtensions::default();
+    let mut held: Vec<HeldFact> = Vec::new();
     let schema = match (options.schema_mode, user_schema) {
         (SchemaMode::Strict, Some(s)) => {
-            entities.retain_mut(|e| match schema_entity(s, &e.entity_type) {
-                Some(t) => {
+            let mut schema = s.clone();
+            schema.expand_inheritance();
+
+            // Normalize matching entity types first so `all_entities` carries canonical types
+            // for kept entities while preserving original types for held entities.
+            let mut kept_entities = Vec::with_capacity(entities.len());
+            let mut all_entities = Vec::with_capacity(entities.len());
+            for mut e in entities {
+                if let Some(t) = schema_entity(&schema, &e.entity_type) {
                     e.entity_type = t.to_string();
-                    true
+                    all_entities.push(e.clone());
+                    kept_entities.push(e);
+                } else {
+                    held.push(held_entity(&e, HeldReason::TypeConflict, None));
+                    all_entities.push(e);
                 }
-                None => false,
-            });
+            }
+            entities = kept_entities;
+
             let kept: BTreeMap<&str, &str> = entities
                 .iter()
                 .map(|e| (e.id.as_str(), e.entity_type.as_str()))
@@ -109,21 +200,43 @@ pub fn prebuilt_ir(
                     kept.get(r.source_id.as_str()),
                     kept.get(r.target_id.as_str()),
                 ) else {
+                    held.push(held_relation(
+                        &r,
+                        &all_entities,
+                        HeldReason::TypeConflict,
+                        None,
+                    ));
                     continue;
                 };
-                if let Some(name) = schema_relation(s, &r.relation_type, st, tt) {
+                if let Some(name) = schema_relation(&schema, &r.relation_type, st, tt) {
                     r.relation_type = name.to_string();
                     keep_rel.push(r);
+                } else {
+                    held.push(held_relation(
+                        &r,
+                        &all_entities,
+                        HeldReason::TypeConflict,
+                        None,
+                    ));
                 }
             }
             relations = keep_rel;
-            s.clone()
+            schema
         }
         (mode, user) => {
             let mut schema = user.cloned().unwrap_or_default();
-            let types: BTreeMap<&str, &str> = entities
+            if user.is_some() {
+                schema.expand_inheritance();
+                // Normalize entity types matched via case-insensitive name or synonym.
+                for e in &mut entities {
+                    if let Some(t) = schema_entity(&schema, &e.entity_type) {
+                        e.entity_type = t.to_string();
+                    }
+                }
+            }
+            let types: BTreeMap<String, String> = entities
                 .iter()
-                .map(|e| (e.id.as_str(), e.entity_type.as_str()))
+                .map(|e| (e.id.clone(), e.entity_type.clone()))
                 .collect();
             let mut new_entity: Vec<String> = Vec::new();
             for e in &entities {
@@ -135,16 +248,20 @@ pub fn prebuilt_ir(
             }
             let mut new_rel: Vec<(String, String, String)> = Vec::new();
             let mut seen: HashSet<(String, String, String)> = HashSet::new();
-            for r in &relations {
+            for r in &mut relations {
                 let (Some(st), Some(tt)) = (
                     types.get(r.source_id.as_str()),
                     types.get(r.target_id.as_str()),
                 ) else {
                     continue;
                 };
-                let key = (r.relation_type.clone(), st.to_string(), tt.to_string());
-                if schema_relation(&schema, &key.0, st, tt).is_none() && seen.insert(key.clone()) {
-                    new_rel.push(key);
+                if let Some(canon) = schema_relation(&schema, &r.relation_type, st, tt) {
+                    r.relation_type = canon.to_string();
+                } else {
+                    let key = (r.relation_type.clone(), st.clone(), tt.clone());
+                    if seen.insert(key.clone()) {
+                        new_rel.push(key);
+                    }
                 }
             }
             if mode == SchemaMode::Hybrid && user.is_some() {
@@ -177,12 +294,85 @@ pub fn prebuilt_ir(
             schema
         }
     };
+
+    // Enforce schema constraints via `validate_graph` in Strict and Hybrid modes when a
+    // user schema is supplied. Hybrid's `proposed_extensions` facts are not flagged by
+    // `validate_graph` for being outside the schema.
+    if user_schema.is_some() && matches!(options.schema_mode, SchemaMode::Strict | SchemaMode::Hybrid)
+    {
+        let violations = validate_graph(&schema, options.schema_mode, &entities, &relations);
+        let mut bad_entities: HashMap<String, (HeldReason, String, String)> = HashMap::new();
+        let mut bad_relations: HashMap<String, (HeldReason, String, String)> = HashMap::new();
+        for v in violations {
+            let Some(reason) = violation_reason(&v.code) else {
+                continue;
+            };
+            let target_map = if v.item_kind == "entity" {
+                &mut bad_entities
+            } else {
+                &mut bad_relations
+            };
+            target_map
+                .entry(v.item_id)
+                .and_modify(|cur| {
+                    if reason_priority(reason) > reason_priority(cur.0) {
+                        *cur = (reason, v.code.clone(), v.message.clone());
+                    }
+                })
+                .or_insert((reason, v.code, v.message));
+        }
+
+        if !bad_entities.is_empty() || !bad_relations.is_empty() {
+            let prev_entities = std::mem::take(&mut entities);
+            let mut kept_entities = Vec::with_capacity(prev_entities.len());
+            for e in &prev_entities {
+                if let Some((reason, code, msg)) = bad_entities.get(&e.id) {
+                    held.push(held_entity(
+                        e,
+                        *reason,
+                        Some(json!({"code": code, "message": msg})),
+                    ));
+                } else {
+                    kept_entities.push(e.clone());
+                }
+            }
+            entities = kept_entities;
+
+            let live: HashSet<&str> = entities.iter().map(|e| e.id.as_str()).collect();
+            let prev_relations = std::mem::take(&mut relations);
+            let mut kept_relations = Vec::with_capacity(prev_relations.len());
+            for r in prev_relations {
+                if let Some((reason, code, msg)) = bad_relations.get(&r.id) {
+                    held.push(held_relation(
+                        &r,
+                        &prev_entities,
+                        *reason,
+                        Some(json!({"code": code, "message": msg})),
+                    ));
+                } else if !live.contains(r.source_id.as_str())
+                    || !live.contains(r.target_id.as_str())
+                {
+                    let orphan_reason = bad_entities
+                        .get(&r.source_id)
+                        .or_else(|| bad_entities.get(&r.target_id))
+                        .map(|(reason, _, _)| *reason)
+                        .unwrap_or(HeldReason::SchemaViolation);
+                    held.push(held_relation(&r, &prev_entities, orphan_reason, None));
+                } else {
+                    kept_relations.push(r);
+                }
+            }
+            relations = kept_relations;
+        }
+    }
+
     if entities.len() < before_e || relations.len() < before_r {
         debug!(
             file,
-            dropped_entities = before_e - entities.len(),
-            dropped_relations = before_r - relations.len(),
-            "strict schema: facts of other types dropped"
+            held_entities = before_e - entities.len(),
+            held_relations = before_r - relations.len(),
+            held_total = held.len(),
+            "schema enforcement held deterministic facts"
         );
     }
     info!(
@@ -190,9 +380,10 @@ pub fn prebuilt_ir(
         strategy,
         entities = entities.len(),
         relations = relations.len(),
+        held = held.len(),
         "deterministic facts used; no model called"
     );
-    OntologyIR {
+    let mut ir = OntologyIR {
         meta: ExtractionMeta {
             source_blake3: Default::default(),
             source_tags: Default::default(),
@@ -226,6 +417,202 @@ pub fn prebuilt_ir(
         },
         passages: Vec::new(),
         glossary: Vec::new(),
-        held: Vec::new(),
+        held,
+    };
+    if !ir.held.is_empty() {
+        resolve_held_ends(&mut ir);
+    }
+    ir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Provenance;
+    use serde_json::{json, Value};
+
+    fn ent(id: &str, ty: &str, props: Value, evidence: &str) -> Entity {
+        let mut prov = Provenance::empty(Modality::Text);
+        prov.evidence = Some(evidence.to_string());
+        Entity {
+            id: id.to_string(),
+            entity_type: ty.to_string(),
+            properties: props
+                .as_object()
+                .cloned()
+                .map(|m| m.into_iter().collect())
+                .unwrap_or_default(),
+            aliases: Vec::new(),
+            provenance: vec![prov],
+            confidence: Some(1.0),
+            lineage: None,
+        }
+    }
+
+    fn rel(id: &str, ty: &str, s: &str, t: &str, props: Value, evidence: &str) -> Relation {
+        let mut prov = Provenance::empty(Modality::Text);
+        prov.evidence = Some(evidence.to_string());
+        Relation {
+            id: id.to_string(),
+            relation_type: ty.to_string(),
+            source_id: s.to_string(),
+            target_id: t.to_string(),
+            properties: props
+                .as_object()
+                .cloned()
+                .map(|m| m.into_iter().collect())
+                .unwrap_or_default(),
+            provenance: vec![prov],
+            confidence: Some(1.0),
+            lineage: None,
+        }
+    }
+
+    fn sample_schema() -> OntologySchema {
+        serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Agent", "disjoint_with": ["Organization"], "properties": {
+                    "name": {"type": "string", "required": true},
+                    "email": {"type": "string"},
+                    "score": {"type": "number"}
+                }},
+                {"name": "Employee", "subclass_of": "Agent", "synonyms": ["Staff"]},
+                {"name": "Organization", "properties": {
+                    "name": {"type": "string", "required": true}
+                }},
+                {"name": "Note", "properties": {
+                    "name": {"type": "string", "required": true}
+                }}
+            ],
+            "relation_types": [
+                {"name": "WORKS_FOR", "source": "Agent", "target": "Organization", "cardinality": "many_to_one"},
+                {"name": "TAGGED", "source": "*", "target": "Note"}
+            ],
+            "constraints": [
+                {"kind": "unique", "target": "Agent.email"},
+                {"kind": "range", "target": "Agent.score", "params": {"min": 0, "max": 100}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn strict_prebuilt_allows_wildcard_and_subtypes_and_holds_violations_instead_of_dropping() {
+        let schema = sample_schema();
+        let prebuilt = Prebuilt {
+            entities: vec![
+                ent("e1", "Employee", json!({"name": "Alice", "email": "a@co.io", "score": 80}), "row 1"),
+                ent("e2", "Employee", json!({"name": "Bob", "email": "a@co.io", "score": 50}), "row 2"),
+                ent("e3", "Employee", json!({"name": "Carol", "score": 150}), "row 3"),
+                ent("o1", "Organization", json!({"name": "Acme"}), "row 4"),
+                ent("o2", "Organization", json!({"name": "Alice"}), "row 5"),
+                ent("n1", "Note", json!({"name": "Q4"}), "row 6"),
+                ent("x1", "Widget", json!({"name": "Bolt"}), "row 7"),
+            ],
+            relations: vec![
+                rel("r1", "WORKS_FOR", "e1", "o1", json!({}), "rel 1"),
+                rel("r2", "TAGGED", "e1", "n1", json!({}), "rel 2"),
+                rel("r3", "WORKS_FOR", "e2", "o1", json!({}), "rel 3"),
+                rel("r4", "USES", "e1", "x1", json!({}), "rel 4"),
+            ],
+        };
+        let opts = ExtractionOptions {
+            schema_mode: SchemaMode::Strict,
+            ..Default::default()
+        };
+        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+
+        // Kept entities: e1 (Employee Alice), o1 (Organization Acme), n1 (Note Q4).
+        let kept_ids: Vec<&str> = ir.entities.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["e1", "o1", "n1"]);
+
+        // Kept relations: r1 (subclass Employee -> Organization) and r2 (wildcard * -> Note).
+        let kept_rel_ids: Vec<&str> = ir.relations.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(kept_rel_ids, vec!["r1", "r2"]);
+
+        // Out-of-schema entity Widget and relation USES are held as type_conflict (not silently dropped).
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "entity" && h.fact_type == "Widget" && h.reason == HeldReason::TypeConflict
+        }));
+        let held_uses = ir
+            .held
+            .iter()
+            .find(|h| h.kind == "relation" && h.fact_type == "USES")
+            .expect("USES relation should be held");
+        assert_eq!(held_uses.reason, HeldReason::TypeConflict);
+        assert_eq!(held_uses.ends.source_type.as_deref(), Some("Employee"));
+        assert_eq!(held_uses.ends.target_type.as_deref(), Some("Widget"));
+        assert_eq!(
+            held_uses.provenance.as_ref().and_then(|p| p.evidence.as_deref()),
+            Some("rel 4")
+        );
+
+        // Disjoint entity o2 (Organization "Alice") held as type_conflict.
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "entity"
+                && h.fact_type == "Organization"
+                && h.name == "Alice"
+                && h.reason == HeldReason::TypeConflict
+        }));
+
+        // Unique violation e2 (Bob) and its orphan relation r3 held as conflict.
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "entity" && h.name == "Bob" && h.reason == HeldReason::Conflict
+        }));
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "relation"
+                && h.fact_type == "WORKS_FOR"
+                && h.ends.source_name.as_deref() == Some("Bob")
+                && h.reason == HeldReason::Conflict
+        }));
+
+        // Range violation e3 (Carol) held as schema_violation.
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "entity" && h.name == "Carol" && h.reason == HeldReason::SchemaViolation
+        }));
+    }
+
+    #[test]
+    fn hybrid_prebuilt_normalizes_synonyms_keeps_proposals_and_enforces_constraints() {
+        let schema = sample_schema();
+        let prebuilt = Prebuilt {
+            entities: vec![
+                ent("e1", "Staff", json!({"name": "Alice", "email": "a@co.io", "score": 90}), "row 1"),
+                ent("e2", "Staff", json!({"name": "BadScore", "score": -5}), "row 2"),
+                ent("x1", "Widget", json!({"name": "Bolt"}), "row 3"),
+            ],
+            relations: vec![rel("r1", "USES", "e1", "x1", json!({}), "rel 1")],
+        };
+        let opts = ExtractionOptions {
+            schema_mode: SchemaMode::Hybrid,
+            ..Default::default()
+        };
+        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+
+        // Synonym "Staff" normalized to canonical "Employee".
+        let alice = ir.entities.iter().find(|e| e.id == "e1").expect("e1 kept");
+        assert_eq!(alice.entity_type, "Employee");
+
+        // Proposed extension type "Widget" and relation "USES" stay in output, not held.
+        assert!(ir.entities.iter().any(|e| e.id == "x1" && e.entity_type == "Widget"));
+        assert!(ir.relations.iter().any(|r| r.id == "r1" && r.relation_type == "USES"));
+        assert!(ir
+            .proposed_extensions
+            .entity_types
+            .iter()
+            .any(|p| p.name == "Widget"));
+        assert!(ir
+            .proposed_extensions
+            .relation_types
+            .iter()
+            .any(|p| p.name == "USES" && p.source == "Employee" && p.target == "Widget"));
+
+        // Constraint violation on normalized Staff->Employee (BadScore) is held.
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "entity"
+                && h.fact_type == "Employee"
+                && h.name == "BadScore"
+                && h.reason == HeldReason::SchemaViolation
+        }));
     }
 }

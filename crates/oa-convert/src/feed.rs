@@ -132,10 +132,8 @@ pub(crate) fn convert(text: &str, file: Option<&str>) -> crate::Result<Extracted
                             cur.summary = val
                         }
                         "creator" if !val.is_empty() => cur.authors.push(val),
-                        "category" if !val.is_empty() => {
-                            if !cur.categories.contains(&val) {
-                                cur.categories.push(val);
-                            }
+                        "category" if !val.is_empty() && !cur.categories.contains(&val) => {
+                            cur.categories.push(val);
                         }
                         _ => {}
                     }

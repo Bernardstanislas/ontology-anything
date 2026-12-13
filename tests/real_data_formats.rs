@@ -677,7 +677,8 @@ CREATE VIEW customer_orders AS\n\
     assert!(has_rel(&doc, "READS_FROM", "customer_orders", "customers"));
 
     // 5 new source code languages: C, C++, C#, Kotlin, Swift
-    let cases: &[(&str, &str, (&str, &str), (&str, &str))] = &[
+    type CodeCase<'a> = (&'a str, &'a str, (&'a str, &'a str), (&'a str, &'a str));
+    let cases: &[CodeCase<'_>] = &[
         (
             "engine/hash.c",
             "#include <stdint.h>\n#include \"util.h\"\nint mix(int x) { return x + 1; }\nint digest(int x) { return mix(x); }\n",
