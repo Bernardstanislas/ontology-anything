@@ -20,8 +20,8 @@
 //! 5. **Mode.** `strict` keeps declared types only (others held as `type_conflict`),
 //!    `hybrid` moves new types to `proposed_extensions`, `auto` keeps them and adds them to
 //!    the output schema.
-//! 6. **Resolution across chunks** by schema `keys` / `unique` properties, else by name and
-//!    aliases.
+//! 6. **Resolution across chunks** by complete schema keys and unique properties.
+//!    Names, aliases and short forms may join groups only if their identifiers agree.
 //! 7. **Schema enforcement.** Relation endpoints are type-checked (reversed edges are
 //!    flipped), cardinality and `relation_count.max` keep the best edge, `irreflexive`
 //!    drops self-loops, one repair call fills missing required properties, and what still
@@ -40,6 +40,7 @@ use tracing::{debug, info, warn};
 
 use crate::bench::prices::PriceTable;
 use crate::error::{EngineError, Result};
+use crate::ir::identity::{normalize as norm_text, Groups};
 use crate::ir::{
     Entity, ExtractionMeta, GlossaryItem, HeldEnds, HeldFact, HeldReason, Modality, OntologyIR,
     Passage, ProposedEntityType, ProposedExtensions, ProposedRelationType, Provenance, Relation,
@@ -368,13 +369,6 @@ fn fold(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn norm_text(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 struct SchemaIndex<'a> {
@@ -2058,14 +2052,6 @@ impl<'a> Run<'a> {
 // Resolution and schema enforcement
 // ---------------------------------------------------------------------------------------
 
-fn find(parent: &mut [usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-    }
-    i
-}
-
 /// Two values of one property that disagree: what was kept, what was dropped, and where
 /// each was stated.
 struct PropConflict {
@@ -2127,94 +2113,15 @@ fn resolve(
     entities: Vec<Entity>,
     relations: Vec<Relation>,
 ) -> (Vec<Entity>, Vec<Relation>, Vec<PropConflict>) {
-    let n = entities.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    // Identities from the schema: the declared `keys` together (a composite key matches
-    // only as a whole) and each `unique` property on its own.
-    let key_sets = |ty: &str| -> Vec<Vec<String>> {
-        let mut sets: Vec<Vec<String>> = Vec::new();
-        if let Some(et) = schema.entity_types.iter().find(|e| e.name == ty) {
-            let ks: Vec<String> = et.keys.iter().filter(|k| *k != "name").cloned().collect();
-            if !ks.is_empty() {
-                sets.push(ks);
-            }
-        }
-        for c in &schema.constraints {
-            if ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Unique)
-                && c.split_target().0 == ty
-            {
-                if let Some(p) = c.property().filter(|p| *p != "name") {
-                    if !sets.iter().any(|s| s.len() == 1 && s[0] == p) {
-                        sets.push(vec![p.to_string()]);
-                    }
-                }
-            }
-        }
-        sets
-    };
-    let key_values = |e: &Entity| -> Vec<(String, String)> {
-        key_sets(&e.entity_type)
-            .into_iter()
-            .filter_map(|set| {
-                let vals: Option<Vec<String>> = set
-                    .iter()
-                    .map(|k| {
-                        let v = e.properties.get(k).filter(|v| !v.is_null())?;
-                        Some(norm_text(
-                            &v.as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| v.to_string()),
-                        ))
-                    })
-                    .collect();
-                Some((set.join("+"), vals?.join("|")))
-            })
-            .collect()
-    };
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    for (i, e) in entities.iter().enumerate() {
-        let mut ids: Vec<String> = key_values(e)
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        if let Some(name) = e.display_name() {
-            ids.push(format!("name={}", norm_text(&name)));
-        }
-        for a in &e.aliases {
-            ids.push(format!("name={}", norm_text(a)));
-        }
-        for id in ids {
-            match seen.get(&(e.entity_type.clone(), id.clone())) {
-                Some(&j) => {
-                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                    if a != b {
-                        parent[a.max(b)] = a.min(b);
-                    }
-                }
-                None => {
-                    seen.insert((e.entity_type.clone(), id), i);
-                }
-            }
-        }
-    }
+    let mut identities = Groups::new(schema, &entities);
 
-    // Short forms: a group whose names are all the first or last words of exactly one
-    // other group's name, of the same type, with no clashing key, joins that group.
-    let names_of = |parent: &mut Vec<usize>, root: usize| -> Vec<String> {
-        let mut out = Vec::new();
-        for (i, e) in entities.iter().enumerate() {
-            if find(parent, i) == root {
-                out.extend(e.display_name());
-                out.extend(e.aliases.iter().cloned());
-            }
-        }
-        out
-    };
-    let roots: Vec<usize> = (0..n).filter(|&i| find(&mut parent, i) == i).collect();
-    let group_names: Vec<(usize, Vec<String>)> = roots
-        .iter()
-        .map(|&r| (r, names_of(&mut parent, r)))
-        .collect();
+    // Index the names of every group in one pass over the mentions.
+    let mut group_names: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (&root, e) in identities.roots.iter().zip(&entities) {
+        let names = group_names.entry(root).or_default();
+        names.extend(e.display_name());
+        names.extend(e.aliases.iter().cloned());
+    }
     // (type, first or last words of a longer name) -> groups with such a name.
     let mut forms: HashMap<(String, String), HashSet<usize>> = HashMap::new();
     for (r, names) in &group_names {
@@ -2256,30 +2163,13 @@ fn resolve(
             continue;
         }
         let o = *fits.iter().next().unwrap();
-        let (ka, kb) = (key_values(&entities[*r]), key_values(&entities[o]));
-        let clash = ka
-            .iter()
-            .any(|(k, v)| kb.iter().any(|(k2, v2)| k == k2 && v != v2));
-        if !clash {
-            joins.push((*r, o));
-        }
+        joins.push((*r, o));
     }
-    for (r, o) in joins {
-        let (a, b) = (find(&mut parent, r), find(&mut parent, o));
-        if a != b {
-            debug!(
-                short = %entities[r].display_name().unwrap_or_default(),
-                full = %entities[o].display_name().unwrap_or_default(),
-                "short form merged into the full name"
-            );
-            parent[a.max(b)] = a.min(b);
-        }
-    }
+    identities.join(joins);
 
     // Merge each group in source order, so a later statement wins a property clash.
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..n {
-        let r = find(&mut parent, i);
+    for (i, r) in identities.roots.into_iter().enumerate() {
         groups.entry(r).or_default().push(i);
     }
     let mut slots: Vec<Option<Entity>> = entities.into_iter().map(Some).collect();
@@ -3608,6 +3498,82 @@ mod tests {
             enum_values: enums.map(|e| e.iter().map(|s| s.to_string()).collect()),
             unit: None,
         }
+    }
+
+    #[test]
+    fn identity_conflicts() {
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name":"Employee", "keys":["employee_id"]}],
+            "constraints": [{"kind":"unique", "target":"Employee.email"}]
+        }))
+        .unwrap();
+        let person =
+            |id: &str, name: &str, key: Option<&str>, email: Option<&str>, aliases: &[&str]| {
+                let mut props = json!({"name": name});
+                if let Some(k) = key {
+                    props["employee_id"] = json!(k);
+                }
+                if let Some(mail) = email {
+                    props["email"] = json!(mail);
+                }
+                serde_json::from_value::<Entity>(json!({
+                    "id":id, "type":"Employee", "aliases":aliases, "properties":props
+                }))
+                .unwrap()
+            };
+        let check = |people, expected| {
+            let (entities, _, conflicts) = resolve(&schema, people, vec![]);
+            assert_eq!(entities.len(), expected, "{entities:?}");
+            assert!(conflicts.is_empty());
+        };
+        // A keyless alias cannot bridge two keyed individuals.
+        check(
+            vec![
+                person("1", "Alex Kim", Some("E1"), None, &["AK"]),
+                person("2", "AK", None, None, &["Alex K"]),
+                person("3", "Alex K", Some("E2"), None, &[]),
+            ],
+            3,
+        );
+        check(
+            vec![
+                person("1", "Alex Kim", None, Some("a@example.org"), &["Kim"]),
+                person("2", "Kim", None, Some("b@example.org"), &[]),
+            ],
+            2,
+        );
+        // The key belongs to a non-root mention in the full-name group.
+        check(
+            vec![
+                person("1", "Alex Kim", None, None, &[]),
+                person("2", "Alex Kim", Some("E1"), None, &[]),
+                person("3", "Kim", Some("E2"), None, &[]),
+            ],
+            2,
+        );
+        // Two individually plausible short forms cannot bridge distinct keys.
+        check(
+            vec![
+                person("1", "Alex", Some("E1"), None, &[]),
+                person("2", "Alex Kim", None, None, &[]),
+                person("3", "Kim", Some("E2"), None, &[]),
+            ],
+            3,
+        );
+        check(
+            vec![
+                person("1", "Alex Kim", None, Some("a@example.org"), &[]),
+                person("2", "A. Kim", None, Some("A@example.org"), &[]),
+            ],
+            1,
+        );
+        check(
+            vec![
+                person("1", "Alex Kim", Some("E1"), None, &[]),
+                person("2", "Kim", None, None, &[]),
+            ],
+            1,
+        );
     }
 
     #[test]
