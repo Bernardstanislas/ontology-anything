@@ -57,7 +57,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 | | Project | What it does | Passes on |
 |:-:|---|---|---|
 | I | **Ontology Anything** (this repository) | Turns any file into an ontology, with the source of every fact | `property_graph` to II, `auto_ontology_mcp` records to III |
-| II | [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) | Checks the mappings between groups' ontologies, with Lean as the judge | checked mappings to III |
+| II | [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) | Checks the mappings between groups' ontologies, with Lean as a judge | checked mappings to III |
 | III | [Auto Ontology MCP](https://github.com/gogoymh/auto-ontology-mcp) | Keeps ontologies and facts in a store an AI assistant queries with checked SQL and search | schemas and known keys back to I |
 <!-- ontology-trilogy:end -->
 
