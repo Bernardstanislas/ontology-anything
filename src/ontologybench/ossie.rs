@@ -248,22 +248,212 @@ fn code_format(values: &[Option<String>], prof: &ColumnProfile) -> Option<String
     shape
 }
 
-/// Constraints that hold on every profiled value and say something about the domain.
+/// Whether a rule is only an empirical observation over profiled rows or an approved,
+/// enforceable domain constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleStatus {
+    ObservedPattern,
+    ConfirmedConstraint,
+}
+
+/// Full provenance and statistical metadata for a pattern or constraint discovered by Ossie.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ObservedRule {
+    pub value_type: String,
+    pub column: String,
+    pub expression: String,
+    pub status: RuleStatus,
+    pub sample_size: usize,
+    pub satisfaction_rate: f64,
+    pub exceptions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exception_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<(String, String)>,
+    pub source: String,
+    pub approved: bool,
+}
+
+/// Outcome of validating a candidate record value against a list of [`ObservedRule`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleVerdict {
+    Accepted,
+    Warned(Vec<String>),
+    Rejected(Vec<String>),
+}
+
+/// Infers the `(min_date, max_date)` observation period from any Date/DateTime column in `table`.
+fn table_period(table: &RawTable, profile: &TableProfile) -> Option<(String, String)> {
+    let mut min_d: Option<&str> = None;
+    let mut max_d: Option<&str> = None;
+    for (ci, cp) in profile.columns.iter().enumerate() {
+        if !matches!(cp.datatype, Datatype::Date | Datatype::DateTime) {
+            continue;
+        }
+        for v in table.values[ci].iter().flatten() {
+            let s = v.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if min_d.is_none_or(|m| s < m) {
+                min_d = Some(s);
+            }
+            if max_d.is_none_or(|m| s > m) {
+                max_d = Some(s);
+            }
+        }
+    }
+    match (min_d, max_d) {
+        (Some(a), Some(b)) => Some((a.to_string(), b.to_string())),
+        _ => None,
+    }
+}
+
+/// Evaluates a candidate value (e.g., a negative refund `"-49.99"`) against a set of
+/// [`ObservedRule`]s. Only `ConfirmedConstraint` rules with `approved == true` can reject;
+/// `ObservedPattern` rules never reject a valid business exception such as a refund.
+pub fn evaluate_value_against_rules(
+    rules: &[ObservedRule],
+    column: &str,
+    value: &str,
+) -> RuleVerdict {
+    let mut rejected = Vec::new();
+    let mut warned = Vec::new();
+    let num = value.trim().parse::<f64>().ok();
+    for r in rules.iter().filter(|r| r.column == column) {
+        let violated = if r.expression.ends_with(" >= 0") {
+            num.is_some_and(|v| v < 0.0)
+        } else if let Some(rest) = r.expression.strip_prefix("regexp_matches(") {
+            if let Some((_, pat_part)) = rest.split_once(", '") {
+                let pat = pat_part.trim_end_matches("')");
+                Regex::new(pat)
+                    .map(|re| !re.is_match(value.trim()))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if violated {
+            if r.status == RuleStatus::ConfirmedConstraint && r.approved {
+                rejected.push(r.expression.clone());
+            } else {
+                warned.push(r.expression.clone());
+            }
+        }
+    }
+    if !rejected.is_empty() {
+        RuleVerdict::Rejected(rejected)
+    } else if !warned.is_empty() {
+        RuleVerdict::Warned(warned)
+    } else {
+        RuleVerdict::Accepted
+    }
+}
+
+/// Extracts both observed patterns (unapproved empirical observations, such as `amount >= 0`
+/// over positive-only sample rows) and confirmed constraints (structural identifier formats
+/// or explicitly approved rules), recording sample size, satisfaction rate, exceptions,
+/// period, source, and approval status.
+pub fn extract_observed_rules(
+    table: &RawTable,
+    profile: &TableProfile,
+    entity_name: &str,
+    approved_expressions: &HashSet<String>,
+) -> Vec<ObservedRule> {
+    let period = table_period(table, profile);
+    let mut rules = Vec::new();
+    for (ci, c) in table.columns.iter().enumerate() {
+        let cp = &profile.columns[ci];
+        let is_key = profile.primary_key.contains(&ci);
+        let vt = format!("{entity_name}{}", pascal(c));
+
+        // Numeric non-negativity is an *observed pattern* unless explicitly approved,
+        // because historical positive samples must not reject legitimate negative refunds.
+        if matches!(cp.datatype, Datatype::Integer | Datatype::Decimal)
+            && !is_key
+            && !cp.is_year
+            && cp.distinct > 1
+            && cp.non_null > 0
+        {
+            let mut satisfied = 0usize;
+            let mut exc_samples = Vec::new();
+            for v in table.values[ci].iter().flatten() {
+                if let Ok(n) = v.trim().parse::<f64>() {
+                    if n >= 0.0 {
+                        satisfied += 1;
+                    } else if exc_samples.len() < 5 {
+                        exc_samples.push(v.clone());
+                    }
+                }
+            }
+            let total = cp.non_null;
+            let rate = if total > 0 {
+                satisfied as f64 / total as f64
+            } else {
+                0.0
+            };
+            if rate >= 0.90 {
+                let expr = format!("{vt} >= 0");
+                let approved = approved_expressions.contains(&expr);
+                rules.push(ObservedRule {
+                    value_type: vt.clone(),
+                    column: c.clone(),
+                    expression: expr,
+                    status: if approved {
+                        RuleStatus::ConfirmedConstraint
+                    } else {
+                        RuleStatus::ObservedPattern
+                    },
+                    sample_size: total,
+                    satisfaction_rate: (rate * 10_000.0).round() / 10_000.0,
+                    exceptions: total.saturating_sub(satisfied),
+                    exception_samples: exc_samples,
+                    period: period.clone(),
+                    source: table.rel_path.clone(),
+                    approved,
+                });
+            }
+        }
+
+        // Uniform identifier code format on key/code columns is confirmed when 100% matched.
+        if let Some(f) = code_format(&table.values[ci], cp) {
+            let expr = format!("regexp_matches({vt}, '{f}')");
+            let approved = is_key || approved_expressions.contains(&expr);
+            rules.push(ObservedRule {
+                value_type: vt,
+                column: c.clone(),
+                expression: expr,
+                status: if approved {
+                    RuleStatus::ConfirmedConstraint
+                } else {
+                    RuleStatus::ObservedPattern
+                },
+                sample_size: cp.non_null,
+                satisfaction_rate: 1.0,
+                exceptions: 0,
+                exception_samples: Vec::new(),
+                period: period.clone(),
+                source: table.rel_path.clone(),
+                approved,
+            });
+        }
+    }
+    rules
+}
+
+/// Hard `requires` constraints emitted on ValueTypes: only confirmed constraints (such as
+/// key/code formats) become hard constraints; numeric non-negativity stays an observed
+/// pattern in EOB `custom_extensions.observed_patterns` so legitimate refunds are not rejected.
 fn constraints(
     vt: &str,
     values: &[Option<String>],
     p: &ColumnProfile,
-    is_key: bool,
+    _is_key: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    if matches!(p.datatype, Datatype::Integer | Datatype::Decimal)
-        && !is_key
-        && !p.is_year
-        && p.min.is_some_and(|m| m >= 0.0)
-        && p.distinct > 1
-    {
-        out.push(format!("{vt} >= 0"));
-    }
     if let Some(f) = code_format(values, p) {
         out.push(format!("regexp_matches({vt}, '{f}')"));
     }
@@ -426,6 +616,22 @@ pub fn build(
         }
         if !pk.is_empty() {
             e.insert("grain".into(), json!(pk));
+        }
+        let empty_approved = HashSet::new();
+        let rules = extract_observed_rules(t, p, &n.entity[ti], &empty_approved);
+        let observed: Vec<&ObservedRule> = rules
+            .iter()
+            .filter(|r| r.status == RuleStatus::ObservedPattern)
+            .collect();
+        let confirmed: Vec<&ObservedRule> = rules
+            .iter()
+            .filter(|r| r.status == RuleStatus::ConfirmedConstraint)
+            .collect();
+        if !observed.is_empty() {
+            e.insert("observed_patterns".into(), json!(observed));
+        }
+        if !confirmed.is_empty() {
+            e.insert("confirmed_constraints".into(), json!(confirmed));
         }
         e.insert(
             "note".into(),

@@ -1,7 +1,9 @@
 pub mod backbone;
+pub mod bundle;
 pub mod deterministic;
 pub mod diagram;
 pub mod direction;
+pub mod evidence_levels;
 pub mod grounded_v10;
 pub mod grounded_v11;
 pub mod grounded_v12;
@@ -22,7 +24,10 @@ pub mod lineage;
 pub mod map_reduce_v1;
 pub mod plugin;
 pub mod resolver;
+pub mod routing;
 pub mod schema_driven;
+pub mod semantics;
+pub mod stages;
 pub mod validator;
 pub mod verifier;
 

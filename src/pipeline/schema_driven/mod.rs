@@ -30,6 +30,7 @@
 //!    relation gets a `noul` probability; without one (or if it fails) relations are kept.
 
 pub mod record_table;
+pub mod recover;
 
 use futures::future::join_all;
 use serde_json::{json, Map, Value};
@@ -742,7 +743,12 @@ struct Grounded {
 
 /// Provenance for a fact from `chunk`: verified char span when the quote (or a fallback
 /// mention) is in the chunk text; for media chunks the chunk's own locator.
-fn ground(chunk: &MultimodalChunk, evidence: Option<&str>, fallback: &[&str]) -> Grounded {
+fn ground(
+    chunk: &MultimodalChunk,
+    evidence: Option<&str>,
+    fallback: &[&str],
+    relaxed_quote: bool,
+) -> Grounded {
     let mut prov = chunk.provenance.clone();
     prov.evidence = evidence
         .map(str::to_string)
@@ -759,15 +765,22 @@ fn ground(chunk: &MultimodalChunk, evidence: Option<&str>, fallback: &[&str]) ->
         };
     };
     let base = chunk.provenance.char_start.unwrap_or(0);
+    let find_ev = |ev: &str| {
+        if relaxed_quote {
+            locate_quote(text, ev)
+        } else {
+            locate(text, ev)
+        }
+    };
     let hit = evidence
-        .and_then(|e| locate_quote(text, e))
+        .and_then(find_ev)
         .or_else(|| fallback.iter().find_map(|m| locate(text, m)));
     match hit {
         Some((s, e)) => {
             prov.char_start = Some(base + s);
             prov.char_end = Some(base + e);
             prov.verified = Some(true);
-            if prov.evidence.is_none() || evidence.and_then(|ev| locate_quote(text, ev)).is_none() {
+            if prov.evidence.is_none() || evidence.and_then(find_ev).is_none() {
                 prov.evidence = Some(text.chars().skip(s).take(e - s).collect());
             }
             Grounded {
@@ -856,8 +869,9 @@ fn ground_relation(
     evidence: Option<&str>,
     src: &[String],
     dst: &[String],
+    relaxed_quote: bool,
 ) -> Grounded {
-    let mut g = ground(chunk, evidence, &[]);
+    let mut g = ground(chunk, evidence, &[], relaxed_quote);
     let Some(text) = chunk
         .text
         .as_deref()
@@ -1602,6 +1616,9 @@ fn str_of(v: &Value, key: &str) -> Option<String> {
 struct Run<'a> {
     idx: SchemaIndex<'a>,
     mode: SchemaMode,
+    /// When false (`prompt_version == "v1"`), weak one-end relations are not queued into
+    /// the calibrated decision batch, keeping replay keys identical to v1 recordings.
+    allow_weak_relations: bool,
     entities: Vec<Entity>,
     relations: Vec<Relation>,
     held: Vec<HeldFact>,
@@ -1799,7 +1816,7 @@ impl<'a> Run<'a> {
             let mut surface: Vec<String> = vec![display.clone()];
             surface.extend(all_aliases.iter().cloned());
             let refs: Vec<&str> = surface.iter().map(String::as_str).collect();
-            let g = ground(chunk, evidence.as_deref(), &refs);
+            let g = ground(chunk, evidence.as_deref(), &refs, self.allow_weak_relations);
             local_type.insert(model_id.clone(), type_name.clone());
             mentions.insert(model_id.clone(), surface.clone());
             if is_pronoun(&display) {
@@ -1879,32 +1896,34 @@ impl<'a> Run<'a> {
 
         // Shorter forms the text may use for an entity once introduced, unless another
         // entity of this chunk could be meant by the same form.
-        let mut form_owner: HashMap<String, Option<String>> = HashMap::new();
-        for (id, forms) in &mentions {
-            for f in forms {
-                form_owner.insert(fold(f), Some(id.clone()));
+        if self.allow_weak_relations {
+            let mut form_owner: HashMap<String, Option<String>> = HashMap::new();
+            for (id, forms) in &mentions {
+                for f in forms {
+                    form_owner.insert(fold(f), Some(id.clone()));
+                }
             }
-        }
-        let mut extra: Vec<(String, String)> = Vec::new();
-        for (id, forms) in &mentions {
-            for f in forms.first().map(|n| short_forms(n)).unwrap_or_default() {
-                let k = fold(&f);
-                match form_owner.get(&k) {
-                    Some(Some(owner)) if owner == id => {}
-                    Some(_) => {
-                        form_owner.insert(k, None);
-                    }
-                    None => {
-                        form_owner.insert(k, Some(id.clone()));
-                        extra.push((id.clone(), f));
+            let mut extra: Vec<(String, String)> = Vec::new();
+            for (id, forms) in &mentions {
+                for f in forms.first().map(|n| short_forms(n)).unwrap_or_default() {
+                    let k = fold(&f);
+                    match form_owner.get(&k) {
+                        Some(Some(owner)) if owner == id => {}
+                        Some(_) => {
+                            form_owner.insert(k, None);
+                        }
+                        None => {
+                            form_owner.insert(k, Some(id.clone()));
+                            extra.push((id.clone(), f));
+                        }
                     }
                 }
             }
-        }
-        for (id, f) in extra {
-            if form_owner.get(&fold(&f)) == Some(&Some(id.clone())) {
-                if let Some(m) = mentions.get_mut(&id) {
-                    m.push(f);
+            for (id, f) in extra {
+                if form_owner.get(&fold(&f)) == Some(&Some(id.clone())) {
+                    if let Some(m) = mentions.get_mut(&id) {
+                        m.push(f);
+                    }
                 }
             }
         }
@@ -1998,8 +2017,9 @@ impl<'a> Run<'a> {
                 evidence.as_deref(),
                 mentions.get(&s).unwrap_or(&empty_m),
                 mentions.get(&t).unwrap_or(&empty_m),
+                self.allow_weak_relations,
             );
-            if !g.found {
+            if !g.found || (g.weak && !self.allow_weak_relations) {
                 debug!(file = %ctx.filename, relation = %type_name, %label, evidence = ?evidence, "relation quote not in the source or missing an end; held");
                 self.hold(
                     "relation",
@@ -3048,9 +3068,16 @@ pub async fn extract(
 
     let source = borrow_full_text(input).into_owned();
     let schema_for_run = schema.clone();
+    let v1_prompt = options.prompt_version.as_deref() == Some("v1");
+    let run_glean = !v1_prompt
+        && !matches!(
+            options.execution_mode,
+            Some(crate::schema::ExecutionMode::Fast | crate::schema::ExecutionMode::Economical)
+        );
     let mut run = Run {
         idx: SchemaIndex::new(&schema_for_run),
         mode,
+        allow_weak_relations: !v1_prompt,
         entities: Vec::new(),
         relations: Vec::new(),
         held: Vec::new(),
@@ -3188,7 +3215,7 @@ pub async fn extract(
     // A second look per text chunk for relations the first reply left out, between the
     // entities it found. The gleaned relations join the reply and go through the same
     // grounding as the first ones.
-    if !schema.relation_types.is_empty() {
+    if run_glean && !schema.relation_types.is_empty() {
         let gleaned = join_all(
             replies
                 .iter()
@@ -3230,6 +3257,36 @@ pub async fn extract(
     }
     run.enforce_relations(ctx);
     repair_required(&mut run, &source, ctx, &mut usage).await;
+
+    if input.modality == Modality::Text
+        && (v1_prompt
+            || matches!(
+                options.execution_mode,
+                Some(
+                    crate::schema::ExecutionMode::Balanced
+                        | crate::schema::ExecutionMode::Verified
+                )
+            ))
+    {
+        let recovered = recover::recover_relations(
+            &schema_for_run,
+            &source,
+            &chunks,
+            &replies,
+            &run.entities,
+            &mut run.relations,
+            &mut run.held,
+            &mut run.next_id,
+        );
+        if recovered > 0 {
+            debug!(
+                file = %ctx.filename,
+                recovered,
+                "post-decision deterministic relation recovery added relations"
+            );
+            run.enforce_relations(ctx);
+        }
+    }
 
     // What still breaks a required property is held back in strict and hybrid.
     if mode != SchemaMode::Auto {
@@ -3723,6 +3780,7 @@ mod tests {
             Some("SKU HL-200 Halcyon Desk Lamp x 2"),
             &["PO-4471".to_string()],
             &["Halcyon Desk Lamp".to_string()],
+            true,
         );
         assert!(g.found && g.weak);
         let g = ground_relation(
@@ -3730,6 +3788,7 @@ mod tests {
             Some("SKU HL-200 Halcyon Desk Lamp x 2"),
             &["PO-9999".to_string()],
             &["Halcyon Desk Lamp".to_string()],
+            true,
         );
         assert!(!g.found);
     }
@@ -3842,6 +3901,7 @@ mod tests {
         let mut run = Run {
             idx: SchemaIndex::new(&schema),
             mode: SchemaMode::Strict,
+            allow_weak_relations: true,
             entities: vec![
                 mk_ent("p1", "Person", "Alice"),
                 mk_ent("p2", "Person", "Bob"),

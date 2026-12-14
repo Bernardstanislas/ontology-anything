@@ -194,6 +194,82 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    Fast,
+    Economical,
+    #[default]
+    Balanced,
+    Verified,
+}
+
+impl ExecutionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExecutionMode::Fast => "fast",
+            ExecutionMode::Economical => "economical",
+            ExecutionMode::Balanced => "balanced",
+            ExecutionMode::Verified => "verified",
+        }
+    }
+}
+
+/// Evidence & logic verification depth from unchecked (`L0`) through logical/schema
+/// consistency (`L4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum VerificationLevel {
+    /// Unchecked pass-through.
+    L0,
+    /// Citation match: quote and entity spans exist in the source.
+    #[default]
+    L1,
+    /// Semantic support: negation, modality/hedging, direction reversal, and same-type
+    /// relation disambiguation.
+    L2,
+    /// Independent source / cross-span corroboration.
+    L3,
+    /// Logical and schema verification (disjointness, cardinality, temporal overlap,
+    /// inverse consistency, functional constraints).
+    L4,
+}
+
+impl VerificationLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VerificationLevel::L0 => "L0",
+            VerificationLevel::L1 => "L1",
+            VerificationLevel::L2 => "L2",
+            VerificationLevel::L3 => "L3",
+            VerificationLevel::L4 => "L4",
+        }
+    }
+}
+
+/// Policy applied when a verification check detects a conflict or failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationPolicy {
+    /// Keep the fact in emitted output and attach a warning diagnostic.
+    Warn,
+    /// Exclude the fact from emitted storage output and move it into `held`.
+    #[default]
+    Hold,
+    /// Exclude the fact from emitted storage output and record a hard rejection.
+    Reject,
+}
+
+impl VerificationPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VerificationPolicy::Warn => "warn",
+            VerificationPolicy::Hold => "hold",
+            VerificationPolicy::Reject => "reject",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderOptions {
     pub name: Option<String>,
@@ -252,6 +328,20 @@ pub struct ExtractionOptions {
     /// strategy's calls once more; off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_direction: bool,
+    /// Execution mode controlling rule/model/verification routing (`fast`, `economical`,
+    /// `balanced`, `verified`). `None` preserves default strategy behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
+    /// Evidence and logic verification level (`L0`..`L4`). `None` preserves default behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_level: Option<VerificationLevel>,
+    /// Policy for verification failures and conflicts (`warn`, `hold`, `reject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_policy: Option<VerificationPolicy>,
+    /// Optional prompt version tag for reproducible replay (`"v1"` = single-pass schema-driven
+    /// extraction matching the schema-robustness cassettes; `"v2"` = relation-review pass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_version: Option<String>,
 }
 
 impl Default for ExtractionOptions {
@@ -271,6 +361,10 @@ impl Default for ExtractionOptions {
             source_tags: BTreeMap::new(),
             schema_warnings: Vec::new(),
             check_direction: false,
+            execution_mode: None,
+            verification_level: None,
+            verification_policy: None,
+            prompt_version: None,
         }
     }
 }
