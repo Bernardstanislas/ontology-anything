@@ -16,7 +16,9 @@
 //!    whether the text states that relation with a verbatim evidence span and no negation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,54 +48,20 @@ const MULTILINGUAL_PRONOUNS: &[&str] = &[
     "他", "她", "它", "他们", "她們", "其", "该", "彼", "彼女",
 ];
 
-/// Word-boundary negation cues (Latin/ASCII scripts) that block deterministic relation
-/// recovery and trigger L2 negation detection.
-const NEGATION_WORD_CUES: &[&str] = &[
-    // English
-    "not",
-    "never",
-    "no longer",
-    "neither",
-    "nor",
-    "didn't",
-    "doesn't",
-    "wasn't",
-    "weren't",
-    "cannot",
-    "can't",
-    "won't",
-    "without",
-    "denied",
-    "falsely",
-    // German
-    "nicht",
-    "kein",
-    "keine",
-    "keinen",
-    "keinem",
-    "keiner",
-    "keines",
-    // French
-    "ne",
-    "pas",
-    "jamais",
-    // Spanish
-    "nunca",
-    "no es",
-];
-
-/// Substring negation cues for scripts without ASCII whitespace word boundaries.
-const NEGATION_SUBSTRING_CUES: &[&str] = &[
-    "ไม่ได้",
-    "아니",
-    "않았",
-    "않는",
-    "없다",
-    "아닌",
-    "不是",
-    "没有",
-    "从未",
-];
+// Match whole words in space-delimited languages. French n' attaches to
+// the following word. Korean stems take endings, and Thai and Chinese
+// cues can occur without spaces on either side.
+const NEGATION_CUES: &str = r"(?ix)
+    \b(?:
+        not | never | no\s+longer | neither | nor | cannot | without | denied | falsely
+        | (?:did|does|was|were|ca|wo)n['’]t
+        | nicht | kein(?:e[mnrs]?)?
+        | ne | pas | jamais
+        | nunca | no\s+es
+    )\b
+    | \bn['’]\p{L}
+    | ไม่ได้ | 아니 | 않았 | 않는 | 없다 | 아닌 | 不是 | 没有 | 从未
+";
 
 /// Coarse semantic family inferred purely from a user schema's relation name, description,
 /// and endpoint types. Used only to match schema-requested relations against multilingual
@@ -170,60 +138,13 @@ pub fn contains_multilingual_pronoun(text: &str) -> bool {
     })
 }
 
-fn contains_word_cue(text: &str, cue: &str) -> bool {
-    let mut offset = 0;
-    while let Some(pos) = text[offset..].find(cue) {
-        let start = offset + pos;
-        let end = start + cue.len();
-        let left_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + cue.chars().next().map_or(1, char::len_utf8);
-    }
-    false
-}
-
-fn contains_french_elided_ne(text: &str) -> bool {
-    let mut offset = 0;
-    while let Some(pos) = text[offset..].find("n'") {
-        let start = offset + pos;
-        let end = start + 2;
-        let left_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = text[end..].chars().next().is_some_and(char::is_alphabetic);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
 /// True when `span` contains an explicit negation cue (matched on word boundaries for
 /// Latin-script cues so words like `Anne`, `one`, `June`, `done`, or `phone` are not
 /// mistaken for French `ne`).
 pub fn has_negation(span: &str) -> bool {
-    let lower = span.to_lowercase().replace('’', "'");
-    if NEGATION_WORD_CUES
-        .iter()
-        .any(|cue| contains_word_cue(&lower, cue))
-    {
-        return true;
-    }
-    if contains_french_elided_ne(&lower) {
-        return true;
-    }
-    NEGATION_SUBSTRING_CUES.iter().any(|cue| lower.contains(cue))
+    static CUES: OnceLock<Regex> = OnceLock::new();
+    CUES.get_or_init(|| Regex::new(NEGATION_CUES).expect("valid negation cues"))
+        .is_match(span)
 }
 
 /// Infers a coarse semantic family from a user relation definition (name + description +
