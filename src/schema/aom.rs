@@ -1171,6 +1171,7 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
     // A ref to an entity the export does not define has no end to land on.
     let before = relation_types.len();
     relation_types.retain(|r| entity_types.iter().any(|e| e.name == r.target));
+    let dangling_refs = before - relation_types.len();
     // Two entities may share an English relation name with different ends; keep the
     // first and suffix the rest with the target so names stay unique.
     let mut seen: Vec<String> = Vec::new();
@@ -1179,6 +1180,31 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
             r.name = format!("{}_{}", r.name, relation_name(&r.target));
         }
         seen.push(r.name.clone());
+    }
+    // A `ref:` column may declare `subclass_of` naming a super-relation that has no
+    // column of its own in the export; declare it as an open `* -> *` relation type
+    // so `OntologySchema::validate()` accepts the inheritance chain.
+    let parents: Vec<String> = relation_types
+        .iter()
+        .filter_map(|r| r.subclass_of.clone())
+        .filter(|p| !p.trim().is_empty() && !seen.contains(p))
+        .collect();
+    for parent in parents {
+        if !seen.contains(&parent) {
+            seen.push(parent.clone());
+            relation_types.push(RelationTypeDef {
+                name: parent,
+                description: None,
+                source: "*".into(),
+                target: "*".into(),
+                properties: BTreeMap::new(),
+                cardinality: None,
+                iri: None,
+                iri_source: None,
+                same_as: Vec::new(),
+                subclass_of: None,
+            });
+        }
     }
     if entity_types.is_empty() {
         return Err("auto-ontology-mcp export has no entity with columns".to_string());
@@ -1208,7 +1234,7 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
             .map(|e| e.disjoint_with.len())
             .sum::<usize>(),
         constraints = constraints.len(),
-        dangling_refs = before - relation_types.len(),
+        dangling_refs,
         skipped_builtin,
         skipped_concepts,
         unread_kinds = warnings.len(),

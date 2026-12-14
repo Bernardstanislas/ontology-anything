@@ -32,11 +32,120 @@ pub(crate) const OWL: &str = "http://www.w3.org/2002/07/owl#";
 pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone)]
 pub(crate) enum Term {
     Iri(String),
     Blank(String),
-    Literal(String),
+    Literal {
+        value: String,
+        datatype: Option<String>,
+        lang: Option<String>,
+    },
+}
+
+impl Term {
+    pub(crate) fn literal(
+        value: impl Into<String>,
+        datatype: Option<String>,
+        lang: Option<String>,
+    ) -> Self {
+        let value = value.into();
+        let lang = lang
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
+        let datatype = if lang.is_some() {
+            None
+        } else {
+            datatype.filter(|d| !d.is_empty())
+        };
+        Term::Literal {
+            value,
+            datatype,
+            lang,
+        }
+    }
+
+    pub(crate) fn plain_literal(value: impl Into<String>) -> Self {
+        Self::literal(value, None, None)
+    }
+
+    /// RDF 1.1 canonical key for literal equivalence:
+    /// - language tags are compared ASCII-case-insensitively and take precedence over datatype
+    /// - plain literals (datatype = None) are equivalent to `xsd:string`
+    /// - different datatypes and plain-vs-lang-tagged literals remain distinct
+    fn canonical_literal<'a>(
+        value: &'a str,
+        datatype: &'a Option<String>,
+        lang: &'a Option<String>,
+    ) -> (&'a str, Option<&'a str>, Option<String>) {
+        let norm_lang = lang
+            .as_deref()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
+        if norm_lang.is_some() {
+            (value, None, norm_lang)
+        } else {
+            let norm_dt = datatype
+                .as_deref()
+                .filter(|d| !d.is_empty() && *d != "http://www.w3.org/2001/XMLSchema#string");
+            (value, norm_dt, None)
+        }
+    }
+}
+
+impl PartialEq for Term {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Term::Iri(a), Term::Iri(b)) => a == b,
+            (Term::Blank(a), Term::Blank(b)) => a == b,
+            (
+                Term::Literal {
+                    value: av,
+                    datatype: ad,
+                    lang: al,
+                },
+                Term::Literal {
+                    value: bv,
+                    datatype: bd,
+                    lang: bl,
+                },
+            ) => Self::canonical_literal(av, ad, al) == Self::canonical_literal(bv, bd, bl),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Term {}
+
+impl Hash for Term {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Term::Iri(i) => {
+                0u8.hash(state);
+                i.hash(state);
+            }
+            Term::Blank(b) => {
+                1u8.hash(state);
+                b.hash(state);
+            }
+            Term::Literal {
+                value,
+                datatype,
+                lang,
+            } => {
+                2u8.hash(state);
+                Self::canonical_literal(value, datatype, lang).hash(state);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum LitDatatype {
+    Iri(String),
+    Pname(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +153,11 @@ enum Tok {
     Iri(String),
     Pname(String),
     Blank(String),
-    Lit(String),
+    Lit {
+        value: String,
+        datatype: Option<LitDatatype>,
+        lang: Option<String>,
+    },
     Word(String),
     Punct(char),
 }
@@ -114,20 +227,33 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     v.push(c[i]);
                     i += 1;
                 }
-                // Language tag or datatype: read and drop.
+                // Language tag or datatype: preserve for RDF 1.1 literal semantics.
+                let mut lang = None;
+                let mut datatype = None;
                 if i < c.len() && c[i] == '@' {
                     i += 1;
+                    let s = i;
                     while i < c.len() && (c[i].is_alphanumeric() || c[i] == '-') {
                         i += 1;
+                    }
+                    let tag: String = c[s..i].iter().collect();
+                    if !tag.is_empty() {
+                        lang = Some(tag.to_ascii_lowercase());
                     }
                 } else if i + 1 < c.len() && c[i] == '^' && c[i + 1] == '^' {
                     i += 2;
                     if i < c.len() && c[i] == '<' {
+                        let s = i + 1;
                         while i < c.len() && c[i] != '>' {
                             i += 1;
                         }
+                        if i >= c.len() {
+                            return Err(format!("line {line}: unclosed datatype IRI"));
+                        }
+                        datatype = Some(LitDatatype::Iri(c[s..i].iter().collect()));
                         i += 1;
                     } else {
+                        let s = i;
                         while i < c.len()
                             && !c[i].is_whitespace()
                             && !matches!(c[i], ';' | ',' | ']' | ')')
@@ -137,9 +263,17 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                             }
                             i += 1;
                         }
+                        let pn: String = c[s..i].iter().collect();
+                        if !pn.is_empty() {
+                            datatype = Some(LitDatatype::Pname(pn));
+                        }
                     }
                 }
-                out.push(Tok::Lit(v));
+                out.push(Tok::Lit {
+                    value: v,
+                    datatype,
+                    lang,
+                });
             }
             '.' | ';' | ',' | '[' | ']' | '(' | ')' => {
                 out.push(Tok::Punct(ch));
@@ -215,9 +349,33 @@ impl Parser {
             Some(Tok::Iri(s)) => Ok(Term::Iri(self.iri(&s))),
             Some(Tok::Pname(p)) => Ok(Term::Iri(self.expand(&p)?)),
             Some(Tok::Blank(b)) => Ok(Term::Blank(b)),
-            Some(Tok::Lit(v)) => Ok(Term::Literal(v)),
+            Some(Tok::Lit {
+                value,
+                datatype,
+                lang,
+            }) => {
+                let dt = match datatype {
+                    Some(LitDatatype::Iri(i)) => Some(self.iri(&i)),
+                    Some(LitDatatype::Pname(p)) => Some(self.expand(&p)?),
+                    None => None,
+                };
+                Ok(Term::literal(value, dt, lang))
+            }
             Some(Tok::Word(w)) if w == "a" => Ok(Term::Iri(format!("{RDF}type"))),
-            Some(Tok::Word(w)) => Ok(Term::Literal(w)),
+            Some(Tok::Word(w)) => {
+                let dt = if w == "true" || w == "false" {
+                    Some(format!("{XSD}boolean"))
+                } else if w.parse::<i64>().is_ok() {
+                    Some(format!("{XSD}integer"))
+                } else if w.contains(['e', 'E']) && w.parse::<f64>().is_ok() {
+                    Some(format!("{XSD}double"))
+                } else if w.contains('.') && w.parse::<f64>().is_ok() {
+                    Some(format!("{XSD}decimal"))
+                } else {
+                    None
+                };
+                Ok(Term::literal(w, dt, None))
+            }
             Some(Tok::Punct('[')) => {
                 self.blanks += 1;
                 let b = Term::Blank(format!("b{}", self.blanks));
@@ -404,7 +562,7 @@ pub fn parse_triples(text: &str) -> Result<Vec<(String, String, String)>, String
     let show = |t: Term| match t {
         Term::Iri(i) => i,
         Term::Blank(b) => format!("_:{b}"),
-        Term::Literal(l) => l,
+        Term::Literal { value, .. } => value,
     };
     Ok(p.triples
         .into_iter()
@@ -486,7 +644,7 @@ fn unread_owl_rules(triples: &[(Term, String, Term)], read: &HashSet<Triple>) ->
         Term::Iri(i) if described.contains(i.as_str()) || i.starts_with(OWL) => local_name(i),
         Term::Iri(i) => i.clone(),
         Term::Blank(_) => "an anonymous class".into(),
-        Term::Literal(l) => format!("\"{l}\""),
+        Term::Literal { value, .. } => format!("\"{value}\""),
     };
     let restrictions: Vec<&Term> = triples
         .iter()
@@ -566,6 +724,26 @@ fn unread_owl_rules(triples: &[(Term, String, Term)], read: &HashSet<Triple>) ->
         .collect()
 }
 
+/// Deterministically chooses the best human-readable text among literals:
+/// prefers untagged or `@en` literals, then `@en-*`, then the first literal.
+fn pick_preferred_literal(terms: &[Term]) -> Option<String> {
+    let lits: Vec<(&str, Option<&str>)> = terms
+        .iter()
+        .filter_map(|t| match t {
+            Term::Literal { value, lang, .. } => Some((value.as_str(), lang.as_deref())),
+            _ => None,
+        })
+        .collect();
+    lits.iter()
+        .find(|(_, lang)| lang.is_none() || *lang == Some("en"))
+        .or_else(|| {
+            lits.iter()
+                .find(|(_, lang)| lang.is_some_and(|l| l.starts_with("en-")))
+        })
+        .or_else(|| lits.first())
+        .map(|(v, _)| (*v).to_string())
+}
+
 /// [`schema_from_turtle`] plus one warning per kind of OWL rule it could not read.
 pub fn schema_from_turtle_with_warnings(
     text: &str,
@@ -613,12 +791,7 @@ pub(crate) fn schema_from_triples(
     let text_of = |s: &str| -> Option<String> {
         [format!("{RDFS}comment"), format!("{RDFS}label")]
             .iter()
-            .find_map(|pred| {
-                objects(s, pred).into_iter().find_map(|o| match o {
-                    Term::Literal(v) => Some(v),
-                    _ => None,
-                })
-            })
+            .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
     };
 
     let mut subjects: Vec<String> = Vec::new();
@@ -715,7 +888,7 @@ pub(crate) fn schema_from_triples(
                 .is_some_and(|r| xsd_type(r).is_some() || r == format!("{RDFS}Literal"));
         let local = local_name(s);
         if datatype {
-            let ty = range.as_deref().and_then(xsd_type).unwrap_or("string");
+            let mut ty = range.as_deref().and_then(xsd_type);
             let Some(d) = domain else {
                 debug!(property = %s, "datatype property without rdfs:domain skipped");
                 skipped += 1;
@@ -727,26 +900,32 @@ pub(crate) fn schema_from_triples(
             {
                 // `rdfs:range [ a rdfs:Datatype ; owl:oneOf ("a" "b") ]`: the allowed values.
                 let one_of = format!("{OWL}oneOf");
-                let enum_values = objects(s, &format!("{RDFS}range"))
+                let one_of_items = objects(s, &format!("{RDFS}range"))
                     .into_iter()
                     .filter(|r| matches!(r, Term::Blank(_)))
                     .find_map(|r| {
                         let t = triples.iter().find(|(a, pr, _)| *a == r && *pr == one_of)?;
                         read.insert(t.clone());
-                        Some(
-                            list_items(&triples, &t.2)
-                                .into_iter()
-                                .map(|i| match i {
-                                    Term::Literal(v) | Term::Iri(v) => v,
-                                    Term::Blank(b) => b,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
+                        Some(list_items(&triples, &t.2))
                     });
+                if ty.is_none() {
+                    if let Some(ref items) = one_of_items {
+                        ty = infer_one_of_xsd_type(items);
+                    }
+                }
+                let enum_values = one_of_items.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|i| match i {
+                            Term::Literal { value, .. } | Term::Iri(value) => value,
+                            Term::Blank(b) => b,
+                        })
+                        .collect::<Vec<_>>()
+                });
                 et.properties.insert(
                     to_snake(&local),
                     PropertyDef {
-                        prop_type: ty.to_string(),
+                        prop_type: ty.unwrap_or("string").to_string(),
                         required: false,
                         description: text_of(s),
                         enum_values,
@@ -906,7 +1085,7 @@ fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
         .filter(|(s, ..)| matches!(s, Term::Iri(i) if i == property))
         .filter(|(_, p, _)| UNIT_PREDICATES.contains(&local_name(p).as_str()))
         .find_map(|(.., o)| match o {
-            Term::Literal(v) | Term::Iri(v) => Some(v.clone()),
+            Term::Literal { value, .. } | Term::Iri(value) => Some(value.clone()),
             Term::Blank(_) => None,
         })
 }
@@ -1070,7 +1249,7 @@ fn read_owl_rules(
             continue;
         }
         let count = |o: &Term| match o {
-            Term::Literal(v) => v.trim().parse::<u64>().ok(),
+            Term::Literal { value, .. } => value.trim().parse::<u64>().ok(),
             _ => None,
         };
         let (mut min, mut max, mut class, mut other) = (None, None, None, false);
@@ -1151,6 +1330,130 @@ fn read_owl_rules(
             read.insert(t.clone());
         }
     }
+
+    // Class-level `owl:oneOf` enumerations:
+    // - direct: `C owl:oneOf (:Dry :OffDry :Sweet)`
+    // - blank class expression: `C owl:equivalentClass [ owl:oneOf (...) ]`
+    //   or `C rdfs:subClassOf [ owl:oneOf (...) ]`
+    // Empty `owl:oneOf ()` represents an unsatisfiable class and is intentionally
+    // left unread so `unread_owl_rules` surfaces a warning.
+    let one_of_pred = owl("oneOf");
+    let eq_class_pred = owl("equivalentClass");
+    let rdfs_label = format!("{RDFS}label");
+    let individual_name = |ind_iri: &str| -> String {
+        let labels: Vec<Term> = triples
+            .iter()
+            .filter(|(s, p, _)| matches!(s, Term::Iri(i) if i == ind_iri) && *p == rdfs_label)
+            .map(|(.., o)| o.clone())
+            .collect();
+        pick_preferred_literal(&labels).unwrap_or_else(|| local_name(ind_iri))
+    };
+    let extract_individuals = |head: &Term| -> Option<Vec<String>> {
+        let items = list_items(triples, head);
+        if items.is_empty() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for item in &items {
+            let Term::Iri(ind_iri) = item else {
+                return None;
+            };
+            let n = individual_name(ind_iri);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        (!names.is_empty()).then_some(names)
+    };
+    let apply_class_enum = |et: &mut EntityTypeDef, names: Vec<String>| {
+        let prop = et.properties.entry("name".to_string()).or_insert_with(|| {
+            PropertyDef {
+                prop_type: "string".into(),
+                required: false,
+                description: None,
+                enum_values: None,
+                unit: None,
+            }
+        });
+        match prop.enum_values.as_mut() {
+            Some(existing) => {
+                for n in names {
+                    if !existing.contains(&n) {
+                        existing.push(n);
+                    }
+                }
+            }
+            None => prop.enum_values = Some(names),
+        }
+    };
+
+    for t in triples
+        .iter()
+        .filter(|(s, p, _)| matches!(s, Term::Iri(_)) && *p == one_of_pred)
+    {
+        let Some(c) = iri(&t.0).and_then(|c| class_at(&c, entity_types)) else {
+            continue;
+        };
+        if let Some(names) = extract_individuals(&t.2) {
+            apply_class_enum(&mut entity_types[c], names);
+            read.insert(t.clone());
+        }
+    }
+
+    for link in triples.iter().filter(|(s, p, o)| {
+        matches!(s, Term::Iri(_))
+            && (*p == eq_class_pred || *p == sub_class_of)
+            && matches!(o, Term::Blank(_))
+    }) {
+        let Some(c) = iri(&link.0).and_then(|c| class_at(&c, entity_types)) else {
+            continue;
+        };
+        let b = &link.2;
+        let parts: Vec<&Triple> = triples.iter().filter(|(s, ..)| s == b).collect();
+        let Some(one_of_triple) = parts.iter().find(|(_, p, _)| *p == one_of_pred) else {
+            continue;
+        };
+        // Only consume pure `owl:oneOf` blank class expressions (no extra OWL combinators).
+        let pure = parts.iter().all(|(_, p, o)| {
+            *p == one_of_pred
+                || (*p == rdf_type
+                    && matches!(o, Term::Iri(i) if *i == owl("Class") || *i == format!("{RDFS}Class")))
+        });
+        if !pure {
+            continue;
+        }
+        if let Some(names) = extract_individuals(&one_of_triple.2) {
+            apply_class_enum(&mut entity_types[c], names);
+            read.insert(link.clone());
+            for t in parts {
+                read.insert(t.clone());
+            }
+        }
+    }
+}
+
+/// Infers an XSD-mapped property type when every literal in an `owl:oneOf` datatype
+/// enumeration carries a datatype IRI mapping to the same XSD type.
+fn infer_one_of_xsd_type(items: &[Term]) -> Option<&'static str> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut inferred: Option<&'static str> = None;
+    for item in items {
+        let Term::Literal {
+            datatype: Some(dt), ..
+        } = item
+        else {
+            return None;
+        };
+        let ty = xsd_type(dt)?;
+        match inferred {
+            None => inferred = Some(ty),
+            Some(prev) if prev == ty => {}
+            Some(_) => return None,
+        }
+    }
+    inferred
 }
 
 pub(crate) fn to_snake(s: &str) -> String {
@@ -1189,5 +1492,143 @@ mod tests {
         assert_eq!(r.cardinality.as_deref(), Some("many_to_one"));
         assert_eq!(s.entity_types[1].properties["founded"].prop_type, "date");
         s.validate().unwrap();
+    }
+
+    #[test]
+    fn rdf11_literal_preservation_and_equivalence() {
+        let ttl = r#"@prefix : <http://example.org/lit#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:s :p1 "x"@en , "x"@EN , "x"@fr , "x@en" , "1" , "1"^^xsd:string , "1"^^xsd:integer , "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+"#;
+        let triples = parse_terms(ttl).unwrap();
+        let objs: Vec<&Term> = triples.iter().map(|(_, _, o)| o).collect();
+        assert_eq!(objs.len(), 8);
+        let (x_en, x_en_up, x_fr, x_at_en, one_plain, one_str, one_int_pn, one_int_iri) = (
+            objs[0], objs[1], objs[2], objs[3], objs[4], objs[5], objs[6], objs[7],
+        );
+
+        // RDF 1.1 equivalence rules:
+        assert_eq!(x_en, x_en_up, "language tags are case-insensitive");
+        assert_ne!(x_en, x_fr, "different language tags are distinct");
+        assert_ne!(x_at_en, x_en, "plain literal 'x@en' != 'x'@en");
+        assert_eq!(one_plain, one_str, "plain string == xsd:string");
+        assert_ne!(one_int_pn, one_str, "xsd:integer != xsd:string");
+        assert_ne!(one_int_pn, one_plain, "xsd:integer != plain string");
+        assert_eq!(one_int_pn, one_int_iri, "prefixed and full IRI xsd:integer match");
+
+        // HashSet deduplication obeys the same RDF 1.1 equivalence.
+        let mut set = HashSet::new();
+        for o in &objs {
+            set.insert((*o).clone());
+        }
+        assert_eq!(set.len(), 5);
+
+        // Public `parse_triples` keeps its existing plain-string return shape.
+        let plain = parse_triples(ttl).unwrap();
+        assert_eq!(plain[0].2, "x");
+        assert_eq!(plain[6].2, "1");
+    }
+
+    #[test]
+    fn typed_one_of_infers_xsd_property_type() {
+        let ttl = r#"@prefix : <http://example.org/t#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:Item a owl:Class .
+:rating a owl:DatatypeProperty ;
+  rdfs:domain :Item ;
+  rdfs:range [ a rdfs:Datatype ; owl:oneOf ("1"^^xsd:integer "2"^^xsd:integer "3"^^xsd:integer) ] .
+:weight a owl:DatatypeProperty ;
+  rdfs:domain :Item ;
+  rdfs:range [ a rdfs:Datatype ; owl:oneOf ("1.5"^^xsd:decimal "2.5"^^xsd:decimal) ] .
+:active a owl:DatatypeProperty ;
+  rdfs:domain :Item ;
+  rdfs:range [ a rdfs:Datatype ; owl:oneOf ("true"^^xsd:boolean "false"^^xsd:boolean) ] .
+:mixed a owl:DatatypeProperty ;
+  rdfs:domain :Item ;
+  rdfs:range [ a rdfs:Datatype ; owl:oneOf ("1"^^xsd:integer "two"^^xsd:string) ] .
+"#;
+        let (s, w) = schema_from_turtle_with_warnings(ttl).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let item = &s.entity_types[0];
+        assert_eq!(item.properties["rating"].prop_type, "integer");
+        assert_eq!(
+            item.properties["rating"].enum_values,
+            Some(vec!["1".into(), "2".into(), "3".into()])
+        );
+        assert_eq!(item.properties["weight"].prop_type, "number");
+        assert_eq!(item.properties["active"].prop_type, "boolean");
+        assert_eq!(item.properties["mixed"].prop_type, "string");
+    }
+
+    #[test]
+    fn text_of_prefers_untagged_or_english_literals() {
+        let ttl = r#"@prefix : <http://example.org/lang#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Wine a owl:Class ;
+  rdfs:comment "Vin"@fr , "Wine beverage"@EN , "Wein"@de .
+:Cheese a owl:Class ;
+  rdfs:comment "Fromage"@fr , "Käse"@de .
+:Bread a owl:Class ;
+  rdfs:label "Pain"@fr , "Bread" .
+"#;
+        let s = schema_from_turtle(ttl).unwrap();
+        let by = |n: &str| {
+            s.entity_types
+                .iter()
+                .find(|e| e.name == n)
+                .unwrap()
+                .description
+                .clone()
+        };
+        assert_eq!(by("Wine").as_deref(), Some("Wine beverage"));
+        assert_eq!(by("Cheese").as_deref(), Some("Fromage"));
+        assert_eq!(by("Bread").as_deref(), Some("Bread"));
+    }
+
+    #[test]
+    fn class_level_one_of_and_empty_one_of_warning() {
+        let ttl = r#"@prefix : <http://example.org/wine#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Dry rdfs:label "Sec"@fr , "Dry"@en .
+:WineSugar a owl:Class ;
+  owl:oneOf (:Dry :OffDry :Sweet :Dry) .
+:WineColor a owl:Class ;
+  owl:equivalentClass [ a owl:Class ; owl:oneOf (:Red :White :Rose) ] .
+:WineBody a owl:Class ;
+  rdfs:subClassOf [ a owl:Class ; owl:oneOf (:Light :Medium :Full) ] .
+:Impossible a owl:Class ;
+  owl:oneOf () .
+"#;
+        let (s, w) = schema_from_turtle_with_warnings(ttl).unwrap();
+        let names_of = |c: &str| {
+            s.entity_types
+                .iter()
+                .find(|e| e.name == c)
+                .unwrap()
+                .properties["name"]
+                .enum_values
+                .clone()
+        };
+        assert_eq!(
+            names_of("WineSugar"),
+            Some(vec!["Dry".into(), "OffDry".into(), "Sweet".into()])
+        );
+        assert_eq!(
+            names_of("WineColor"),
+            Some(vec!["Red".into(), "White".into(), "Rose".into()])
+        );
+        assert_eq!(
+            names_of("WineBody"),
+            Some(vec!["Light".into(), "Medium".into(), "Full".into()])
+        );
+        assert_eq!(names_of("Impossible"), None);
+        assert!(
+            w.iter().any(|m| m.contains("owl:oneOf") && m.contains("Impossible")),
+            "empty owl:oneOf () must produce a warning, got {w:?}"
+        );
     }
 }
