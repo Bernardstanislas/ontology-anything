@@ -97,10 +97,12 @@ fn looks_direction_reversed(
         return false;
     };
     let rel = normalize_schema_label(&r.relation_type);
-    let (between, src_first) = if si < ti {
+    let (between, src_first) = if si < ti && si + s_low.len() <= ti {
         (&q_low[si + s_low.len()..ti], true)
-    } else {
+    } else if ti < si && ti + t_low.len() <= si {
         (&q_low[ti + t_low.len()..si], false)
+    } else {
+        return false;
     };
 
     // Passive "X was founded by Y" / "X is owned by Y":
@@ -190,6 +192,9 @@ pub fn apply_verification(
 
     // Map relation_id -> first detected (level, ConflictKind, message).
     let mut rel_issues: HashMap<String, (VerificationLevel, ConflictKind, String)> = HashMap::new();
+    // Map entity_id -> first detected (level, ConflictKind, code, message).
+    let mut ent_issues: HashMap<String, (VerificationLevel, ConflictKind, String, String)> =
+        HashMap::new();
 
     for r in &ir.relations {
         let quote = quote_for_relation(r);
@@ -198,14 +203,9 @@ pub fn apply_verification(
 
         // L1: Citation match
         if level >= VerificationLevel::L1 {
-            let cited_ok = match quote {
-                Some(q) => {
-                    !source.is_empty()
-                        && (source_low.contains(&q.to_lowercase())
-                            || r.provenance.iter().any(|p| p.verified == Some(true)))
-                }
-                None => r.provenance.iter().any(|p| p.verified == Some(true)),
-            };
+            let cited_ok = r.provenance.iter().any(|p| p.verified == Some(true))
+                || quote
+                    .is_some_and(|q| !source.is_empty() && source_low.contains(&q.to_lowercase()));
             if !cited_ok {
                 rel_issues.entry(r.id.clone()).or_insert((
                     VerificationLevel::L1,
@@ -306,7 +306,8 @@ pub fn apply_verification(
     // L4: Logical & schema verification
     if level >= VerificationLevel::L4 {
         let effective_schema = schema.unwrap_or(&ir.schema);
-        let violations = validate_graph(effective_schema, SchemaMode::Strict, &ir.entities, &ir.relations);
+        let violations =
+            validate_graph(effective_schema, SchemaMode::Strict, &ir.entities, &ir.relations);
         for v in violations {
             if v.item_kind == "relation" {
                 rel_issues.entry(v.item_id.clone()).or_insert((
@@ -314,15 +315,130 @@ pub fn apply_verification(
                     ConflictKind::LogicalViolation,
                     format!("{}: {}", v.code, v.message),
                 ));
+            } else if v.item_kind == "entity" {
+                ent_issues.entry(v.item_id.clone()).or_insert((
+                    VerificationLevel::L4,
+                    ConflictKind::LogicalViolation,
+                    v.code.clone(),
+                    format!("{}: {}", v.code, v.message),
+                ));
             }
         }
     }
 
-    if rel_issues.is_empty() {
+    if ent_issues.is_empty() && rel_issues.is_empty() {
         return report;
     }
 
-    // Enforce policy (`warn`, `hold`, `reject`).
+    // Enforce policy on entity violations (`warn`, `hold`, `reject`).
+    let mut removed_entity_ids: HashSet<String> = HashSet::new();
+    let mut removed_entity_info: HashMap<String, (String, String)> = HashMap::new();
+    if !ent_issues.is_empty() {
+        let mut kept_entities = Vec::with_capacity(ir.entities.len());
+        for e in std::mem::take(&mut ir.entities) {
+            if let Some((lvl, kind, code, msg)) = ent_issues.get(&e.id) {
+                let finding = VerificationFinding {
+                    item_kind: "entity".into(),
+                    item_id: e.id.clone(),
+                    fact_type: e.entity_type.clone(),
+                    level: *lvl,
+                    conflict_kind: *kind,
+                    policy_applied: policy,
+                    message: msg.clone(),
+                };
+                report.findings.push(finding);
+                match policy {
+                    VerificationPolicy::Warn => {
+                        report.warned += 1;
+                        ir.meta.warnings.push(format!(
+                            "[{}][{}][warn] {}",
+                            lvl.as_str(),
+                            kind.as_str(),
+                            msg
+                        ));
+                        kept_entities.push(e);
+                    }
+                    VerificationPolicy::Hold => {
+                        report.held += 1;
+                        let name = e.display_name().unwrap_or_else(|| e.id.clone());
+                        removed_entity_ids.insert(e.id.clone());
+                        removed_entity_info
+                            .insert(e.id.clone(), (e.entity_type.clone(), name.clone()));
+                        let reason = match code.as_str() {
+                            "DISJOINT_TYPE_CONFLICT" => HeldReason::TypeConflict,
+                            "CONSTRAINT_UNIQUE" => HeldReason::Conflict,
+                            _ => HeldReason::SchemaViolation,
+                        };
+                        ir.held.push(HeldFact {
+                            kind: "entity".into(),
+                            fact_type: e.entity_type.clone(),
+                            name,
+                            reason,
+                            confidence: e.confidence,
+                            provenance: e.provenance.first().cloned(),
+                            detail: Some(json!({
+                                "level": lvl.as_str(),
+                                "conflict_kind": kind.as_str(),
+                                "policy": policy.as_str(),
+                                "code": code,
+                                "message": msg,
+                            })),
+                            ends: HeldEnds::default(),
+                        });
+                    }
+                    VerificationPolicy::Reject => {
+                        report.rejected += 1;
+                        let name = e.display_name().unwrap_or_else(|| e.id.clone());
+                        removed_entity_ids.insert(e.id.clone());
+                        removed_entity_info.insert(e.id.clone(), (e.entity_type.clone(), name));
+                        ir.meta.warnings.push(format!(
+                            "[{}][{}][reject] {}",
+                            lvl.as_str(),
+                            kind.as_str(),
+                            msg
+                        ));
+                    }
+                }
+            } else {
+                kept_entities.push(e);
+            }
+        }
+        ir.entities = kept_entities;
+    }
+
+    // Any relation referencing a removed entity becomes a dangling edge and must be
+    // held or rejected together with the entity so no output format emits broken edges.
+    if !removed_entity_ids.is_empty() {
+        let kept_map: HashMap<&str, &Entity> =
+            ir.entities.iter().map(|e| (e.id.as_str(), e)).collect();
+        let display_for = |id: &str| -> String {
+            if let Some(e) = kept_map.get(id) {
+                e.display_name().unwrap_or_else(|| id.to_string())
+            } else if let Some((_, name)) = removed_entity_info.get(id) {
+                name.clone()
+            } else {
+                id.to_string()
+            }
+        };
+        for r in &ir.relations {
+            if removed_entity_ids.contains(&r.source_id)
+                || removed_entity_ids.contains(&r.target_id)
+            {
+                let src_name = display_for(&r.source_id);
+                let dst_name = display_for(&r.target_id);
+                rel_issues.entry(r.id.clone()).or_insert((
+                    VerificationLevel::L4,
+                    ConflictKind::LogicalViolation,
+                    format!(
+                        "DANGLING_EDGE: relation '{}' ({} -> {}) references a removed entity",
+                        r.id, src_name, dst_name
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Enforce policy on relation violations (`warn`, `hold`, `reject`).
     let mut kept_relations = Vec::with_capacity(ir.relations.len());
     for r in std::mem::take(&mut ir.relations) {
         if let Some((lvl, kind, msg)) = rel_issues.get(&r.id) {
@@ -349,7 +465,17 @@ pub fn apply_verification(
                 }
                 VerificationPolicy::Hold => {
                     report.held += 1;
-                    let ends = HeldEnds::of(&r, &ir.entities);
+                    let mut ends = HeldEnds::of(&r, &ir.entities);
+                    if let Some((ty, name)) = removed_entity_info.get(&r.source_id) {
+                        ends.source_id = None;
+                        ends.source_type = Some(ty.clone());
+                        ends.source_name = Some(name.clone());
+                    }
+                    if let Some((ty, name)) = removed_entity_info.get(&r.target_id) {
+                        ends.target_id = None;
+                        ends.target_type = Some(ty.clone());
+                        ends.target_name = Some(name.clone());
+                    }
                     let reason = match kind {
                         ConflictKind::VerificationFailure => HeldReason::EvidenceNotFound,
                         ConflictKind::Negation
