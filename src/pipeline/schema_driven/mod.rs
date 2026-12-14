@@ -283,6 +283,9 @@ pub fn render_schema_guide(schema: &OntologySchema, mode: SchemaMode) -> String 
     }
     for rt in &schema.relation_types {
         g.push_str(&format!("- {} ({} -> {})", rt.name, rt.source, rt.target));
+        if let Some(ref parent) = rt.subclass_of {
+            g.push_str(&format!(" (sub-relation of {parent})"));
+        }
         if let Some(card) = schema.cardinality_of(&rt.name) {
             g.push_str(&format!(" [{}]", card.as_str()));
         }
@@ -2421,10 +2424,11 @@ impl<'a> Run<'a> {
             else {
                 continue;
             };
-            if let Some(def) = self.idx.relation_type(&r.relation_type) {
+            if self.idx.relation_type(&r.relation_type).is_some() {
                 let fits = |s: &str, t: &str| {
-                    (def.source == "*" || self.idx.schema.is_a(s, &def.source))
-                        && (def.target == "*" || self.idx.schema.is_a(t, &def.target))
+                    self.idx
+                        .schema
+                        .relation_endpoints_match(&r.relation_type, s, t)
                 };
                 if !fits(st, dt) {
                     if fits(dt, st) {
@@ -2447,7 +2451,7 @@ impl<'a> Run<'a> {
             kept.push(r);
         }
 
-        // Irreflexive relations never loop.
+        // Irreflexive relations never loop (including sub-relations).
         let irreflexive: HashSet<&str> = self
             .idx
             .schema
@@ -2458,48 +2462,67 @@ impl<'a> Run<'a> {
             .collect();
         let mut dropped: Vec<Relation> = Vec::new();
         kept.retain(|r| {
-            let lp = r.source_id == r.target_id && irreflexive.contains(r.relation_type.as_str());
+            let lp = r.source_id == r.target_id
+                && irreflexive
+                    .iter()
+                    .any(|&ty| self.idx.schema.is_sub_relation(&r.relation_type, ty));
             if lp {
                 dropped.push(r.clone());
             }
             !lp
         });
 
-        // Cardinality: a relation that has ended (`valid_until`) takes no slot. When two
-        // current relations compete for a single slot (two CEOs of one company), the source
-        // contradicts itself: both are held as `conflict` with their quotes.
+        // Cardinality: aggregate slots across `relation_ancestors()` so sibling
+        // sub-relations (e.g. HAS_MOTHER and HAS_FATHER under functional HAS_PARENT)
+        // compete for the same slot. Two relations conflict only when their opposite
+        // ends differ and their validity intervals overlap.
         let card_of = |r: &Relation| self.idx.schema.cardinality_of(&r.relation_type);
-        let ended = |r: &Relation| {
-            r.properties
-                .get("valid_until")
-                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        };
         let mut slots: HashMap<(String, bool, String), Vec<usize>> = HashMap::new();
         for (i, r) in kept.iter().enumerate() {
-            let Some(card) = card_of(r) else { continue };
-            if ended(r) {
-                continue;
-            }
-            if card.single_target() {
-                slots
-                    .entry((r.relation_type.clone(), true, r.source_id.clone()))
-                    .or_default()
-                    .push(i);
-            }
-            if card.single_source() {
-                slots
-                    .entry((r.relation_type.clone(), false, r.target_id.clone()))
-                    .or_default()
-                    .push(i);
+            for anc in self.idx.schema.relation_ancestors(&r.relation_type) {
+                let Some(card) = self.idx.schema.cardinality_of(anc) else {
+                    continue;
+                };
+                if card.single_target() {
+                    slots
+                        .entry((anc.to_string(), true, r.source_id.clone()))
+                        .or_default()
+                        .push(i);
+                }
+                if card.single_source() {
+                    slots
+                        .entry((anc.to_string(), false, r.target_id.clone()))
+                        .or_default()
+                        .push(i);
+                }
             }
         }
         let mut conflicted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for members in slots.values().filter(|m| m.len() > 1) {
-            for &i in members {
-                let e = conflicted.entry(i).or_default();
-                for &j in members {
-                    if !e.contains(&j) {
-                        e.push(j);
+        for ((_, is_source, _), members) in slots.iter().filter(|(_, m)| m.len() > 1) {
+            for a_pos in 0..members.len() {
+                for b_pos in (a_pos + 1)..members.len() {
+                    let i = members[a_pos];
+                    let j = members[b_pos];
+                    let diff_other = if *is_source {
+                        kept[i].target_id != kept[j].target_id
+                    } else {
+                        kept[i].source_id != kept[j].source_id
+                    };
+                    if diff_other
+                        && crate::serializer::auto_ontology_mcp::relations_temporally_conflict(
+                            &kept[i].properties,
+                            &kept[j].properties,
+                        )
+                    {
+                        for (x, y) in [(i, j), (j, i)] {
+                            let e = conflicted.entry(x).or_default();
+                            if !e.contains(&x) {
+                                e.push(x);
+                            }
+                            if !e.contains(&y) {
+                                e.push(y);
+                            }
+                        }
                     }
                 }
             }
@@ -2527,14 +2550,13 @@ impl<'a> Run<'a> {
             info!(file = %ctx.filename, relations = conflicted.len(), "relations break their cardinality with each other; held as conflict");
         }
 
-        // `relation_count.max`: keep the best edges up to the limit.
+        // `relation_count.max`: keep the best edges up to the limit (including sub-relations
+        // and optional qualified `class` filter).
         let mut order: Vec<usize> = (0..kept.len())
             .filter(|i| !conflicted.contains_key(i))
             .collect();
         order.sort_by(|&a, &b| rank(&kept[b]).cmp(&rank(&kept[a])).then(a.cmp(&b)));
-        let mut out_count: HashMap<(String, String), u64> = HashMap::new();
-        let mut in_count: HashMap<(String, String), u64> = HashMap::new();
-        let maxes: Vec<(String, String, bool, u64)> = self
+        let maxes: Vec<(String, String, bool, u64, Option<String>)> = self
             .idx
             .schema
             .constraints
@@ -2546,21 +2568,27 @@ impl<'a> Run<'a> {
                     c.params.get("relation")?.as_str()?.to_string(),
                     c.params.get("direction").and_then(Value::as_str) == Some("in"),
                     c.params.get("max")?.as_u64()?,
+                    c.params
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 ))
             })
             .collect();
+        let mut counts: HashMap<(usize, String), u64> = HashMap::new();
         let mut keep = vec![false; kept.len()];
         for i in order {
             let r = &kept[i];
+            let mut matched_constraints: Vec<(usize, String)> = Vec::new();
             let mut ok = true;
-            for (ety, rel, incoming, max) in &maxes {
-                if *rel != r.relation_type {
+            for (ci, (ety, rel, incoming, max, class_filter)) in maxes.iter().enumerate() {
+                if !self.idx.schema.is_sub_relation(&r.relation_type, rel) {
                     continue;
                 }
-                let end = if *incoming {
-                    &r.target_id
+                let (end, other) = if *incoming {
+                    (&r.target_id, &r.source_id)
                 } else {
-                    &r.source_id
+                    (&r.source_id, &r.target_id)
                 };
                 if !type_of
                     .get(end)
@@ -2568,21 +2596,26 @@ impl<'a> Run<'a> {
                 {
                     continue;
                 }
-                let map = if *incoming { &in_count } else { &out_count };
-                if map.get(&(rel.clone(), end.clone())).copied().unwrap_or(0) >= *max {
+                if let Some(req_class) = class_filter {
+                    if !type_of
+                        .get(other)
+                        .is_some_and(|ot| self.idx.schema.is_a(ot, req_class))
+                    {
+                        continue;
+                    }
+                }
+                if counts.get(&(ci, end.clone())).copied().unwrap_or(0) >= *max {
                     ok = false;
                 }
+                matched_constraints.push((ci, end.clone()));
             }
             if !ok {
                 continue;
             }
             keep[i] = true;
-            *out_count
-                .entry((r.relation_type.clone(), r.source_id.clone()))
-                .or_default() += 1;
-            *in_count
-                .entry((r.relation_type.clone(), r.target_id.clone()))
-                .or_default() += 1;
+            for key in matched_constraints {
+                *counts.entry(key).or_default() += 1;
+            }
         }
         let mut final_rels = Vec::with_capacity(kept.len());
         for (i, (r, k)) in kept.into_iter().zip(keep).enumerate() {
@@ -3737,6 +3770,176 @@ mod tests {
         assert!(
             guide.contains("- Employee (subtype of Agent) (disjoint with: Organization, Bot)"),
             "missing subclass_of / disjoint_with on Employee:\n{guide}"
+        );
+    }
+
+    #[test]
+    fn render_schema_guide_includes_relation_subclass_of() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}, {"name": "Manager", "subclass_of": "Person"}],
+            "relation_types": [
+                {"name": "REPORTS_TO", "source": "Person", "target": "Manager"},
+                {"name": "DIRECTLY_REPORTS_TO", "source": "*", "target": "*", "subclass_of": "REPORTS_TO"}
+            ]
+        }))
+        .unwrap();
+        let guide = render_schema_guide(&s, SchemaMode::Strict);
+        assert!(
+            guide.contains("- DIRECTLY_REPORTS_TO (* -> *) (sub-relation of REPORTS_TO)"),
+            "missing sub-relation notation:\n{guide}"
+        );
+    }
+
+    #[test]
+    fn enforce_relations_handles_subrelation_endpoints_sibling_cardinality_and_temporal_overlap() {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person"},
+                {"name": "Manager", "subclass_of": "Person"},
+                {"name": "Company"}
+            ],
+            "relation_types": [
+                {"name": "REPORTS_TO", "source": "Person", "target": "Manager"},
+                {"name": "DIRECTLY_REPORTS_TO", "source": "*", "target": "*", "subclass_of": "REPORTS_TO"},
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "cardinality": "functional"},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_FATHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "CEO_OF", "source": "Person", "target": "Company", "cardinality": "one_to_one"}
+            ],
+            "constraints": [
+                {"kind": "irreflexive", "target": "REPORTS_TO"},
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "REPORTS_TO", "max": 1, "class": "Manager"}}
+            ]
+        }))
+        .unwrap();
+        schema.validate().unwrap();
+
+        let mk_ent = |id: &str, ty: &str, name: &str| -> Entity {
+            serde_json::from_value(json!({"id": id, "type": ty, "properties": {"name": name}}))
+                .unwrap()
+        };
+        let mk_rel = |id: &str, ty: &str, s: &str, t: &str, props: Value| -> Relation {
+            serde_json::from_value(json!({
+                "id": id,
+                "type": ty,
+                "source_id": s,
+                "target_id": t,
+                "properties": props
+            }))
+            .unwrap()
+        };
+
+        let ctx = PipelineContext {
+            provider: Arc::new(crate::provider::offline::OfflineProvider),
+            ai_semaphore: Arc::new(Semaphore::new(1)),
+            metrics: Arc::new(crate::metrics::EngineMetrics::default()),
+            filename: "test.txt".to_string(),
+        };
+
+        let mut run = Run {
+            idx: SchemaIndex::new(&schema),
+            mode: SchemaMode::Strict,
+            entities: vec![
+                mk_ent("p1", "Person", "Alice"),
+                mk_ent("p2", "Person", "Bob"),
+                mk_ent("p3", "Person", "Carol"),
+                mk_ent("m1", "Manager", "Mgr1"),
+                mk_ent("m2", "Manager", "Mgr2"),
+                mk_ent("c1", "Company", "Acme"),
+                mk_ent("c2", "Company", "Beta"),
+            ],
+            relations: vec![
+                // Sub-relation violating ancestor target (Company is not Manager) -> held as TypeConflict
+                mk_rel("r_bad_end", "DIRECTLY_REPORTS_TO", "p1", "c1", json!({})),
+                // Sub-relation violating irreflexive on REPORTS_TO -> dropped/held
+                mk_rel("r_loop", "DIRECTLY_REPORTS_TO", "m1", "m1", json!({})),
+                // Two valid REPORTS_TO / DIRECTLY_REPORTS_TO edges from p1 -> relation_count.max=1 keeps only 1
+                mk_rel("r_rep1", "DIRECTLY_REPORTS_TO", "p1", "m1", json!({})),
+                mk_rel("r_rep2", "REPORTS_TO", "p1", "m2", json!({})),
+                // Sibling sub-relations HAS_MOTHER & HAS_FATHER under functional HAS_PARENT -> both held as Conflict
+                mk_rel("r_mom", "HAS_MOTHER", "p1", "p2", json!({})),
+                mk_rel("r_dad", "HAS_FATHER", "p1", "p3", json!({})),
+                // Overlapping temporal intervals on CEO_OF c1 -> both held as Conflict
+                mk_rel(
+                    "r_ceo1",
+                    "CEO_OF",
+                    "p1",
+                    "c1",
+                    json!({"valid_from": "2024/1/1", "valid_until": "2024.6.30"}),
+                ),
+                mk_rel(
+                    "r_ceo2",
+                    "CEO_OF",
+                    "p2",
+                    "c1",
+                    json!({"valid_from": "２０２４／３／１", "valid_until": "2024-09-01"}),
+                ),
+                // Non-overlapping temporal intervals on CEO_OF c2 -> both kept
+                mk_rel(
+                    "r_ceo3",
+                    "CEO_OF",
+                    "p1",
+                    "c2",
+                    json!({"valid_from": "2022-01-01", "valid_until": "2023-12-31"}),
+                ),
+                mk_rel(
+                    "r_ceo4",
+                    "CEO_OF",
+                    "p3",
+                    "c2",
+                    json!({"valid_from": "2024-01-01"}),
+                ),
+            ],
+            held: Vec::new(),
+            ext: ProposedExtensions::default(),
+            discovered_entities: BTreeMap::new(),
+            discovered_relations: BTreeMap::new(),
+            next_id: 100,
+        };
+
+        run.enforce_relations(&ctx);
+
+        let kept_ids: Vec<&str> = run.relations.iter().map(|r| r.id.as_str()).collect();
+        // Kept: one of r_rep1/r_rep2, plus both non-overlapping CEO_OF c2 edges.
+        assert!(kept_ids.contains(&"r_ceo3"), "kept: {kept_ids:?}");
+        assert!(kept_ids.contains(&"r_ceo4"), "kept: {kept_ids:?}");
+        assert_eq!(
+            kept_ids
+                .iter()
+                .filter(|&&id| id == "r_rep1" || id == "r_rep2")
+                .count(),
+            1,
+            "relation_count.max=1 should keep exactly one report edge: {kept_ids:?}"
+        );
+        assert!(!kept_ids.contains(&"r_bad_end"));
+        assert!(!kept_ids.contains(&"r_loop"));
+        assert!(!kept_ids.contains(&"r_mom"));
+        assert!(!kept_ids.contains(&"r_dad"));
+        assert!(!kept_ids.contains(&"r_ceo1"));
+        assert!(!kept_ids.contains(&"r_ceo2"));
+
+        // Held assertions: TypeConflict for r_bad_end, Conflict for HAS_MOTHER/HAS_FATHER and overlapping CEO_OF.
+        assert!(run
+            .held
+            .iter()
+            .any(|h| h.fact_type == "DIRECTLY_REPORTS_TO" && h.reason == HeldReason::TypeConflict));
+        assert!(run
+            .held
+            .iter()
+            .any(|h| h.fact_type == "HAS_MOTHER" && h.reason == HeldReason::Conflict));
+        assert!(run
+            .held
+            .iter()
+            .any(|h| h.fact_type == "HAS_FATHER" && h.reason == HeldReason::Conflict));
+        assert_eq!(
+            run.held
+                .iter()
+                .filter(|h| h.fact_type == "CEO_OF" && h.reason == HeldReason::Conflict)
+                .count(),
+            2
         );
     }
 }

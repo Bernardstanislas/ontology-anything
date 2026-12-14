@@ -82,8 +82,14 @@ fn schema_relation<'a>(
         .iter()
         .find(|r| {
             r.name.eq_ignore_ascii_case(ty)
-                && endpoint_matches(schema, src, &r.source)
-                && endpoint_matches(schema, dst, &r.target)
+                && schema
+                    .relation_source_types(&r.name)
+                    .into_iter()
+                    .all(|req| endpoint_matches(schema, src, req))
+                && schema
+                    .relation_target_types(&r.name)
+                    .into_iter()
+                    .all(|req| endpoint_matches(schema, dst, req))
         })
         .map(|r| r.name.as_str())
 }
@@ -613,6 +619,49 @@ mod tests {
                 && h.fact_type == "Employee"
                 && h.name == "BadScore"
                 && h.reason == HeldReason::SchemaViolation
+        }));
+    }
+
+    #[test]
+    fn strict_prebuilt_enforces_subrelation_ancestor_endpoints() {
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person", "properties": {"name": {"type": "string", "required": true}}},
+                {"name": "Manager", "subclass_of": "Person"},
+                {"name": "Company", "properties": {"name": {"type": "string", "required": true}}}
+            ],
+            "relation_types": [
+                {"name": "REPORTS_TO", "source": "Person", "target": "Manager"},
+                {"name": "DIRECTLY_REPORTS_TO", "source": "*", "target": "*", "subclass_of": "REPORTS_TO"}
+            ]
+        }))
+        .unwrap();
+        let prebuilt = Prebuilt {
+            entities: vec![
+                ent("p1", "Person", json!({"name": "Alice"}), "row 1"),
+                ent("m1", "Manager", json!({"name": "Bob"}), "row 2"),
+                ent("c1", "Company", json!({"name": "Acme"}), "row 3"),
+            ],
+            relations: vec![
+                rel("r1", "DIRECTLY_REPORTS_TO", "p1", "m1", json!({}), "rel 1"),
+                rel("r2", "DIRECTLY_REPORTS_TO", "p1", "c1", json!({}), "rel 2"),
+            ],
+        };
+        let opts = ExtractionOptions {
+            schema_mode: SchemaMode::Strict,
+            ..Default::default()
+        };
+        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+
+        assert_eq!(
+            ir.relations.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r1"]
+        );
+        assert!(ir.held.iter().any(|h| {
+            h.kind == "relation"
+                && h.fact_type == "DIRECTLY_REPORTS_TO"
+                && h.reason == HeldReason::TypeConflict
+                && h.ends.target_type.as_deref() == Some("Company")
         }));
     }
 }

@@ -5,7 +5,7 @@
 //! auto-ontology-mcp (`tests/fixtures/aom/`); bump [`CONTRACT_VERSION`] when the
 //! shape changes.
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
@@ -94,6 +94,104 @@ pub(crate) fn normalize_temporal(value: &Value) -> Option<String> {
         Value::String(raw) => normalize_temporal_str(raw),
         _ => None,
     }
+}
+
+fn month_last_day(year: i32, month: u32) -> u32 {
+    if month == 12 {
+        return 31;
+    }
+    NaiveDate::from_ymd_opt(year, month + 1, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(31)
+}
+
+/// Normalizes a temporal value to an inclusive start date (`YYYY-MM-DD`).
+/// `YYYY` -> `YYYY-01-01`, `YYYY-MM` -> `YYYY-MM-01`, timestamps -> date prefix.
+pub(crate) fn temporal_start_bound(value: &Value) -> Option<String> {
+    let norm = normalize_temporal(value)?;
+    if norm.len() == 4 {
+        Some(format!("{norm}-01-01"))
+    } else if norm.len() == 7 {
+        Some(format!("{norm}-01"))
+    } else if norm.len() >= 10 {
+        Some(norm[..10].to_string())
+    } else {
+        None
+    }
+}
+
+/// Normalizes a temporal value to an end date (`YYYY-MM-DD`).
+/// `YYYY` -> `YYYY-12-31`, `YYYY-MM` -> `YYYY-MM-<last_day>`, timestamps -> date prefix.
+pub(crate) fn temporal_end_bound(value: &Value) -> Option<String> {
+    let norm = normalize_temporal(value)?;
+    if norm.len() == 4 {
+        Some(format!("{norm}-12-31"))
+    } else if norm.len() == 7 {
+        let year = norm[..4].parse::<i32>().ok()?;
+        let month = norm[5..7].parse::<u32>().ok()?;
+        let last = month_last_day(year, month);
+        Some(format!("{norm}-{last:02}"))
+    } else if norm.len() >= 10 {
+        Some(norm[..10].to_string())
+    } else {
+        None
+    }
+}
+
+fn has_nonempty_prop(props: &BTreeMap<String, Value>, key: &str) -> bool {
+    props.get(key).is_some_and(|v| {
+        !v.is_null()
+            && v.as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(true)
+    })
+}
+
+/// True when two relations competing for the same cardinality slot have overlapping
+/// validity intervals:
+/// - (a) Neither has `valid_until`: both are active/open-ended -> conflict.
+/// - (b) One has `valid_until` and the other has neither `valid_from` nor `valid_until`:
+///   past fact vs current fact -> non-conflict.
+/// - (c) Otherwise compare normalized start/end bounds (`YYYY`, `YYYY-MM`, fullwidth
+///   digits and `-`/`/`/`.`, single-digit month/day); `valid_until <= valid_from` is
+///   non-overlapping, overlapping intervals conflict.
+pub(crate) fn relations_temporally_conflict(
+    a: &BTreeMap<String, Value>,
+    b: &BTreeMap<String, Value>,
+) -> bool {
+    let a_has_until = has_nonempty_prop(a, "valid_until");
+    let b_has_until = has_nonempty_prop(b, "valid_until");
+    if !a_has_until && !b_has_until {
+        return true;
+    }
+
+    let a_from = a.get("valid_from").and_then(temporal_start_bound);
+    let a_until = a.get("valid_until").and_then(temporal_end_bound);
+    let b_from = b.get("valid_from").and_then(temporal_start_bound);
+    let b_until = b.get("valid_until").and_then(temporal_end_bound);
+
+    if (a_has_until && !b_has_until && b_from.is_none())
+        || (b_has_until && !a_has_until && a_from.is_none())
+    {
+        return false;
+    }
+
+    if (a_has_until && a_until.is_none()) || (b_has_until && b_until.is_none()) {
+        return false;
+    }
+
+    if let (Some(au), Some(bf)) = (a_until.as_deref(), b_from.as_deref()) {
+        if au <= bf {
+            return false;
+        }
+    }
+    if let (Some(bu), Some(af)) = (b_until.as_deref(), a_from.as_deref()) {
+        if bu <= af {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_date_sep(b: u8) -> bool {

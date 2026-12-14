@@ -499,3 +499,49 @@ fn owl_rules_json_ld_emits_disjoint_keys_cardinality_irreflexive_and_one_of() {
         json!(["junior", "senior"])
     );
 }
+
+#[test]
+fn owl_rules_turtle_emits_disjoint_keys_cardinality_irreflexive_and_one_of() {
+    let out = run(OWL_RULES, "hybrid", &["-f", "turtle"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ttl = String::from_utf8(out.stdout).expect("utf-8 turtle");
+    let triples =
+        ontology_engine::schema::turtle::parse_triples(&ttl).expect("valid Turtle output");
+    let has = |s: &str, p: &str, o: Option<&str>| {
+        triples
+            .iter()
+            .any(|(ts, tp, to)| ts == s && tp == p && o.is_none_or(|want| to == want))
+    };
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let owl = "http://www.w3.org/2002/07/owl#";
+    assert!(has(
+        "urn:ontology-anything:vocab:Employee",
+        &format!("{owl}disjointWith"),
+        Some("urn:ontology-anything:vocab:Team")
+    ));
+    assert!(has(
+        "urn:ontology-anything:vocab:Employee",
+        &format!("{owl}hasKey"),
+        None
+    ));
+    assert!(has(
+        "urn:ontology-anything:vocab:badge",
+        rdf_type,
+        Some(&format!("{owl}FunctionalProperty"))
+    ));
+    assert!(has(
+        "urn:ontology-anything:vocab:badge",
+        rdf_type,
+        Some(&format!("{owl}InverseFunctionalProperty"))
+    ));
+    assert!(has(
+        "urn:ontology-anything:vocab:mentors",
+        rdf_type,
+        Some(&format!("{owl}IrreflexiveProperty"))
+    ));
+    assert!(ttl.contains("owl:oneOf ( \"junior\" \"senior\" )"), "{ttl}");
+}

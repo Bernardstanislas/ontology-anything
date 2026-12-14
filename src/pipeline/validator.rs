@@ -7,6 +7,7 @@ use crate::schema::{
     Cardinality, ConstraintKind, EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef,
     SchemaConstraint, SchemaMode,
 };
+use crate::serializer::auto_ontology_mcp::relations_temporally_conflict;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationViolation {
@@ -93,34 +94,39 @@ pub fn validate_graph(
             continue;
         };
 
-        if let Some(def) = relation_defs.get(rel.relation_type.as_str()) {
-            if def.source != "*" && !schema.is_a(st, &def.source) {
-                violations.push(violation(
-                    "relation",
-                    &rel.id,
-                    "INVALID_RELATION_SOURCE",
-                    format!(
-                        "relation '{}' of type '{}' expects source type '{}' but got '{}'",
-                        rel.id, rel.relation_type, def.source, st
-                    ),
-                ));
+        if relation_defs.contains_key(rel.relation_type.as_str()) {
+            for req in schema.relation_source_types(&rel.relation_type) {
+                if !schema.is_a(st, req) {
+                    violations.push(violation(
+                        "relation",
+                        &rel.id,
+                        "INVALID_RELATION_SOURCE",
+                        format!(
+                            "relation '{}' of type '{}' expects source type '{}' but got '{}'",
+                            rel.id, rel.relation_type, req, st
+                        ),
+                    ));
+                }
             }
-            if def.target != "*" && !schema.is_a(dt, &def.target) {
-                violations.push(violation(
-                    "relation",
-                    &rel.id,
-                    "INVALID_RELATION_TARGET",
-                    format!(
-                        "relation '{}' of type '{}' expects target type '{}' but got '{}'",
-                        rel.id, rel.relation_type, def.target, dt
-                    ),
-                ));
+            for req in schema.relation_target_types(&rel.relation_type) {
+                if !schema.is_a(dt, req) {
+                    violations.push(violation(
+                        "relation",
+                        &rel.id,
+                        "INVALID_RELATION_TARGET",
+                        format!(
+                            "relation '{}' of type '{}' expects target type '{}' but got '{}'",
+                            rel.id, rel.relation_type, req, dt
+                        ),
+                    ));
+                }
             }
+            let rel_props = schema.relation_properties(&rel.relation_type);
             check_properties(
                 "relation",
                 &rel.id,
                 &rel.relation_type,
-                &def.properties,
+                &rel_props,
                 &rel.properties,
                 &mut violations,
             );
@@ -409,18 +415,10 @@ fn check_cardinality(
     out: &mut Vec<ValidationViolation>,
 ) {
     let mut cards: HashMap<&str, Option<Cardinality>> = HashMap::new();
-    // (relation type, source) -> distinct targets; (relation type, target) -> distinct sources
+    // (relation type, source) -> relations; (relation type, target) -> relations
     let mut by_source: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
     let mut by_target: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
-    let ended = |r: &Relation| {
-        r.properties
-            .get("valid_until")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-    };
     for rel in relations {
-        if ended(rel) {
-            continue;
-        }
         for anc in schema.relation_ancestors(&rel.relation_type) {
             let card = *cards
                 .entry(anc)
@@ -444,29 +442,33 @@ fn check_cardinality(
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by(|a, b| a.0.cmp(&b.0));
         for ((rt, end), rels) in groups {
-            let distinct = |r: &&Relation| {
+            fn distinct<'a>(r: &'a Relation, side: &str) -> &'a str {
                 if side == "source" {
-                    r.target_id.clone()
+                    r.target_id.as_str()
                 } else {
-                    r.source_id.clone()
+                    r.source_id.as_str()
                 }
-            };
-            let mut others: Vec<String> = rels.iter().map(distinct).collect();
-            others.sort();
-            others.dedup();
-            if others.len() <= 1 {
-                continue;
             }
-            for rel in rels.iter().skip(1) {
-                out.push(violation(
-                    "relation",
-                    &rel.id,
-                    "CARDINALITY_VIOLATION",
-                    format!(
-                        "relation type '{rt}' allows one edge per {side} but {side} '{end}' has {}",
-                        others.len()
-                    ),
-                ));
+            for (idx, rel) in rels.iter().enumerate().skip(1) {
+                let d_cur = distinct(rel, side);
+                let conflicts = rels[..idx].iter().any(|prev| {
+                    distinct(prev, side) != d_cur
+                        && relations_temporally_conflict(&prev.properties, &rel.properties)
+                });
+                if conflicts {
+                    let mut others: Vec<&str> = rels.iter().map(|r| distinct(r, side)).collect();
+                    others.sort();
+                    others.dedup();
+                    out.push(violation(
+                        "relation",
+                        &rel.id,
+                        "CARDINALITY_VIOLATION",
+                        format!(
+                            "relation type '{rt}' allows one edge per {side} but {side} '{end}' has {}",
+                            others.len()
+                        ),
+                    ));
+                }
             }
         }
     };
@@ -489,7 +491,7 @@ fn items_of<'a>(
     v.extend(
         relations
             .iter()
-            .filter(|r| r.relation_type == ty)
+            .filter(|r| schema.is_sub_relation(&r.relation_type, ty))
             .map(|r| ("relation", r.id.as_str(), &r.properties)),
     );
     v
@@ -1136,5 +1138,164 @@ mod tests {
             !v.iter().any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p1"),
             "p1 should satisfy relation_count via sub-relation to Manager: {v:#?}"
         );
+    }
+
+    #[test]
+    fn subrelation_inherits_ancestor_endpoints_and_parent_constraints() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person"},
+                {"name": "Manager", "subclass_of": "Person"},
+                {"name": "Company"}
+            ],
+            "relation_types": [
+                {
+                    "name": "REPORTS_TO",
+                    "source": "Person",
+                    "target": "Manager",
+                    "properties": {
+                        "ref_id": {"type": "string"},
+                        "level": {"type": "string"},
+                        "weight": {"type": "number"},
+                        "code": {"type": "string"},
+                        "note": {"type": "string", "required": true}
+                    }
+                },
+                {
+                    "name": "DIRECTLY_REPORTS_TO",
+                    "source": "*",
+                    "target": "*",
+                    "subclass_of": "REPORTS_TO"
+                }
+            ],
+            "constraints": [
+                {"kind": "unique", "target": "REPORTS_TO.ref_id"},
+                {"kind": "required", "target": "REPORTS_TO.code"},
+                {"kind": "enum", "target": "REPORTS_TO.level", "params": {"values": ["direct", "dotted"]}},
+                {"kind": "range", "target": "REPORTS_TO.weight", "params": {"min": 1, "max": 10}},
+                {"kind": "pattern", "target": "REPORTS_TO.code", "params": {"pattern": "^REP-\\d+$"}}
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+
+        let ents = vec![
+            ent("p1", "Person", json!({"name": "Alice"})),
+            ent("m1", "Manager", json!({"name": "Bob"})),
+            ent("c1", "Company", json!({"name": "Acme"})),
+        ];
+        let rels = vec![
+            // Valid sub-relation
+            rel(
+                "r1",
+                "DIRECTLY_REPORTS_TO",
+                "p1",
+                "m1",
+                json!({"ref_id": "R-1", "level": "direct", "weight": 5, "code": "REP-1", "note": "ok"}),
+            ),
+            // Violates ancestor target (Company is not Manager), unique ref_id, enum, range, pattern, required note
+            rel(
+                "r2",
+                "DIRECTLY_REPORTS_TO",
+                "p1",
+                "c1",
+                json!({"ref_id": "r-1", "level": "indirect", "weight": 20, "code": "BAD"}),
+            ),
+            // Violates ancestor source (Company is not Person) and required code constraint
+            rel(
+                "r3",
+                "DIRECTLY_REPORTS_TO",
+                "c1",
+                "m1",
+                json!({"note": "ok"}),
+            ),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
+        assert!(v.iter().any(|x| x.code == "INVALID_RELATION_TARGET" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "INVALID_RELATION_SOURCE" && x.item_id == "r3"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "MISSING_REQUIRED_PROPERTY" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "CONSTRAINT_UNIQUE" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "CONSTRAINT_ENUM" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "CONSTRAINT_RANGE" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "CONSTRAINT_PATTERN" && x.item_id == "r2"), "{v:#?}");
+        assert!(v.iter().any(|x| x.code == "CONSTRAINT_REQUIRED" && x.item_id == "r3"), "{v:#?}");
+    }
+
+    #[test]
+    fn check_cardinality_temporal_overlap_and_non_overlap() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}, {"name": "Company"}],
+            "relation_types": [
+                {"name": "CEO_OF", "source": "Person", "target": "Company", "cardinality": "one_to_one"}
+            ]
+        }))
+        .unwrap();
+        let ents = vec![
+            ent("p1", "Person", json!({"name": "Alice"})),
+            ent("p2", "Person", json!({"name": "Bob"})),
+            ent("c1", "Company", json!({"name": "Acme"})),
+        ];
+
+        // Non-overlapping intervals (including fullwidth, '/', '.', single-digit month/day) -> OK
+        let non_overlap = vec![
+            rel(
+                "r1",
+                "CEO_OF",
+                "p1",
+                "c1",
+                json!({"valid_from": "２０２３／１／１", "valid_until": "２０２４．１．１"}),
+            ),
+            rel(
+                "r2",
+                "CEO_OF",
+                "p2",
+                "c1",
+                json!({"valid_from": "2024/1/1", "valid_until": "2024.12.31"}),
+            ),
+        ];
+        assert!(
+            validate_graph(&s, SchemaMode::Strict, &ents, &non_overlap).is_empty(),
+            "boundary-touching intervals should not conflict"
+        );
+
+        // Overlapping bounded intervals (with fullwidth & slash/dot separators) -> conflict
+        let overlap_bounded = vec![
+            rel(
+                "r1",
+                "CEO_OF",
+                "p1",
+                "c1",
+                json!({"valid_from": "２０２４／１／１", "valid_until": "2024.6.30"}),
+            ),
+            rel(
+                "r2",
+                "CEO_OF",
+                "p2",
+                "c1",
+                json!({"valid_from": "2024/3/1", "valid_until": "2024-09-01"}),
+            ),
+        ];
+        let v1 = validate_graph(&s, SchemaMode::Strict, &ents, &overlap_bounded);
+        assert_eq!(codes(&v1), vec!["CARDINALITY_VIOLATION"], "{v1:#?}");
+
+        // Bounded past interval overlapping an open-ended interval with valid_from -> conflict
+        let overlap_open = vec![
+            rel(
+                "r1",
+                "CEO_OF",
+                "p1",
+                "c1",
+                json!({"valid_from": "2023-01-01", "valid_until": "2024-06-01"}),
+            ),
+            rel(
+                "r2",
+                "CEO_OF",
+                "p2",
+                "c1",
+                json!({"valid_from": "2024-01-01"}),
+            ),
+        ];
+        let v2 = validate_graph(&s, SchemaMode::Strict, &ents, &overlap_open);
+        assert_eq!(codes(&v2), vec!["CARDINALITY_VIOLATION"], "{v2:#?}");
     }
 }
