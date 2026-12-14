@@ -672,6 +672,62 @@ impl OntologySchema {
         out
     }
 
+    /// Non-wildcard `source` types declared on `rel` and all of its `subclass_of` ancestors.
+    pub fn relation_source_types<'a>(&'a self, rel: &'a str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for anc in self.relation_ancestors(rel) {
+            if let Some(rt) = self.relation_types.iter().find(|r| r.name == anc) {
+                if rt.source != "*" && !out.contains(&rt.source.as_str()) {
+                    out.push(rt.source.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// Non-wildcard `target` types declared on `rel` and all of its `subclass_of` ancestors.
+    pub fn relation_target_types<'a>(&'a self, rel: &'a str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for anc in self.relation_ancestors(rel) {
+            if let Some(rt) = self.relation_types.iter().find(|r| r.name == anc) {
+                if rt.target != "*" && !out.contains(&rt.target.as_str()) {
+                    out.push(rt.target.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `source_type` and `target_type` satisfy every non-wildcard `source` and
+    /// `target` restriction declared on `rel` and all of its `subclass_of` ancestors.
+    pub fn relation_endpoints_match(
+        &self,
+        rel: &str,
+        source_type: &str,
+        target_type: &str,
+    ) -> bool {
+        self.relation_source_types(rel)
+            .into_iter()
+            .all(|req| self.is_a(source_type, req))
+            && self
+                .relation_target_types(rel)
+                .into_iter()
+                .all(|req| self.is_a(target_type, req))
+    }
+
+    /// Merged properties of `rel` and its `subclass_of` ancestors (child definitions win).
+    pub fn relation_properties(&self, rel: &str) -> BTreeMap<String, PropertyDef> {
+        let mut props = BTreeMap::new();
+        for anc in self.relation_ancestors(rel) {
+            if let Some(rt) = self.relation_types.iter().find(|r| r.name == anc) {
+                for (k, v) in &rt.properties {
+                    props.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        props
+    }
+
     /// True when `a` and `b` are declared disjoint — directly or via any `subclass_of`
     /// ancestor on either side (symmetric and inherited).
     pub fn are_disjoint(&self, a: &str, b: &str) -> bool {
@@ -689,7 +745,9 @@ impl OntologySchema {
     }
 
     /// Copies each parent's properties and keys into its subtypes (a subtype's own
-    /// definitions win). Relation ends accept subtypes through [`Self::is_a`].
+    /// definitions win), and copies parent relation properties into sub-relations without
+    /// overwriting explicit `source` / `target` declarations. Relation ends accept subtypes
+    /// through [`Self::is_a`].
     pub fn expand_inheritance(&mut self) {
         for i in 0..self.entity_types.len() {
             let mut chain = Vec::new();
@@ -715,6 +773,27 @@ impl OntologySchema {
             }
             if !chain.is_empty() {
                 tracing::debug!(entity_type = %self.entity_types[i].name, parents = ?chain, "inherited properties and keys");
+            }
+        }
+        for i in 0..self.relation_types.len() {
+            let mut chain = Vec::new();
+            let mut cur = self.relation_types[i].subclass_of.clone();
+            while let Some(p) = cur {
+                if chain.contains(&p) || p == self.relation_types[i].name {
+                    break;
+                }
+                let parent = self.relation_types.iter().find(|r| r.name == p).cloned();
+                chain.push(p);
+                cur = parent.as_ref().and_then(|r| r.subclass_of.clone());
+                if let Some(parent) = parent {
+                    let child = &mut self.relation_types[i];
+                    for (k, v) in parent.properties {
+                        child.properties.entry(k).or_insert(v);
+                    }
+                }
+            }
+            if !chain.is_empty() {
+                tracing::debug!(relation_type = %self.relation_types[i].name, parents = ?chain, "inherited relation properties");
             }
         }
     }
@@ -1134,7 +1213,8 @@ impl Cardinality {
             .collect();
         Some(match k.as_str() {
             "one_to_one" | "1:1" | "1_1" | "1..1" => Self::OneToOne,
-            "many_to_one" | "n:1" | "m:1" | "*:1" | "n_1" => Self::ManyToOne,
+            "many_to_one" | "n:1" | "m:1" | "*:1" | "n_1" | "functional" | "single"
+            | "single_valued" => Self::ManyToOne,
             "one_to_many" | "1:n" | "1:m" | "1:*" | "1_n" => Self::OneToMany,
             "many_to_many" | "n:m" | "m:n" | "n:n" | "*:*" | "n_m" => Self::ManyToMany,
             _ => return None,
@@ -1549,5 +1629,90 @@ mod tests {
         }))
         .unwrap();
         ok_out.validate().unwrap();
+    }
+
+    #[test]
+    fn cardinality_parses_functional_aliases() {
+        for alias in ["functional", "Functional", "single", "single_valued", "single-valued", "single valued"] {
+            assert_eq!(
+                Cardinality::parse(alias),
+                Some(Cardinality::ManyToOne),
+                "expected ManyToOne for alias {alias:?}"
+            );
+        }
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}, {"name": "Company"}],
+            "relation_types": [
+                {"name": "WORKS_FOR", "source": "Person", "target": "Company", "cardinality": "functional"},
+                {"name": "PRIMARY_OFFICE", "source": "Person", "target": "Company", "cardinality": "single_valued"}
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        assert_eq!(s.cardinality_of("WORKS_FOR"), Some(Cardinality::ManyToOne));
+        assert_eq!(
+            s.cardinality_of("PRIMARY_OFFICE"),
+            Some(Cardinality::ManyToOne)
+        );
+    }
+
+    #[test]
+    fn relation_property_inheritance_and_ancestor_endpoints() {
+        let mut s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person"},
+                {"name": "Manager", "subclass_of": "Person"},
+                {"name": "Company"}
+            ],
+            "relation_types": [
+                {
+                    "name": "REPORTS_TO",
+                    "source": "Person",
+                    "target": "Manager",
+                    "properties": {
+                        "since": {"type": "date", "required": true},
+                        "scope": {"type": "string", "description": "parent scope"}
+                    }
+                },
+                {
+                    "name": "DIRECTLY_REPORTS_TO",
+                    "source": "*",
+                    "target": "*",
+                    "subclass_of": "REPORTS_TO",
+                    "properties": {
+                        "scope": {"type": "string", "description": "child scope"},
+                        "cadence": {"type": "string"}
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        s.expand_inheritance();
+
+        let child = s
+            .relation_types
+            .iter()
+            .find(|r| r.name == "DIRECTLY_REPORTS_TO")
+            .unwrap();
+        // Explicit source/target are preserved verbatim for property_graph output.
+        assert_eq!(child.source, "*");
+        assert_eq!(child.target, "*");
+        // Parent property inherited, child property override wins.
+        assert!(child.properties.contains_key("since"));
+        assert!(child.properties["since"].required);
+        assert_eq!(
+            child.properties["scope"].description.as_deref(),
+            Some("child scope")
+        );
+        assert!(child.properties.contains_key("cadence"));
+
+        // Ancestor endpoint checks enforce parent's Person -> Manager.
+        assert_eq!(s.relation_source_types("DIRECTLY_REPORTS_TO"), vec!["Person"]);
+        assert_eq!(s.relation_target_types("DIRECTLY_REPORTS_TO"), vec!["Manager"]);
+        assert!(s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Person", "Manager"));
+        assert!(s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Manager", "Manager"));
+        assert!(!s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Person", "Company"));
+        assert!(!s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Company", "Manager"));
     }
 }

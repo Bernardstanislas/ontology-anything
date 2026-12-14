@@ -18,6 +18,7 @@ use super::json_ld::{xsd_range, Ns};
 use super::meta_pairs;
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
 use crate::pipeline::resolver::to_snake_case;
+use crate::schema::ConstraintKind;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
@@ -298,12 +299,185 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         );
         block(&mut out, &term("rel", &ns.relation, &rid), &pos);
     }
+
+    // The schema as RDFS / OWL declarations under this run's own vocabulary (`oa:`).
+    // Public IRIs (`iri`, `same_as`) are linked via `owl:equivalentClass` /
+    // `owl:equivalentProperty` only and never receive schema rules directly.
+    let own_class = |name: &str| term("oa", &ns.vocab, name);
+    let own_class_iri = |name: &str| format!("{}{name}", ns.vocab);
+    let own_verb = |rel: &str| term("oa", &ns.vocab, &to_snake_case(rel));
+    let own_verb_iri = |rel: &str| format!("{}{}", ns.vocab, to_snake_case(rel));
+    let own_prop = |prop: &str| term("oa", &ns.vocab, prop);
+
+    if !ir.schema.entity_types.is_empty() || !ir.schema.relation_types.is_empty() {
+        out.push('\n');
+    }
+
+    for et in &ir.schema.entity_types {
+        let mut pos: Vec<(String, Vec<String>)> = vec![
+            (
+                "a".into(),
+                vec!["rdfs:Class".into(), "owl:Class".into()],
+            ),
+            ("rdfs:label".into(), vec![literal(&et.name)]),
+        ];
+        if let Some(d) = &et.description {
+            pos.push(("rdfs:comment".into(), vec![literal(d)]));
+        }
+        if let Some(p) = &et.subclass_of {
+            pos.push(("rdfs:subClassOf".into(), vec![own_class(p)]));
+        }
+        if !et.disjoint_with.is_empty() {
+            pos.push((
+                "owl:disjointWith".into(),
+                et.disjoint_with.iter().map(|d| own_class(d)).collect(),
+            ));
+        }
+        let has_custom_keys = !et.keys.is_empty() && !(et.keys.len() == 1 && et.keys[0] == "name");
+        if has_custom_keys {
+            let key_list: Vec<String> = et.keys.iter().map(|k| own_prop(k)).collect();
+            pos.push((
+                "owl:hasKey".into(),
+                vec![format!("( {} )", key_list.join(" "))],
+            ));
+        }
+        let mut eq: Vec<String> = Vec::new();
+        let own_iri = own_class_iri(&et.name);
+        if let Some(i) = et.iri.as_ref().filter(|i| **i != own_iri) {
+            eq.push(iri(i));
+        }
+        eq.extend(et.same_as.iter().map(|s| iri(s)));
+        if !eq.is_empty() {
+            pos.push(("owl:equivalentClass".into(), eq));
+        }
+        block(&mut out, &own_class(&et.name), &pos);
+    }
+
+    // One declaration per datatype property name. Multiple domains use `owl:unionOf`,
+    // and ranges emit `rdfs:Datatype` + `owl:oneOf` when all domains share the same enum
+    // or a single `xsd:` range when all domains agree on the type.
+    let mut props: Vec<(
+        &String,
+        Vec<String>,
+        Vec<&'static str>,
+        Vec<Option<&Vec<String>>>,
+    )> = Vec::new();
+    for et in &ir.schema.entity_types {
+        for (pn, pd) in &et.properties {
+            let range = xsd_range(&pd.prop_type);
+            let ev = pd.enum_values.as_ref().filter(|v| !v.is_empty());
+            match props.iter_mut().find(|(n, ..)| *n == pn) {
+                Some((_, doms, prop_ranges, enums)) => {
+                    doms.push(own_class(&et.name));
+                    if !prop_ranges.contains(&range) {
+                        prop_ranges.push(range);
+                    }
+                    enums.push(ev);
+                }
+                None => props.push((pn, vec![own_class(&et.name)], vec![range], vec![ev])),
+            }
+        }
+    }
+    for (pn, doms, prop_ranges, enums) in props {
+        let mut pos: Vec<(String, Vec<String>)> = vec![
+            (
+                "a".into(),
+                vec!["rdf:Property".into(), "owl:DatatypeProperty".into()],
+            ),
+            ("rdfs:label".into(), vec![literal(pn)]),
+        ];
+        if let [one] = doms.as_slice() {
+            pos.push(("rdfs:domain".into(), vec![one.clone()]));
+        } else {
+            pos.push((
+                "rdfs:domain".into(),
+                vec![format!(
+                    "[ a owl:Class ; owl:unionOf ( {} ) ]",
+                    doms.join(" ")
+                )],
+            ));
+        }
+        let common_enum: Option<&Vec<String>> = match enums.as_slice() {
+            [Some(first), rest @ ..] if rest.iter().all(|e| *e == Some(*first)) => Some(*first),
+            _ => None,
+        };
+        if let Some(vals) = common_enum {
+            let typed = match prop_ranges.as_slice() {
+                [one] if *one != "xsd:string" => Some(*one),
+                _ => None,
+            };
+            let list: Vec<String> = vals
+                .iter()
+                .map(|v| match typed {
+                    Some(dt) => format!("{}^^{dt}", literal(v)),
+                    None => literal(v),
+                })
+                .collect();
+            pos.push((
+                "rdfs:range".into(),
+                vec![format!(
+                    "[ a rdfs:Datatype ; owl:oneOf ( {} ) ]",
+                    list.join(" ")
+                )],
+            ));
+        } else if let [one] = prop_ranges.as_slice() {
+            pos.push(("rdfs:range".into(), vec![(*one).to_string()]));
+        }
+        block(&mut out, &own_prop(pn), &pos);
+    }
+
+    for rt in &ir.schema.relation_types {
+        let mut types: Vec<String> = vec!["rdf:Property".into(), "owl:ObjectProperty".into()];
+        if let Some(card) = ir.schema.cardinality_of(&rt.name) {
+            if card.single_target() {
+                types.push("owl:FunctionalProperty".into());
+            }
+            if card.single_source() {
+                types.push("owl:InverseFunctionalProperty".into());
+            }
+        }
+        if ir.schema.constraints.iter().any(|c| {
+            ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Irreflexive)
+                && c.target == rt.name
+        }) {
+            types.push("owl:IrreflexiveProperty".into());
+        }
+        let mut pos: Vec<(String, Vec<String>)> = vec![
+            ("a".into(), types),
+            ("rdfs:label".into(), vec![literal(&rt.name)]),
+        ];
+        if let Some(d) = &rt.description {
+            pos.push(("rdfs:comment".into(), vec![literal(d)]));
+        }
+        if rt.source != "*" {
+            pos.push(("rdfs:domain".into(), vec![own_class(&rt.source)]));
+        }
+        if rt.target != "*" {
+            pos.push(("rdfs:range".into(), vec![own_class(&rt.target)]));
+        }
+        if let Some(s) = &rt.subclass_of {
+            pos.push(("rdfs:subPropertyOf".into(), vec![own_verb(s)]));
+        }
+        let mut eq: Vec<String> = Vec::new();
+        let own_iri = own_verb_iri(&rt.name);
+        if let Some(i) = rt.iri.as_ref().filter(|i| **i != own_iri) {
+            eq.push(iri(i));
+        }
+        eq.extend(rt.same_as.iter().map(|s| iri(s)));
+        if !eq.is_empty() {
+            pos.push(("owl:equivalentProperty".into(), eq));
+        }
+        block(&mut out, &own_verb(&rt.name), &pos);
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{turtle as schema_turtle, Cardinality, OntologySchema};
+    use crate::serializer::json_ld::DEFAULT_BASE_IRI;
+    use serde_json::json;
 
     #[test]
     fn escapes_literals_and_iris() {
@@ -311,5 +485,207 @@ mod tests {
         assert_eq!(iri("urn:x y>"), "<urn:x%20y%3E>");
         assert_eq!(term("oa", "urn:v:", "has name"), "<urn:v:has%20name>");
         assert_eq!(term("oa", "urn:v:", "works_at"), "oa:works_at");
+    }
+
+    #[test]
+    fn emits_owl_rules_on_own_vocab_only_and_roundtrips() {
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {
+                    "name": "Agent",
+                    "description": "An active party",
+                    "properties": {
+                        "name": {"type": "string"}
+                    }
+                },
+                {
+                    "name": "Person",
+                    "subclass_of": "Agent",
+                    "iri": "https://schema.org/Person",
+                    "same_as": ["http://xmlns.com/foaf/0.1/Person"],
+                    "disjoint_with": ["Company"],
+                    "keys": ["email"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "level": {"type": "string", "enum_values": ["junior", "senior"]},
+                        "rank": {"type": "integer", "enum_values": ["1", "2"]}
+                    }
+                },
+                {
+                    "name": "Company",
+                    "iri": "https://schema.org/Organization",
+                    "disjoint_with": ["Person"],
+                    "properties": {
+                        "name": {"type": "string"}
+                    }
+                }
+            ],
+            "relation_types": [
+                {
+                    "name": "ASSOCIATED_WITH",
+                    "source": "Agent",
+                    "target": "Company"
+                },
+                {
+                    "name": "WORKS_FOR",
+                    "description": "Employment link",
+                    "source": "Person",
+                    "target": "Company",
+                    "subclass_of": "ASSOCIATED_WITH",
+                    "cardinality": "many_to_one",
+                    "iri": "https://schema.org/worksFor",
+                    "same_as": ["http://example.org/employedBy"]
+                },
+                {
+                    "name": "OWNS_BADGE",
+                    "source": "Person",
+                    "target": "Company",
+                    "cardinality": "one_to_one"
+                },
+                {
+                    "name": "EMPLOYED",
+                    "source": "Company",
+                    "target": "Person",
+                    "cardinality": "one_to_many"
+                },
+                {
+                    "name": "MENTORS",
+                    "source": "Person",
+                    "target": "Person"
+                }
+            ],
+            "constraints": [
+                {"kind": "irreflexive", "target": "MENTORS"}
+            ]
+        }))
+        .unwrap();
+        schema.validate().unwrap();
+
+        let meta: crate::ir::ExtractionMeta = serde_json::from_value(json!({
+            "input_modality": "text",
+            "schema_mode": "strict",
+            "extraction_strategy": "test",
+            "cache_hit": false,
+            "provider": "test",
+            "model_used": "test",
+            "elapsed_ms": 0
+        }))
+        .unwrap();
+        let ir = OntologyIR {
+            meta,
+            schema,
+            entities: Vec::new(),
+            relations: Vec::new(),
+            proposed_extensions: crate::ir::ProposedExtensions::default(),
+            source: crate::ir::SourceMetadata::default(),
+            passages: Vec::new(),
+            glossary: Vec::new(),
+            held: Vec::new(),
+        };
+
+        let ttl = serialize(&ir, DEFAULT_BASE_IRI);
+
+        // Must parse as valid RDF 1.1 Turtle.
+        let flat_triples = schema_turtle::parse_triples(&ttl).expect("valid Turtle");
+        // Public IRIs must never be subjects of schema rules.
+        for (s, p, _) in &flat_triples {
+            if s.starts_with("https://schema.org/") || s.starts_with("http://xmlns.com/") {
+                panic!("public IRI {s} polluted with predicate {p}");
+            }
+        }
+        // Check equivalentClass / equivalentProperty triples on own vocabulary.
+        let eq_class = format!("{OWL}equivalentClass");
+        let eq_prop = format!("{OWL}equivalentProperty");
+        assert!(flat_triples.iter().any(|(s, p, o)| {
+            s == "urn:ontology-anything:vocab:Person"
+                && p == &eq_class
+                && o == "https://schema.org/Person"
+        }));
+        assert!(flat_triples.iter().any(|(s, p, o)| {
+            s == "urn:ontology-anything:vocab:Person"
+                && p == &eq_class
+                && o == "http://xmlns.com/foaf/0.1/Person"
+        }));
+        assert!(flat_triples.iter().any(|(s, p, o)| {
+            s == "urn:ontology-anything:vocab:works_for"
+                && p == &eq_prop
+                && o == "https://schema.org/worksFor"
+        }));
+        assert!(flat_triples.iter().any(|(s, p, o)| {
+            s == "urn:ontology-anything:vocab:works_for"
+                && p == &eq_prop
+                && o == "http://example.org/employedBy"
+        }));
+
+        // Round-trip through `schema::turtle::parse_terms` -> `schema_from_triples`.
+        let terms = schema_turtle::parse_terms(&ttl).expect("valid Turtle terms");
+        let (rt_schema, warnings) = schema_turtle::schema_from_triples(terms, "Turtle").unwrap();
+        for rule in [
+            "disjointWith",
+            "hasKey",
+            "Functional",
+            "Irreflexive",
+            "oneOf",
+        ] {
+            assert!(
+                !warnings.iter().any(|w| w.contains(rule)),
+                "round-trip should read {rule}: {warnings:?}"
+            );
+        }
+
+        let rt_person = rt_schema
+            .entity_types
+            .iter()
+            .find(|e| e.name == "Person")
+            .unwrap();
+        assert_eq!(rt_person.subclass_of.as_deref(), Some("Agent"));
+        assert_eq!(rt_person.disjoint_with, vec!["Company"]);
+        assert_eq!(rt_person.keys, vec!["email"]);
+        assert!(rt_person
+            .same_as
+            .contains(&"https://schema.org/Person".to_string()));
+        assert!(rt_person
+            .same_as
+            .contains(&"http://xmlns.com/foaf/0.1/Person".to_string()));
+        assert_eq!(
+            rt_person.properties["level"].enum_values,
+            Some(vec!["junior".into(), "senior".into()])
+        );
+        assert_eq!(rt_person.properties["rank"].prop_type, "integer");
+        assert_eq!(
+            rt_person.properties["rank"].enum_values,
+            Some(vec!["1".into(), "2".into()])
+        );
+
+        let rt_works_for = rt_schema
+            .relation_types
+            .iter()
+            .find(|r| r.name == "WORKS_FOR")
+            .unwrap();
+        assert_eq!(rt_works_for.subclass_of.as_deref(), Some("ASSOCIATED_WITH"));
+        assert!(rt_works_for
+            .same_as
+            .contains(&"https://schema.org/worksFor".to_string()));
+        assert!(rt_works_for
+            .same_as
+            .contains(&"http://example.org/employedBy".to_string()));
+
+        assert_eq!(
+            rt_schema.cardinality_of("WORKS_FOR"),
+            Some(Cardinality::ManyToOne)
+        );
+        assert_eq!(
+            rt_schema.cardinality_of("OWNS_BADGE"),
+            Some(Cardinality::OneToOne)
+        );
+        assert_eq!(
+            rt_schema.cardinality_of("EMPLOYED"),
+            Some(Cardinality::OneToMany)
+        );
+        assert!(rt_schema
+            .constraints
+            .iter()
+            .any(|c| c.kind == "irreflexive" && c.target == "MENTORS"));
     }
 }
