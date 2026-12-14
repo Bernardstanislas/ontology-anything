@@ -7,6 +7,7 @@
 //! sentinels, minimal unique keys, inclusion-dependency joins with cardinality, and value
 //! constraints that hold on every profiled row.
 
+pub mod inference;
 pub mod lake;
 pub mod ossie;
 pub mod profile;

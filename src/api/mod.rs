@@ -394,6 +394,25 @@ impl OntologyEngine {
                 &mut ir,
             )
             .await?;
+            if let Some(level) = options.verification_level {
+                let policy = options
+                    .verification_policy
+                    .unwrap_or(crate::schema::VerificationPolicy::Hold);
+                let src_text: String = part
+                    .input
+                    .chunks
+                    .iter()
+                    .filter_map(|c| c.text.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                crate::pipeline::evidence_levels::apply_verification(
+                    &mut ir,
+                    options.ontology_schema.as_ref(),
+                    &src_text,
+                    level,
+                    policy,
+                );
+            }
             drop(part);
             crate::pipeline::lineage::stamp(
                 &mut ir,

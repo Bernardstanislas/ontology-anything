@@ -81,7 +81,10 @@ pub async fn check(
             return Ok(());
         }
     };
-    let added = held_reversed(schema, &read, ir);
+    let added = match options.verification_policy {
+        Some(policy) => held_reversed_with_policy(schema, &read, ir, policy),
+        None => held_reversed(schema, &read, ir),
+    };
     if let Some(n) = read.meta.ai_calls {
         ir.meta.ai_calls = Some(ir.meta.ai_calls.unwrap_or(0) + n);
     }
@@ -192,4 +195,67 @@ pub fn held_reversed(schema: &OntologySchema, read: &OntologyIR, ir: &mut Ontolo
     let n = add.len();
     ir.held.extend(add);
     n
+}
+
+/// Same as [`held_reversed`], but enforces a [`crate::schema::VerificationPolicy`]:
+///
+/// * `Warn`: preserves the first read's relations and records a warning.
+/// * `Hold`: removes any mirrored first-read relation from `ir.relations` so it never
+///   leaks into emitted storage formats, and keeps the conflict in `ir.held`.
+/// * `Reject`: removes any mirrored first-read relation from `ir.relations` and records
+///   a rejection warning without keeping it in emitted storage output.
+pub fn held_reversed_with_policy(
+    schema: &OntologySchema,
+    read: &OntologyIR,
+    ir: &mut OntologyIR,
+    policy: crate::schema::VerificationPolicy,
+) -> usize {
+    let before_held = ir.held.len();
+    let added = held_reversed(schema, read, ir);
+    if added == 0 {
+        return 0;
+    }
+    let mirrored_ids: HashSet<String> = ir.held[before_held..]
+        .iter()
+        .filter_map(|h| {
+            h.detail
+                .as_ref()
+                .and_then(|d| d.get("mirrored_relation_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    match policy {
+        crate::schema::VerificationPolicy::Warn => {
+            for h in &mut ir.held[before_held..] {
+                if let Some(d) = h.detail.as_mut().and_then(|v| v.as_object_mut()) {
+                    d.insert("policy".into(), json!("warn"));
+                }
+            }
+            ir.meta.warnings.push(format!(
+                "[direction][warn] {added} relation(s) had reversed direction; first-read relations kept"
+            ));
+        }
+        crate::schema::VerificationPolicy::Hold => {
+            if !mirrored_ids.is_empty() {
+                ir.relations.retain(|r| !mirrored_ids.contains(&r.id));
+            }
+            for h in &mut ir.held[before_held..] {
+                if let Some(d) = h.detail.as_mut().and_then(|v| v.as_object_mut()) {
+                    d.insert("policy".into(), json!("hold"));
+                    d.insert("conflict_kind".into(), json!("direction_reversal"));
+                }
+            }
+        }
+        crate::schema::VerificationPolicy::Reject => {
+            if !mirrored_ids.is_empty() {
+                ir.relations.retain(|r| !mirrored_ids.contains(&r.id));
+            }
+            ir.held.truncate(before_held);
+            ir.meta.warnings.push(format!(
+                "[direction][reject] {added} relation(s) rejected for direction reversal"
+            ));
+        }
+    }
+    added
 }

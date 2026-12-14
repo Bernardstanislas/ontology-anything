@@ -1,6 +1,7 @@
 pub mod auto_ontology_mcp;
 pub mod graphml;
 pub mod json_ld;
+pub mod loss_report;
 pub mod mermaid;
 pub mod neo4j_csv;
 pub mod property_graph;

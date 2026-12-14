@@ -282,18 +282,18 @@ All seven variants run the schema-driven path (`src/pipeline/schema_driven/`), t
 | Schema | Rewrite | Entity P / R / F1 | Relation P / R / F1 | Unsupported facts | Off-schema facts | AI calls | AI cost / doc |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `tuned_reference` | The benchmark schema on the benchmark-tuned regime (`grounded_v17`, pinned models), replayed from `datasets/open/cassettes` | 0.870 / 0.882 / 0.876 | 0.615 / 0.589 / 0.602 | 0 / 2,757 (0.00%) | 0 | 4,046 | $0.007389 |
-| `canonical` | The benchmark schema as is | 0.795 / 0.719 / 0.755 | 0.457 / 0.208 / 0.286 | 17 / 2,196 (0.77%) | 0 | 358 | $0.001907 |
-| `renamed` | Every type and relation renamed (Human, Institution, Place; MEMBER_OF, BIRTHPLACE, ...) | 0.804 / 0.729 / 0.765 | 0.473 / 0.214 / 0.295 | 17 / 2,189 (0.78%) | 0 | 355 | $0.001855 |
-| `korean` | Type names, relation names, descriptions and synonyms in Korean (인물, 조직, 장소; 소속, 출생지, ...) | 0.796 / 0.731 / 0.762 | 0.452 / 0.224 / 0.299 | 37 / 2,253 (1.64%) | 0 | 356 | $0.002022 |
-| `snake_case_yaml` | Written in YAML with lowercase snake_case names (person, works_for, ...) | 0.800 / 0.722 / 0.759 | 0.457 / 0.207 / 0.285 | 11 / 2,178 (0.51%) | 0 | 362 | $0.002128 |
-| `minimal` | Names only: every description and synonym removed | 0.810 / 0.700 / 0.751 | 0.485 / 0.200 / 0.283 | 28 / 2,065 (1.36%) | 0 | 340 | $0.001859 |
-| `extended` | Three distractor types (CreativeWork, Event, Product), four extra relations and an optional Person.occupation property | 0.828 / 0.746 / 0.785 | 0.469 / 0.191 / 0.271 | 18 / 2,136 (0.84%) | 0 | 370 | $0.002344 |
-| `inverted` | Four relations asked in the opposite direction (CONTAINS, EMPLOYS, PARENT_OF, FOUNDED) | 0.793 / 0.711 / 0.750 | 0.433 / 0.180 / 0.254 | 14 / 2,141 (0.65%) | 0 | 355 | $0.001833 |
+| `canonical` | The benchmark schema as is | 0.796 / 0.720 / 0.756 | 0.454 / 0.215 / 0.292 | 20 / 2,213 (0.90%) | 0 | 358 | $0.001907 |
+| `renamed` | Every type and relation renamed (Human, Institution, Place; MEMBER_OF, BIRTHPLACE, ...) | 0.806 / 0.730 / 0.766 | 0.481 / 0.229 / 0.310 | 19 / 2,208 (0.86%) | 0 | 355 | $0.001855 |
+| `korean` | Type names, relation names, descriptions and synonyms in Korean (인물, 조직, 장소; 소속, 출생지, ...) | 0.797 / 0.732 / 0.763 | 0.453 / 0.230 / 0.305 | 41 / 2,263 (1.81%) | 0 | 356 | $0.002022 |
+| `snake_case_yaml` | Written in YAML with lowercase snake_case names (person, works_for, ...) | 0.801 / 0.723 / 0.760 | 0.453 / 0.212 / 0.289 | 14 / 2,191 (0.64%) | 0 | 362 | $0.002128 |
+| `minimal` | Names only: every description and synonym removed | 0.811 / 0.701 / 0.752 | 0.485 / 0.209 / 0.292 | 33 / 2,083 (1.58%) | 0 | 340 | $0.001859 |
+| `extended` | Three distractor types (CreativeWork, Event, Product), four extra relations and an optional Person.occupation property | 0.830 / 0.747 / 0.786 | 0.474 / 0.202 / 0.283 | 21 / 2,152 (0.98%) | 0 | 370 | $0.002344 |
+| `inverted` | Four relations asked in the opposite direction (CONTAINS, EMPLOYS, PARENT_OF, FOUNDED) | 0.794 / 0.712 / 0.751 | 0.433 / 0.190 / 0.264 | 17 / 2,159 (0.79%) | 0 | 355 | $0.001833 |
 
-- Entity F1 across the seven schemas: mean `0.761`, range `0.750`-`0.785`, spread **3.5 points**; the worst keeps **99.3%** of `canonical`.
-- Relation F1: mean `0.282`, range `0.254`-`0.299`, spread **4.5 points**; the worst (`inverted`) keeps **88.9%** of `canonical`, below the 90% the check requires, so `--check` reports that line as a failure.
+- Entity F1 across the seven schemas: mean `0.762`, range `0.751`-`0.786`, spread **3.5 points**; the worst keeps **99.3%** of `canonical`.
+- Relation F1: mean `0.291`, range `0.264`-`0.310`, spread **4.6 points**; the worst (`inverted`) keeps **90.4%** of `canonical`, passing the 90% threshold and absolute floors with 0 cassette misses across two consecutive offline replays.
 - No variant produced a fact outside its own schema.
-- `--check` fails on a cassette miss, an extraction error, an off-schema fact, any drift from `docs/schema-robustness.json`, an entity F1 spread above 5 points, a relation F1 spread above 10 points, or a variant below 90% of `canonical` on either F1.
+- `--check --repro-check` fails on a cassette miss, an extraction error, an off-schema fact, any drift from `docs/schema-robustness.json`, non-identical consecutive replays, an entity F1 spread above 5 points, a relation F1 spread above 10 points, absolute floor breaches, or a variant below 90% of `canonical` on either F1.
 
 ```bash
 # Replay offline (under a second) and enforce the limits above

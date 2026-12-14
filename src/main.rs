@@ -435,6 +435,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         source_tags: args.source_tags.iter().cloned().collect(),
         schema_warnings,
         check_direction: args.check_direction,
+        ..Default::default()
     };
 
     // A local run has no reason to keep the server's request-size guards.

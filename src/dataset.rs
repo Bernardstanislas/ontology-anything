@@ -126,6 +126,7 @@ impl SampleItem {
             known_entities: Vec::new(),
             schema_warnings: Vec::new(),
             check_direction: false,
+            ..Default::default()
         })
     }
 }

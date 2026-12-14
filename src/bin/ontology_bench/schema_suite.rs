@@ -52,6 +52,11 @@ const MAX_ENTITY_SPREAD: f64 = 0.05;
 const MAX_RELATION_SPREAD: f64 = 0.10;
 /// Every variant must keep at least this share of the `canonical` variant's F1.
 const MIN_SHARE_OF_CANONICAL: f64 = 0.90;
+/// Absolute quality floors so relative ratios cannot pass by degrading `canonical`.
+const MIN_CANONICAL_ENTITY_F1: f64 = 0.72;
+const MIN_CANONICAL_RELATION_F1: f64 = 0.28;
+const MIN_VARIANT_ENTITY_F1: f64 = 0.70;
+const MIN_VARIANT_RELATION_F1: f64 = 0.25;
 const PROBE: &str = "schema_driven";
 
 pub fn is_invocation(args: &[String]) -> bool {
@@ -65,6 +70,7 @@ struct Args {
     budget_usd: f64,
     check: bool,
     write: bool,
+    repro_check: bool,
 }
 
 fn parse(raw: &[String]) -> Args {
@@ -74,6 +80,7 @@ fn parse(raw: &[String]) -> Args {
         budget_usd: 2.0,
         check: false,
         write: false,
+        repro_check: false,
     };
     let mut it = raw.iter();
     while let Some(f) = it.next() {
@@ -92,6 +99,7 @@ fn parse(raw: &[String]) -> Args {
             }
             "--check" => a.check = true,
             "--write-results" => a.write = true,
+            "--repro-check" => a.repro_check = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ontology_bench --schema-robustness [--check] [--write-results] [--live --budget-usd N] [--manifest PATH]\n\
@@ -563,6 +571,7 @@ pub async fn run(raw: &[String]) {
             known_entities: Vec::new(),
             schema_warnings: Vec::new(),
             check_direction: false,
+            ..Default::default()
         };
         let run = run_docs(
             &split,
@@ -628,6 +637,8 @@ pub async fn run(raw: &[String]) {
             known_entities: Vec::new(),
             schema_warnings: Vec::new(),
             check_direction: false,
+            prompt_version: Some("v1".to_string()),
+            ..Default::default()
         };
         let run = run_docs(&split, &docs, &base.join(&m.cassettes), mode, opts, &v.id).await;
         rows.push(build_row(
@@ -705,6 +716,81 @@ pub async fn run(raw: &[String]) {
                 rl.worst_share_of_canonical * 100.0,
                 MIN_SHARE_OF_CANONICAL * 100.0
             ));
+        }
+        if let Some(canon) = report.variants.iter().find(|r| r.id == "canonical") {
+            if canon.entities.f1 < MIN_CANONICAL_ENTITY_F1 {
+                failures.push(format!(
+                    "canonical entity F1 {:.4} < absolute floor {MIN_CANONICAL_ENTITY_F1:.4}",
+                    canon.entities.f1
+                ));
+            }
+            if canon.relations.f1 < MIN_CANONICAL_RELATION_F1 {
+                failures.push(format!(
+                    "canonical relation F1 {:.4} < absolute floor {MIN_CANONICAL_RELATION_F1:.4}",
+                    canon.relations.f1
+                ));
+            }
+        }
+        if e.min < MIN_VARIANT_ENTITY_F1 {
+            failures.push(format!(
+                "min variant entity F1 {:.4} < absolute floor {MIN_VARIANT_ENTITY_F1:.4}",
+                e.min
+            ));
+        }
+        if rl.min < MIN_VARIANT_RELATION_F1 {
+            failures.push(format!(
+                "min variant relation F1 {:.4} < absolute floor {MIN_VARIANT_RELATION_F1:.4}",
+                rl.min
+            ));
+        }
+        if a.repro_check && !a.live {
+            let mut rows2 = Vec::new();
+            for v in &m.variants {
+                let schema = load_schema(&base.join(&v.schema));
+                let opts = ExtractionOptions {
+                    source_tags: Default::default(),
+                    verifier: Default::default(),
+                    base_iri: None,
+                    schema_mode: SchemaMode::Strict,
+                    output_format: OutputFormat::PropertyGraph,
+                    extraction_strategy: PROBE.to_string(),
+                    provider: Some(ProviderOptions {
+                        name: None,
+                        model: Some(m.model.clone()),
+                    }),
+                    ontology_schema: Some(schema.clone()),
+                    source_title: None,
+                    source_author: None,
+                    pin_models: false,
+                    known_entities: Vec::new(),
+                    schema_warnings: Vec::new(),
+                    check_direction: false,
+                    prompt_version: Some("v1".to_string()),
+                    ..Default::default()
+                };
+                let run2 =
+                    run_docs(&split, &docs, &base.join(&m.cassettes), mode, opts, &v.id).await;
+                rows2.push(build_row(
+                    &v.id,
+                    &v.rewrite,
+                    PROBE,
+                    &split,
+                    &docs,
+                    &rel_sources,
+                    &schema,
+                    &v.entity_map,
+                    &v.relation_map,
+                    run2,
+                ));
+            }
+            if rows2 != report.variants {
+                failures.push(
+                    "reproducibility check failed: second offline replay diverged from first run"
+                        .to_string(),
+                );
+            } else {
+                println!("reproducibility check passed: two consecutive offline replays matched exactly");
+            }
         }
         if !a.write {
             match std::fs::read_to_string(RESULTS_PATH)
