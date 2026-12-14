@@ -380,3 +380,249 @@ DataProperty: last_name
         .unwrap();
     assert_eq!(person.keys, ["first_name", "last_name"]);
 }
+
+#[test]
+fn graphql_sdl_detects_parses_warns_and_loads_via_cli_and_api() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    let raw = std::fs::read_to_string(path("company.graphql")).unwrap();
+    assert_eq!(detect(&raw, ""), SchemaFormat::GraphqlSdl);
+    assert_eq!(detect(&raw, "graphql"), SchemaFormat::GraphqlSdl);
+    assert_eq!(detect(&raw, "gql"), SchemaFormat::GraphqlSdl);
+    // Extension fallback when content is minimal (e.g. only comments/scalar).
+    assert_eq!(detect("# placeholder", "graphql"), SchemaFormat::GraphqlSdl);
+    assert_eq!(detect("# placeholder", "gql"), SchemaFormat::GraphqlSdl);
+
+    let (schema, warnings, fmt) = schema_from_text(&raw, "graphql").unwrap();
+    assert_eq!(fmt, SchemaFormat::GraphqlSdl);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    schema.validate().unwrap();
+
+    // Entities, descriptions, inheritance, enums, keys, unions.
+    let party = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Party")
+        .unwrap();
+    assert_eq!(
+        party.description.as_deref(),
+        Some("A person or organization that participates in business relationships.")
+    );
+    let person = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Person")
+        .unwrap();
+    assert_eq!(person.subclass_of.as_deref(), Some("Party"));
+    assert!(person.keys.contains(&"id".to_string()));
+    assert!(person.keys.contains(&"email".to_string()));
+    assert_eq!(person.properties["age"].prop_type, "integer");
+    assert!(person.properties["email"].required);
+    assert!(!person.properties["age"].required);
+    assert!(schema
+        .constraints
+        .iter()
+        .any(|c| c.kind == "unique" && c.target == "Person.email"));
+
+    let company = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Company")
+        .unwrap();
+    assert_eq!(company.subclass_of.as_deref(), Some("Party"));
+    assert_eq!(
+        company.properties["status"].enum_values,
+        Some(vec!["active".to_string(), "closed".to_string()])
+    );
+    assert_eq!(company.properties["revenue"].prop_type, "number");
+    assert_eq!(company.properties["public"].prop_type, "boolean");
+
+    let city = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "City")
+        .unwrap();
+    assert_eq!(city.subclass_of.as_deref(), Some("Searchable"));
+    let project = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Project")
+        .unwrap();
+    assert_eq!(project.subclass_of.as_deref(), Some("Searchable"));
+    assert_eq!(project.keys, ["code"]);
+
+    // Relations and cardinalities + non-null relation_count constraint.
+    let works_for = schema
+        .relation_types
+        .iter()
+        .find(|r| r.name == "WORKS_FOR")
+        .unwrap();
+    assert_eq!(works_for.source, "Person");
+    assert_eq!(works_for.target, "Company");
+    assert_eq!(works_for.cardinality.as_deref(), Some("many_to_one"));
+    assert!(schema.constraints.iter().any(|c| {
+        c.kind == "relation_count"
+            && c.target == "Person"
+            && c.params["relation"] == "WORKS_FOR"
+            && c.params["min"] == 1
+    }));
+
+    let projects = schema
+        .relation_types
+        .iter()
+        .find(|r| r.name == "PROJECTS")
+        .unwrap();
+    assert_eq!(projects.source, "Person");
+    assert_eq!(projects.target, "Project");
+    assert_eq!(projects.cardinality.as_deref(), Some("many_to_many"));
+
+    // Unsupported constructs report warnings instead of being silently dropped.
+    let with_unsupported = r#"
+scalar DateTime
+input FilterInput { q: String }
+directive @audit(level: String) on FIELD_DEFINITION | OBJECT
+schema { query: Person }
+extend type Person { extra: String }
+
+interface BaseA { id: ID! }
+interface BaseB { tag: String }
+
+type Person implements BaseA & BaseB @audit(level: "high") {
+  id: ID!
+  createdAt: DateTime
+  notes(limit: Int): String @audit(level: "low")
+}
+
+union Highlight = Person
+"#;
+    let (s2, w2, fmt2) = schema_from_text(with_unsupported, "").unwrap();
+    assert_eq!(fmt2, SchemaFormat::GraphqlSdl);
+    s2.validate().unwrap();
+    let joined = w2.join("\n");
+    for expected in [
+        "scalar",
+        "input",
+        "directive definition",
+        "schema",
+        "extend",
+        "multiple implements",
+        "field arguments",
+        "directive",
+        "union member parent conflict",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "expected warning containing `{expected}`, got:\n{joined}"
+        );
+    }
+
+    // CLI `--schema` load works end-to-end.
+    let (pg_out, _) = extract(&path("company.graphql"));
+    let pg_entities = pg_out["schema"]["entity_types"].as_array().unwrap();
+    assert!(pg_entities.iter().any(|e| e["name"] == "Person"));
+    assert!(pg_entities.iter().any(|e| e["name"] == "Company"));
+
+    // API `ontology_schema` text load works with warnings preserved.
+    let opts = serde_json::json!({
+        "schema_mode": "strict",
+        "ontology_schema": with_unsupported
+    });
+    let parsed = ExtractionOptions::parse(&opts.to_string()).unwrap();
+    assert!(parsed.ontology_schema.is_some());
+    assert!(parsed.schema_warnings.iter().any(|w| w.contains("scalar")));
+}
+
+#[test]
+fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    let schema_json = serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "description": "Shared concepts exported by meta-ontology-lean",
+        "entity_types": [
+            {
+                "name": "SharedCustomer",
+                "iri": "urn:meta-ontology:shared:SharedCustomer",
+                "description": "Customer shared across sales and billing",
+                "attributes": [
+                    {"name": "key", "data_type": "string", "required": true, "is_key": true},
+                    {"name": "tier", "data_type": "string", "required": false}
+                ]
+            }
+        ],
+        "relation_types": []
+    });
+
+    let concepts_json = serde_json::json!({
+        "format": "meta-ontology-concepts/v1",
+        "ontology_anything_schema": schema_json,
+        "known_entities": {
+            "format": "ontology-anything-known-entities",
+            "version": "0.1.0",
+            "count": 1,
+            "entities": [
+                {
+                    "name": "k1",
+                    "entity_type": "SharedCustomer",
+                    "canonical_key": "k1",
+                    "aliases": ["Customer", "Client"],
+                    "sources": ["sales", "billing"]
+                }
+            ]
+        }
+    });
+
+    // Direct schema_from_value + API options for both schema.json and concepts.json.
+    for (label, doc) in [("schema.json", &schema_json), ("concepts.json", &concepts_json)] {
+        let (schema, warnings, _) =
+            ontology_engine::schema::load::schema_from_value(doc, false).unwrap();
+        assert!(warnings.is_empty(), "{label}: {warnings:?}");
+        schema.validate().unwrap();
+        assert_eq!(schema.entity_types.len(), 1);
+        let sc = &schema.entity_types[0];
+        assert_eq!(sc.name, "SharedCustomer");
+        assert_eq!(sc.iri.as_deref(), Some("urn:meta-ontology:shared:SharedCustomer"));
+        assert_eq!(sc.keys, ["key"]);
+        assert_eq!(sc.properties["key"].prop_type, "string");
+        assert!(sc.properties["key"].required);
+        assert_eq!(sc.properties["tier"].prop_type, "string");
+        assert!(!sc.properties["tier"].required);
+
+        let opts = serde_json::json!({
+            "schema_mode": "strict",
+            "ontology_schema": doc
+        });
+        let parsed = ExtractionOptions::parse(&opts.to_string())
+            .unwrap_or_else(|e| panic!("{label} via API options: {e}"));
+        let api_schema = parsed.ontology_schema.unwrap();
+        assert_eq!(api_schema.entity_types[0].name, "SharedCustomer");
+        assert_eq!(api_schema.entity_types[0].keys, ["key"]);
+    }
+
+    // CLI `--schema` with both schema.json and concepts.json files.
+    let dir = tempfile::tempdir().unwrap();
+    for (fname, doc) in [("schema.json", &schema_json), ("concepts.json", &concepts_json)] {
+        let f = dir.path().join(fname);
+        std::fs::write(&f, serde_json::to_string_pretty(doc).unwrap()).unwrap();
+        let (out, _) = extract(&f);
+        let ets = out["schema"]["entity_types"].as_array().unwrap();
+        assert!(
+            ets.iter().any(|e| e["name"] == "SharedCustomer"),
+            "{fname} CLI schema output missing SharedCustomer: {out}"
+        );
+    }
+
+    // Existing typo rejection in check_schema_keys still works.
+    let typo = serde_json::json!({
+        "entity_types": [{
+            "name": "Company",
+            "properties": {
+                "status": {"type": "string", "enum_value": ["active"]}
+            }
+        }],
+        "relation_types": [{"name": "R", "source": "Company", "target": "Company", "cardinalty": "many_to_one"}]
+    });
+    let err = ontology_engine::schema::load::schema_from_value(&typo, false).unwrap_err();
+    assert!(err.contains("enum_value") && err.contains("cardinalty"), "{err}");
+}

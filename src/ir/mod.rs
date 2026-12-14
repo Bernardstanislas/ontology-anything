@@ -818,7 +818,82 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
         groups.join(links);
         groups.roots
     };
-    let mut positions: Vec<usize> = (0..base.entities.len()).collect();
+    let merge_entity_into = |t: &mut Entity, e: Entity| {
+        // Promote a human name over an email-address stub (e.g. `priya@acme.example` -> `Priya Natarajan`).
+        let old_name = t.display_name();
+        let new_name = e.display_name();
+        if let (Some(old), Some(new)) = (old_name, new_name) {
+            if looks_like_email_stub(&old) && !looks_like_email_stub(&new) {
+                if !t.aliases.contains(&old) {
+                    t.aliases.push(old);
+                }
+                t.properties.insert("name".to_string(), Value::String(new));
+            } else if !old.eq_ignore_ascii_case(&new) && !t.aliases.contains(&new) {
+                t.aliases.push(new);
+            }
+        }
+        t.provenance.extend(e.provenance);
+        for a in e.aliases {
+            if !t.aliases.contains(&a)
+                && t.display_name().is_none_or(|n| !n.eq_ignore_ascii_case(&a))
+            {
+                t.aliases.push(a);
+            }
+        }
+        for (pk, pv) in e.properties {
+            t.properties.entry(pk).or_insert(pv);
+        }
+        t.confidence = match (t.confidence, e.confidence) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        match (&mut t.lineage, &e.lineage) {
+            (Some(a), Some(b)) => a.absorb(b),
+            (None, Some(b)) => t.lineage = Some(b.clone()),
+            _ => {}
+        }
+    };
+
+    // Collapse base entities that a later part bridged into the same group.
+    let mut root_to_pos: HashMap<usize, usize> = HashMap::new();
+    let mut base_remap: HashMap<String, String> = HashMap::new();
+    let base_entities_in = std::mem::take(&mut base.entities);
+    let mut entity_idx = 0usize;
+    for e in base_entities_in {
+        let root = roots[entity_idx];
+        entity_idx += 1;
+        if let Some(&pos) = root_to_pos.get(&root) {
+            let t = &mut base.entities[pos];
+            base_remap.insert(e.id.clone(), t.id.clone());
+            merge_entity_into(t, e);
+        } else {
+            let pos = base.entities.len();
+            root_to_pos.insert(root, pos);
+            base.entities.push(e);
+        }
+    }
+    if !base_remap.is_empty() {
+        let base_rels_in = std::mem::take(&mut base.relations);
+        for mut r in base_rels_in {
+            r.source_id = base_remap.get(&r.source_id).cloned().unwrap_or(r.source_id);
+            r.target_id = base_remap.get(&r.target_id).cloned().unwrap_or(r.target_id);
+            if let Some(t) = base.relations.iter_mut().find(|x| {
+                x.relation_type == r.relation_type
+                    && x.source_id == r.source_id
+                    && x.target_id == r.target_id
+            }) {
+                t.provenance.extend(r.provenance);
+                match (&mut t.lineage, &r.lineage) {
+                    (Some(a), Some(b)) => a.absorb(b),
+                    (None, Some(b)) => t.lineage = Some(b.clone()),
+                    _ => {}
+                }
+                continue;
+            }
+            base.relations.push(r);
+        }
+    }
+
     let mut ids: std::collections::HashSet<String> =
         base.entities.iter().map(|e| e.id.clone()).collect();
     let mut rel_ids: std::collections::HashSet<String> =
@@ -828,46 +903,12 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
         let part_no = k + 2;
         let mut remap: HashMap<String, String> = HashMap::new();
         for e in ir.entities {
-            // The root is the earliest mention, so its output position is
-            // already known unless this entity starts a new group.
-            let root = roots[positions.len()];
-            if let Some(&i) = positions.get(root) {
-                positions.push(i);
+            let root = roots[entity_idx];
+            entity_idx += 1;
+            if let Some(&i) = root_to_pos.get(&root) {
                 let t = &mut base.entities[i];
                 remap.insert(e.id.clone(), t.id.clone());
-                // Promote a human name over an email-address stub (e.g. `priya@acme.example` -> `Priya Natarajan`).
-                let old_name = t.display_name();
-                let new_name = e.display_name();
-                if let (Some(old), Some(new)) = (old_name, new_name) {
-                    if looks_like_email_stub(&old) && !looks_like_email_stub(&new) {
-                        if !t.aliases.contains(&old) {
-                            t.aliases.push(old);
-                        }
-                        t.properties.insert("name".to_string(), Value::String(new));
-                    } else if !old.eq_ignore_ascii_case(&new) && !t.aliases.contains(&new) {
-                        t.aliases.push(new);
-                    }
-                }
-                t.provenance.extend(e.provenance);
-                for a in e.aliases {
-                    if !t.aliases.contains(&a)
-                        && t.display_name().is_none_or(|n| !n.eq_ignore_ascii_case(&a))
-                    {
-                        t.aliases.push(a);
-                    }
-                }
-                for (pk, pv) in e.properties {
-                    t.properties.entry(pk).or_insert(pv);
-                }
-                t.confidence = match (t.confidence, e.confidence) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-                match (&mut t.lineage, &e.lineage) {
-                    (Some(a), Some(b)) => a.absorb(b),
-                    (None, Some(b)) => t.lineage = Some(b.clone()),
-                    _ => {}
-                }
+                merge_entity_into(t, e);
             } else {
                 let mut e = e;
                 let old = e.id.clone();
@@ -876,7 +917,8 @@ pub fn merge_parts(parts: Vec<OntologyIR>) -> Option<OntologyIR> {
                 }
                 ids.insert(e.id.clone());
                 remap.insert(old, e.id.clone());
-                positions.push(base.entities.len());
+                let pos = base.entities.len();
+                root_to_pos.insert(root, pos);
                 base.entities.push(e);
             }
         }

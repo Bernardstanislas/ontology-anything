@@ -1644,3 +1644,138 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
     assert!(rel_by_concept("InvalidFw").get("valid_from").is_none());
     assert!(rel_by_concept("InvalidFw").get("valid_until").is_none());
 }
+
+#[test]
+fn trilogy_audit_rules_pattern() {
+    use ontology_engine::ir::{Entity, OntologyIR, ProposedExtensions, SourceMetadata};
+    use ontology_engine::schema::aom::schema_from_aom_with_warnings;
+    use ontology_engine::schema::{EntityTypeDef, PropertyDef, SchemaConstraint};
+    use std::collections::BTreeMap;
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "email".to_string(),
+        PropertyDef {
+            prop_type: "string".to_string(),
+            required: true,
+            description: Some("Contact email".to_string()),
+            enum_values: None,
+            unit: None,
+        },
+    );
+    props.insert(
+        "status".to_string(),
+        PropertyDef {
+            prop_type: "string".to_string(),
+            required: true,
+            description: None,
+            enum_values: Some(vec!["active".to_string(), "closed".to_string()]),
+            unit: None,
+        },
+    );
+
+    let schema = OntologySchema {
+        entity_types: vec![EntityTypeDef {
+            name: "Customer".to_string(),
+            description: Some("Customer entity".to_string()),
+            properties: props,
+            keys: vec!["email".to_string()],
+            synonyms: vec![],
+            iri: None,
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: None,
+            disjoint_with: vec![],
+        }],
+        relation_types: vec![],
+        constraints: vec![SchemaConstraint {
+            kind: "pattern".to_string(),
+            target: "Customer.email".to_string(),
+            params: json!({"pattern": "^[^@]+@[^@]+$"}),
+        }],
+    };
+    schema.validate().unwrap();
+
+    let mut ent_props = BTreeMap::new();
+    ent_props.insert("email".to_string(), json!("alice@example.com"));
+    ent_props.insert("status".to_string(), json!("active"));
+
+    let ir = OntologyIR {
+        schema,
+        entities: vec![Entity {
+            lineage: None,
+            id: "customer_1".into(),
+            entity_type: "Customer".into(),
+            properties: ent_props,
+            aliases: vec![],
+            provenance: vec![],
+            confidence: Some(1.0),
+        }],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Trilogy pattern audit".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+        meta: temporal_test_meta(),
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+
+    // 1. Top-level keys consumed by auto-ontology-mcp trilogy.py::ingest_ontology_anything.
+    for key in [
+        "source",
+        "entities",
+        "records",
+        "concepts",
+        "passages",
+        "glossary",
+        "held",
+    ] {
+        assert!(
+            out.get(key).is_some(),
+            "missing top-level key `{key}` in auto_ontology_mcp output"
+        );
+    }
+
+    // 2. tool_schemas.json contract validation passes.
+    check_contract(&out, "trilogy_audit_rules_pattern");
+
+    // 3. `define_entity` column constraints carry top-level `"pattern"` string for audit_rules().
+    let customer = out["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "Customer")
+        .expect("Customer define_entity");
+    let cols = customer["columns"].as_array().unwrap();
+    let email_col = cols.iter().find(|c| c["name"] == "email").unwrap();
+    assert_eq!(email_col["required"], true);
+    let constraints = email_col["constraints"].as_array().unwrap();
+    assert_eq!(constraints.len(), 1);
+    assert_eq!(constraints[0]["kind"], "pattern");
+    assert_eq!(constraints[0]["pattern"], "^[^@]+@[^@]+$");
+    assert_eq!(constraints[0]["params"]["pattern"], "^[^@]+@[^@]+$");
+
+    let status_col = cols.iter().find(|c| c["name"] == "status").unwrap();
+    assert_eq!(status_col["required"], true);
+    assert_eq!(status_col["enum_values"], json!(["active", "closed"]));
+
+    // 4. Round-trip through schema_from_aom_with_warnings preserves the pattern constraint losslessly.
+    let (roundtrip, warnings) = schema_from_aom_with_warnings(&out).unwrap();
+    assert!(warnings.is_empty(), "unexpected roundtrip warnings: {warnings:?}");
+    roundtrip.validate().unwrap();
+    assert!(
+        roundtrip.constraints.iter().any(|c| {
+            c.kind == "pattern"
+                && c.target == "Customer.email"
+                && c.params.get("pattern").and_then(Value::as_str) == Some("^[^@]+@[^@]+$")
+        }),
+        "pattern constraint lost on roundtrip: {:?}",
+        roundtrip.constraints
+    );
+}

@@ -311,3 +311,94 @@ fn known_entities_reads_wrapped_export_ontology_tool_reply() {
     assert_eq!(opts.known_entities[0].name, "Acme Corporation");
     assert_eq!(opts.known_entities[0].entity_type, "Organization");
 }
+
+#[test]
+fn meta_ontology_known_entities_and_concepts_json_apply_via_cli_and_api() {
+    let known_entities_json = json!({
+        "format": "ontology-anything-known-entities",
+        "version": "0.1.0",
+        "count": 1,
+        "entities": [
+            {
+                "name": "Acme Corporation",
+                "entity_type": "Organization",
+                "canonical_key": "org-acme-001",
+                "aliases": ["Acme Corp", "ACME"],
+                "sources": ["sales", "billing"]
+            }
+        ]
+    });
+
+    let concepts_json = json!({
+        "format": "meta-ontology-concepts/v1",
+        "ontology_anything_schema": {
+            "name": "meta_ontology_shared_schema",
+            "version": "0.1.0",
+            "description": "Shared schema",
+            "entity_types": [
+                {
+                    "name": "Organization",
+                    "iri": "urn:meta-ontology:shared:Organization",
+                    "attributes": [
+                        {"name": "key", "data_type": "string", "required": true, "is_key": true}
+                    ]
+                }
+            ],
+            "relation_types": []
+        },
+        "known_entities": known_entities_json
+    });
+
+    // API options parsing for both standalone known_entities.json and combined concepts.json.
+    for (label, doc) in [
+        ("known_entities.json", &known_entities_json),
+        ("concepts.json", &concepts_json),
+    ] {
+        let parsed = ontology_engine::schema::known_entities_from_value(doc.clone())
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].entity_type, "Organization");
+        assert_eq!(parsed[0].name, "Acme Corporation");
+        assert_eq!(parsed[0].canonical_key.as_deref(), Some("org-acme-001"));
+        assert_eq!(parsed[0].sources, ["sales", "billing"]);
+
+        let opts = ontology_engine::schema::ExtractionOptions::parse(
+            &json!({ "known_entities": doc }).to_string(),
+        )
+        .unwrap_or_else(|e| panic!("{label} via API options: {e}"));
+        assert_eq!(opts.known_entities.len(), 1);
+        assert_eq!(opts.known_entities[0].entity_type, "Organization");
+    }
+
+    // CLI `--known-entities` applies both files consistently and injects `canonical_key`.
+    let dir = tempfile::tempdir().unwrap();
+    let docs = write_docs(dir.path());
+    for (fname, doc) in [
+        ("known_entities.json", &known_entities_json),
+        ("concepts.json", &concepts_json),
+    ] {
+        let ke_path = dir.path().join(fname);
+        std::fs::write(&ke_path, serde_json::to_string_pretty(doc).unwrap()).unwrap();
+        let pg = cli(&[
+            docs[0].as_str(),
+            "--schema",
+            "examples/team.schema.yaml",
+            "--offline",
+            "--known-entities",
+            ke_path.to_str().unwrap(),
+        ]);
+        let acme = entity(&pg, "Organization", "Acme Corporation");
+        assert_eq!(
+            acme["properties"]["key"], "org-acme-001",
+            "{fname}: canonical_key injected"
+        );
+    }
+
+    // Missing `type`/`entity_type` still fails clearly.
+    let bad = json!({
+        "format": "ontology-anything-known-entities",
+        "entities": [{"name": "MissingType", "canonical_key": "k1"}]
+    });
+    let err = ontology_engine::schema::known_entities_from_value(bad).unwrap_err();
+    assert!(err.contains("type"), "{err}");
+}

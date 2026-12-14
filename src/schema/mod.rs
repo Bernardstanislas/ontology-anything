@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::error::{EngineError, Result};
 
 pub mod aom;
+pub mod graphql;
 pub mod jsonld;
 pub mod jsonschema;
 pub mod load;
@@ -110,9 +111,11 @@ impl OutputFormat {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct KnownEntity {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", alias = "entity_type")]
     pub entity_type: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     /// Key property values (`{"ticker": "ACME"}`), also accepted as `key` or
@@ -124,6 +127,8 @@ pub struct KnownEntity {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub keys: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 /// Extracts a known-entities list from a parsed JSON/YAML value: a list of [`KnownEntity`],
@@ -133,7 +138,12 @@ pub fn known_entities_from_value(v: Value) -> std::result::Result<Vec<KnownEntit
     let list = match v {
         Value::Null => return Ok(Vec::new()),
         Value::Object(mut m) => {
-            if let Some(list) = m.remove("known_entities").or_else(|| m.remove("entities")) {
+            if let Some(inner) = m.remove("known_entities") {
+                if inner.is_object() {
+                    return known_entities_from_value(inner);
+                }
+                inner
+            } else if let Some(list) = m.remove("entities") {
                 list
             } else if let Some(doc) = m.get("document").and_then(Value::as_str) {
                 let inner: Value = match m.get("format").and_then(Value::as_str) {
@@ -377,9 +387,13 @@ where
     let v = Option::<Value>::deserialize(d)?;
     match v {
         None | Some(Value::Null) => Ok(None),
-        // Schema text in any format, JSON-LD, a JSON Schema or an auto-ontology-mcp
-        // export: read by the same loader as `--schema`.
-        Some(v) if v.is_string() || load::value_format(&v, false) != load::SchemaFormat::Json => {
+        // Schema text in any format, JSON-LD, a JSON Schema, a meta-ontology export, or an
+        // auto-ontology-mcp export: read by the same loader as `--schema`.
+        Some(v)
+            if v.is_string()
+                || load::value_format(&v, false) != load::SchemaFormat::Json
+                || load::is_meta_ontology_schema(&v) =>
+        {
             load::schema_from_value(&v, false)
                 .map(|(s, _, f)| {
                     tracing::info!(

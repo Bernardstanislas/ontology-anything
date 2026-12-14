@@ -708,6 +708,11 @@ pub fn serialize(ir: &OntologyIR) -> Value {
             if include_target {
                 obj.insert("target".into(), json!(c.target));
             }
+            if c.kind.eq_ignore_ascii_case("pattern") {
+                if let Some(pat) = c.params.get("pattern").and_then(Value::as_str) {
+                    obj.insert("pattern".into(), json!(pat));
+                }
+            }
             if !c.params.is_null() {
                 obj.insert("params".into(), c.params.clone());
             }

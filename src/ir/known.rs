@@ -58,7 +58,10 @@ pub fn apply_known_entities(ir: &mut OntologyIR, known: &[KnownEntity]) -> usize
     }
     let mut index: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, k) in known.iter().enumerate() {
-        for form in std::iter::once(&k.name).chain(k.aliases.iter()) {
+        for form in std::iter::once(&k.name)
+            .chain(k.aliases.iter())
+            .chain(k.canonical_key.iter())
+        {
             let n = normalize_name(form);
             if !n.is_empty() {
                 let slot = index.entry(n).or_default();
@@ -98,6 +101,26 @@ pub fn apply_known_entities(ir: &mut OntologyIR, known: &[KnownEntity]) -> usize
             .insert(nk.to_string(), serde_json::Value::String(k.name.clone()));
         for (pk, pv) in &k.keys {
             e.properties.insert(pk.clone(), pv.clone());
+        }
+        if k.keys.is_empty() {
+            if let Some(ck) = k
+                .canonical_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key_prop = schema
+                    .entity_types
+                    .iter()
+                    .find(|t| t.name == e.entity_type)
+                    .and_then(|t| t.keys.iter().find(|k| k.as_str() != "name"))
+                    .map(String::as_str)
+                    .unwrap_or("key");
+                e.properties.insert(
+                    key_prop.to_string(),
+                    serde_json::Value::String(ck.to_string()),
+                );
+            }
         }
         if let Some(s) = surface.filter(|s| *s != k.name) {
             if !e.aliases.contains(&s) {

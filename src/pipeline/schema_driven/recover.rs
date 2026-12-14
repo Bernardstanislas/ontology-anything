@@ -59,7 +59,7 @@ const NEGATION_CUES: &str = r"(?ix)
         | ne | pas | jamais
         | nunca | no\s+es
     )\b
-    | \bn['’]\p{L}
+    | \bn['’][aeiouyhàâéèêëîïôœùûü]
     | ไม่ได้ | 아니 | 않았 | 않는 | 없다 | 아닌 | 不是 | 没有 | 从未
 ";
 
@@ -138,7 +138,9 @@ pub fn contains_multilingual_pronoun(text: &str) -> bool {
     })
 }
 
-/// True when `span` contains an explicit negation cue.
+/// True when `span` contains an explicit negation cue (matched on word boundaries for
+/// Latin-script cues so words like `Anne`, `one`, `June`, `done`, or `phone` are not
+/// mistaken for French `ne`).
 pub fn has_negation(span: &str) -> bool {
     static CUES: OnceLock<Regex> = OnceLock::new();
     CUES.get_or_init(|| Regex::new(NEGATION_CUES).expect("valid negation cues"))
@@ -803,4 +805,49 @@ fn find_best_mention(sent: &str, forms: &[String]) -> Option<(usize, usize)> {
 
 fn slice_chars(s: &str, start: usize, end: usize) -> String {
     s.chars().skip(start).take(end.saturating_sub(start)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negation_uses_word_boundaries_and_avoids_false_positives() {
+        // Positive sentences whose words end in `ne` or contain cue substrings.
+        for positive in [
+            "Anne works for Acme Corp.",
+            "One engineer joined in June 2024.",
+            "The work was done by phone.",
+            "Annotated records remain valid.",
+            "Eine kleine Firma in Berlin.",
+            "Anne's team launched the product.",
+            "Anne works in N'Djamena.",
+            "N'Golo plays for Chelsea.",
+        ] {
+            assert!(
+                !has_negation(positive),
+                "positive sentence flagged as negated: {positive:?}"
+            );
+        }
+
+        // True negations across languages.
+        for negative in [
+            "Anne does not work for Acme Corp.",
+            "He never joined Acme Corp.",
+            "Il ne travaille pas chez Acme.",
+            "Elle n'est pas directrice d'Acme.",
+            "Il n’a jamais travaillé chez Acme.",
+            "Er arbeitet nicht bei Acme.",
+            "Sie hat kein Büro in Berlin.",
+            "Sie hat keine Tochtergesellschaft.",
+            "Ella nunca trabajó en Acme.",
+            "그는 Acme에서 일하지 않는다.",
+            "他不是Acme的员工。",
+        ] {
+            assert!(
+                has_negation(negative),
+                "negated sentence missed: {negative:?}"
+            );
+        }
+    }
 }
