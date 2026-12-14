@@ -644,6 +644,34 @@ impl OntologySchema {
         out
     }
 
+    /// Relation type `rel` is `ancestor` or a sub-relation of it (`subclass_of`, transitively).
+    pub fn is_sub_relation(&self, rel: &str, ancestor: &str) -> bool {
+        self.relation_ancestors(rel).contains(&ancestor)
+    }
+
+    /// `rel` followed by its `subclass_of` ancestor relation types (cycle-safe).
+    pub fn relation_ancestors<'a>(&'a self, rel: &'a str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut cur = Some(rel);
+        let mut hops = 0;
+        while let Some(r) = cur {
+            if out.contains(&r) {
+                break;
+            }
+            out.push(r);
+            hops += 1;
+            if hops > self.relation_types.len() {
+                break;
+            }
+            cur = self
+                .relation_types
+                .iter()
+                .find(|rt| rt.name == r)
+                .and_then(|rt| rt.subclass_of.as_deref());
+        }
+        out
+    }
+
     /// True when `a` and `b` are declared disjoint — directly or via any `subclass_of`
     /// ancestor on either side (symmetric and inherited).
     pub fn are_disjoint(&self, a: &str, b: &str) -> bool {
@@ -809,6 +837,23 @@ impl OntologySchema {
             }
         }
 
+        for rt in &self.relation_types {
+            if let Some(p) = &rt.subclass_of {
+                if !rel_names.contains(p.as_str()) {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "relation type '{}' has subclass_of '{}', which is not a relation type",
+                        rt.name, p
+                    )));
+                }
+                if self.is_sub_relation(p, &rt.name) {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "relation type '{}' is its own ancestor through subclass_of",
+                        rt.name
+                    )));
+                }
+            }
+        }
+
         for c in &self.constraints {
             self.check_constraint(c, &entity_names, &rel_names)?;
         }
@@ -888,19 +933,39 @@ impl OntologySchema {
                 if !is_entity {
                     return bad("target must be an entity type".into());
                 }
-                let rel = c.params.get("relation").and_then(Value::as_str);
-                match rel {
-                    Some(r) if rel_names.contains(r) => {}
+                let rel = match c.params.get("relation").and_then(Value::as_str) {
+                    Some(r) if rel_names.contains(r) => r,
                     _ => return bad("params.relation must name a relation type".into()),
-                }
-                if c.params.get("min").and_then(Value::as_u64).is_none()
-                    && c.params.get("max").and_then(Value::as_u64).is_none()
-                {
+                };
+                let min = c.params.get("min").and_then(Value::as_u64);
+                let max = c.params.get("max").and_then(Value::as_u64);
+                if min.is_none() && max.is_none() {
                     return bad("params needs integer min and/or max".into());
                 }
-                if let Some(d) = c.params.get("direction").and_then(Value::as_str) {
-                    if !matches!(d, "out" | "in") {
-                        return bad("params.direction must be 'out' or 'in'".into());
+                if let (Some(lo), Some(hi)) = (min, max) {
+                    if lo > hi {
+                        return bad(format!("params.min ({lo}) cannot exceed params.max ({hi})"));
+                    }
+                }
+                let incoming = match c.params.get("direction").and_then(Value::as_str) {
+                    None | Some("out") => false,
+                    Some("in") => true,
+                    Some(_) => return bad("params.direction must be 'out' or 'in'".into()),
+                };
+                if let Some(lo) = min.filter(|&m| m > 1) {
+                    if let Some(card) = self.cardinality_of(rel) {
+                        if !incoming && card.single_target() {
+                            return bad(format!(
+                                "outgoing min ({lo}) conflicts with '{rel}' cardinality '{}'",
+                                card.as_str()
+                            ));
+                        }
+                        if incoming && card.single_source() {
+                            return bad(format!(
+                                "incoming min ({lo}) conflicts with '{rel}' cardinality '{}'",
+                                card.as_str()
+                            ));
+                        }
                     }
                 }
             }
@@ -909,25 +974,53 @@ impl OntologySchema {
         Ok(())
     }
 
-    /// Relation cardinality, from `RelationTypeDef.cardinality` or a `cardinality` constraint.
+    /// Relation cardinality, combining `RelationTypeDef.cardinality` and `cardinality`
+    /// constraints from `relation` and all of its `subclass_of` ancestors
+    /// (`many_to_one` + `one_to_many` => `one_to_one`).
     pub fn cardinality_of(&self, relation: &str) -> Option<Cardinality> {
-        self.constraints
-            .iter()
-            .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Cardinality))
-            .filter(|c| c.target == relation)
-            .find_map(|c| {
-                c.params
+        let mut found = false;
+        let mut single_target = false;
+        let mut single_source = false;
+        let mut combine = |card: Cardinality| {
+            found = true;
+            single_target |= card.single_target();
+            single_source |= card.single_source();
+        };
+        for anc in self.relation_ancestors(relation) {
+            for c in self
+                .constraints
+                .iter()
+                .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Cardinality))
+                .filter(|c| c.target == anc)
+            {
+                if let Some(card) = c
+                    .params
                     .get("cardinality")
                     .and_then(Value::as_str)
                     .and_then(Cardinality::parse)
-            })
-            .or_else(|| {
-                self.relation_types
-                    .iter()
-                    .find(|r| r.name == relation)
-                    .and_then(|r| r.cardinality.as_deref())
-                    .and_then(Cardinality::parse)
-            })
+                {
+                    combine(card);
+                }
+            }
+            if let Some(card) = self
+                .relation_types
+                .iter()
+                .find(|r| r.name == anc)
+                .and_then(|r| r.cardinality.as_deref())
+                .and_then(Cardinality::parse)
+            {
+                combine(card);
+            }
+        }
+        if !found {
+            return None;
+        }
+        Some(match (single_target, single_source) {
+            (true, true) => Cardinality::OneToOne,
+            (true, false) => Cardinality::ManyToOne,
+            (false, true) => Cardinality::OneToMany,
+            (false, false) => Cardinality::ManyToMany,
+        })
     }
 
     pub fn canonical_hash(&self) -> String {
@@ -1336,5 +1429,125 @@ fn normalize_model_properties(props: Value) -> Value {
         ),
         Value::Object(m) => Value::Object(m.into_iter().map(|(k, d)| (k, to_def(d))).collect()),
         _ => Value::Object(Default::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relation_subclass_validation_and_inherited_cardinality() {
+        // Unknown parent rejected
+        let bad_unknown: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_unknown.validate(),
+            Err(EngineError::InvalidSchema(ref m)) if m.contains("HAS_PARENT")
+        ));
+
+        // Cyclic subclass_of rejected
+        let bad_cycle: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "A", "source": "Person", "target": "Person", "subclass_of": "B"},
+                {"name": "B", "source": "Person", "target": "Person", "subclass_of": "A"}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_cycle.validate(),
+            Err(EngineError::InvalidSchema(ref m)) if m.contains("ancestor")
+        ));
+
+        // Inherited and combined cardinality: many_to_one (parent) + one_to_many (child) => one_to_one
+        let ok: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "cardinality": "many_to_one"},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_ONLY_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_MOTHER", "cardinality": "one_to_many"}
+            ]
+        }))
+        .unwrap();
+        ok.validate().unwrap();
+        assert!(ok.is_sub_relation("HAS_ONLY_MOTHER", "HAS_PARENT"));
+        assert!(ok.is_sub_relation("HAS_MOTHER", "HAS_PARENT"));
+        assert!(!ok.is_sub_relation("HAS_PARENT", "HAS_MOTHER"));
+        assert_eq!(ok.cardinality_of("HAS_MOTHER"), Some(Cardinality::ManyToOne));
+        assert_eq!(
+            ok.cardinality_of("HAS_ONLY_MOTHER"),
+            Some(Cardinality::OneToOne)
+        );
+    }
+
+    #[test]
+    fn relation_count_contradictions_rejected() {
+        // min > max
+        let bad_bounds: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "KNOWS", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "KNOWS", "min": 3, "max": 2}}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_bounds.validate(),
+            Err(EngineError::InvalidSchema(_))
+        ));
+
+        // Outgoing min > 1 conflicts with inherited many_to_one
+        let bad_out: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "cardinality": "many_to_one"},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"}
+            ],
+            "constraints": [
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "HAS_MOTHER", "min": 2}}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_out.validate(),
+            Err(EngineError::InvalidSchema(ref m)) if m.contains("conflicts")
+        ));
+
+        // Incoming min > 1 conflicts with one_to_many
+        let bad_in: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "OWNS", "source": "Person", "target": "Person", "cardinality": "one_to_many"}
+            ],
+            "constraints": [
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "OWNS", "direction": "in", "min": 2}}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_in.validate(),
+            Err(EngineError::InvalidSchema(ref m)) if m.contains("conflicts")
+        ));
+
+        // Outgoing min > 1 on one_to_many is valid (single_source, not single_target)
+        let ok_out: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "OWNS", "source": "Person", "target": "Person", "cardinality": "one_to_many"}
+            ],
+            "constraints": [
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "OWNS", "min": 2}}
+            ]
+        }))
+        .unwrap();
+        ok_out.validate().unwrap();
     }
 }

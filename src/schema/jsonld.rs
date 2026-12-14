@@ -182,6 +182,10 @@ impl Reader {
                 || ((pred.starts_with(RDFS) || pred.starts_with(OWL))
                     && IRI_VALUED.contains(&super::turtle::local_name(&pred).as_str()))
                 || pred == format!("{RDF}type");
+            let default_dt = ty
+                .as_deref()
+                .filter(|t| !matches!(*t, "@id" | "@vocab" | "@json"))
+                .and_then(|t| ctx.vocab_iri(t).or_else(|| Some(ctx.id_iri(t))));
             let items: Vec<&Value> = match v {
                 Value::Array(a) => a.iter().collect(),
                 other => vec![other],
@@ -189,14 +193,14 @@ impl Reader {
             if list {
                 let terms: Vec<Term> = items
                     .iter()
-                    .map(|x| self.object(x, &ctx, iri_valued))
+                    .map(|x| self.object(x, &ctx, iri_valued, default_dt.as_deref()))
                     .collect();
                 let l = self.list(terms);
                 self.triples.push((subject.clone(), pred, l));
                 continue;
             }
             for x in items {
-                let o = self.object(x, &ctx, iri_valued);
+                let o = self.object(x, &ctx, iri_valued, default_dt.as_deref());
                 self.triples.push((subject.clone(), pred.clone(), o));
             }
         }
@@ -216,27 +220,70 @@ impl Reader {
         rest
     }
 
-    fn object(&mut self, v: &Value, ctx: &Ctx, iri_valued: bool) -> Term {
+    fn object(
+        &mut self,
+        v: &Value,
+        ctx: &Ctx,
+        iri_valued: bool,
+        default_dt: Option<&str>,
+    ) -> Term {
         match v {
             Value::String(s) if iri_valued => {
                 Term::Iri(ctx.vocab_iri(s).unwrap_or_else(|| ctx.id_iri(s)))
             }
-            Value::String(s) => Term::Literal(s.clone()),
-            Value::Object(m) if m.contains_key("@value") => Term::Literal(match &m["@value"] {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            }),
+            Value::String(s) => Term::literal(s.clone(), default_dt.map(str::to_string), None),
+            Value::Object(m) if m.contains_key("@value") => {
+                let val = match &m["@value"] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let lang = m
+                    .get("@language")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let dt = if lang.is_some() {
+                    None
+                } else {
+                    m.get("@type")
+                        .and_then(Value::as_str)
+                        .and_then(|t| ctx.vocab_iri(t).or_else(|| Some(ctx.id_iri(t))))
+                        .or_else(|| match &m["@value"] {
+                            Value::Bool(_) => Some(format!("{XSD}boolean")),
+                            Value::Number(n) => Some(if n.is_i64() || n.is_u64() {
+                                format!("{XSD}integer")
+                            } else {
+                                format!("{XSD}double")
+                            }),
+                            _ => default_dt.map(str::to_string),
+                        })
+                };
+                Term::literal(val, dt, lang)
+            }
             Value::Object(m) if m.contains_key("@list") => {
                 let items: Vec<Term> = match &m["@list"] {
-                    Value::Array(a) => a.iter().map(|x| self.object(x, ctx, iri_valued)).collect(),
-                    other => vec![self.object(other, ctx, iri_valued)],
+                    Value::Array(a) => a
+                        .iter()
+                        .map(|x| self.object(x, ctx, iri_valued, default_dt))
+                        .collect(),
+                    other => vec![self.object(other, ctx, iri_valued, default_dt)],
                 };
                 self.list(items)
             }
-            Value::Object(m) if m.contains_key("@set") => self.object(&m["@set"], ctx, iri_valued),
+            Value::Object(m) if m.contains_key("@set") => {
+                self.object(&m["@set"], ctx, iri_valued, default_dt)
+            }
             Value::Object(m) => self.node(m, ctx),
-            Value::Null => Term::Literal(String::new()),
-            other => Term::Literal(other.to_string()),
+            Value::Null => Term::plain_literal(String::new()),
+            Value::Bool(b) => Term::literal(b.to_string(), Some(format!("{XSD}boolean")), None),
+            Value::Number(n) => {
+                let dt = if n.is_i64() || n.is_u64() {
+                    format!("{XSD}integer")
+                } else {
+                    format!("{XSD}double")
+                };
+                Term::literal(n.to_string(), Some(dt), None)
+            }
+            other => Term::plain_literal(other.to_string()),
         }
     }
 
@@ -269,4 +316,73 @@ pub(crate) fn parse_terms(v: &Value) -> Result<Vec<Triple>, String> {
         _ => return Err("JSON-LD: expected an object or a list".into()),
     }
     Ok(r.triples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_language_datatype_and_class_one_of() {
+        let doc = json!({
+            "@context": {
+                "ex": "http://example.org/o#",
+                "rdfs": RDFS,
+                "owl": OWL,
+                "xsd": XSD
+            },
+            "@graph": [
+                {
+                    "@id": "ex:Sugar",
+                    "@type": "owl:Class",
+                    "rdfs:comment": [
+                        {"@value": "Sucre", "@language": "FR"},
+                        {"@value": "Sugar", "@language": "en"}
+                    ],
+                    "owl:oneOf": {
+                        "@list": [
+                            {"@id": "ex:Dry"},
+                            {"@id": "ex:Sweet"}
+                        ]
+                    }
+                },
+                {
+                    "@id": "ex:level",
+                    "@type": "owl:DatatypeProperty",
+                    "rdfs:domain": {"@id": "ex:Sugar"},
+                    "rdfs:range": {
+                        "@type": "rdfs:Datatype",
+                        "owl:oneOf": {
+                            "@list": [
+                                {"@value": "1", "@type": "xsd:integer"},
+                                {"@value": "2", "@type": "xsd:integer"}
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        let triples = parse_terms(&doc).unwrap();
+        assert!(triples.iter().any(|(_, _, o)| *o == Term::literal("Sucre", None, Some("fr".into()))));
+        assert!(triples.iter().any(|(_, _, o)| *o == Term::literal("1", Some(format!("{XSD}integer")), None)));
+        assert_ne!(
+            Term::literal("1", Some(format!("{XSD}integer")), None),
+            Term::plain_literal("1")
+        );
+
+        let (schema, w) = super::super::turtle::schema_from_triples(triples, "JSON-LD").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let sugar = schema.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        assert_eq!(sugar.description.as_deref(), Some("Sugar"));
+        assert_eq!(
+            sugar.properties["name"].enum_values,
+            Some(vec!["Dry".into(), "Sweet".into()])
+        );
+        assert_eq!(sugar.properties["level"].prop_type, "integer");
+        assert_eq!(
+            sugar.properties["level"].enum_values,
+            Some(vec!["1".into(), "2".into()])
+        );
+    }
 }

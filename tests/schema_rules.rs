@@ -468,3 +468,34 @@ fn aom_187_export_ontology_block_and_column_rules_are_read() {
         "{ws:#?}"
     );
 }
+
+#[test]
+fn owl_rules_json_ld_emits_disjoint_keys_cardinality_irreflexive_and_one_of() {
+    let out = run(OWL_RULES, "hybrid", &["-f", "json_ld"]);
+    let doc = json_of(&out);
+    let graph = doc["@graph"].as_array().unwrap();
+    let node = |id: &str| {
+        graph
+            .iter()
+            .find(|n| n["@id"] == id)
+            .unwrap_or_else(|| panic!("missing node {id}"))
+    };
+    let emp = node("urn:ontology-anything:vocab:Employee");
+    assert!(emp.get("owl:disjointWith").is_some(), "{emp}");
+    assert!(emp.get("owl:hasKey").is_some(), "{emp}");
+    let badge = node("urn:ontology-anything:vocab:badge");
+    let badge_types = badge["@type"].as_array().unwrap();
+    assert!(badge_types.contains(&json!("owl:FunctionalProperty")));
+    assert!(badge_types.contains(&json!("owl:InverseFunctionalProperty")));
+    let mentors = node("urn:ontology-anything:vocab:mentors");
+    assert!(mentors["@type"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("owl:IrreflexiveProperty")));
+    let level = node("urn:ontology-anything:vocab:level");
+    assert_eq!(level["rdfs:range"]["@type"], "rdfs:Datatype");
+    assert_eq!(
+        level["rdfs:range"]["owl:oneOf"]["@list"],
+        json!(["junior", "senior"])
+    );
+}

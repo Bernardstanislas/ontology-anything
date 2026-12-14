@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use crate::ir::{entity_identity, stable_entity_id, Entity, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
+use crate::schema::ConstraintKind;
 
 /// Base IRI used when the caller sets none. A URN needs no DNS; pass `--base-iri` (or the
 /// `base_iri` option) with your own namespace to publish the graph.
@@ -262,6 +263,23 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         if let Some(p) = &et.subclass_of {
             c.insert("rdfs:subClassOf".into(), json!({"@id": own_class(p)}));
         }
+        if !et.disjoint_with.is_empty() {
+            let disjoints: Vec<Value> = et
+                .disjoint_with
+                .iter()
+                .map(|d| json!({"@id": own_class(d)}))
+                .collect();
+            c.insert("owl:disjointWith".into(), Value::Array(disjoints));
+        }
+        let has_custom_keys = !et.keys.is_empty() && !(et.keys.len() == 1 && et.keys[0] == "name");
+        if has_custom_keys {
+            let key_list: Vec<Value> = et
+                .keys
+                .iter()
+                .map(|k| json!({"@id": format!("{}{k}", ns.vocab)}))
+                .collect();
+            c.insert("owl:hasKey".into(), json!({"@list": key_list}));
+        }
         let mut eq: Vec<Value> = Vec::new();
         if let Some(i) = et.iri.as_ref().filter(|i| **i != own_class(&et.name)) {
             eq.push(json!({"@id": i}));
@@ -275,22 +293,29 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
     // One declaration per property name. Several `rdfs:domain` values would mean their
     // intersection, so a property more than one type has gets a union domain, and a range
     // only when every type declares the same one.
-    let mut props: Vec<(&String, Vec<String>, Vec<&'static str>)> = Vec::new();
+    let mut props: Vec<(
+        &String,
+        Vec<String>,
+        Vec<&'static str>,
+        Vec<Option<&Vec<String>>>,
+    )> = Vec::new();
     for et in &ir.schema.entity_types {
         for (pn, pd) in &et.properties {
             let range = xsd_range(&pd.prop_type);
+            let ev = pd.enum_values.as_ref().filter(|v| !v.is_empty());
             match props.iter_mut().find(|(n, ..)| *n == pn) {
-                Some((_, doms, ranges)) => {
+                Some((_, doms, ranges, enums)) => {
                     doms.push(own_class(&et.name));
                     if !ranges.contains(&range) {
                         ranges.push(range);
                     }
+                    enums.push(ev);
                 }
-                None => props.push((pn, vec![own_class(&et.name)], vec![range])),
+                None => props.push((pn, vec![own_class(&et.name)], vec![range], vec![ev])),
             }
         }
     }
-    for (pn, doms, ranges) in props {
+    for (pn, doms, ranges, enums) in props {
         let mut p = Map::new();
         p.insert("@id".into(), json!(format!("{}{pn}", ns.vocab)));
         p.insert(
@@ -307,7 +332,27 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
                 json!({"@type": "owl:Class", "owl:unionOf": {"@list": members}})
             },
         );
-        if let [one] = ranges.as_slice() {
+        let common_enum: Option<&Vec<String>> = match enums.as_slice() {
+            [Some(first), rest @ ..] if rest.iter().all(|e| *e == Some(*first)) => Some(*first),
+            _ => None,
+        };
+        if let Some(vals) = common_enum {
+            let typed = match ranges.as_slice() {
+                [one] if *one != "xsd:string" => Some(*one),
+                _ => None,
+            };
+            let list: Vec<Value> = vals
+                .iter()
+                .map(|v| match typed {
+                    Some(dt) => json!({"@value": v, "@type": dt}),
+                    None => json!(v),
+                })
+                .collect();
+            p.insert(
+                "rdfs:range".into(),
+                json!({"@type": "rdfs:Datatype", "owl:oneOf": {"@list": list}}),
+            );
+        } else if let [one] = ranges.as_slice() {
             p.insert("rdfs:range".into(), json!({"@id": one}));
         }
         graph.push(Value::Object(p));
@@ -315,10 +360,22 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
     for rt in &ir.schema.relation_types {
         let mut p = Map::new();
         p.insert("@id".into(), json!(own_verb(&rt.name)));
-        p.insert(
-            "@type".into(),
-            json!(["rdf:Property", "owl:ObjectProperty"]),
-        );
+        let mut types: Vec<Value> = vec![json!("rdf:Property"), json!("owl:ObjectProperty")];
+        if let Some(card) = ir.schema.cardinality_of(&rt.name) {
+            if card.single_target() {
+                types.push(json!("owl:FunctionalProperty"));
+            }
+            if card.single_source() {
+                types.push(json!("owl:InverseFunctionalProperty"));
+            }
+        }
+        if ir.schema.constraints.iter().any(|c| {
+            ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Irreflexive)
+                && c.target == rt.name
+        }) {
+            types.push(json!("owl:IrreflexiveProperty"));
+        }
+        p.insert("@type".into(), Value::Array(types));
         p.insert("rdfs:label".into(), json!(rt.name));
         if let Some(d) = &rt.description {
             p.insert("rdfs:comment".into(), json!(d));
@@ -354,4 +411,216 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         root["held"] = json!(ir.held);
     }
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::OntologyIR;
+    use crate::schema::{jsonld, turtle, OntologySchema};
+
+    #[test]
+    fn emits_owl_rules_on_own_vocab_only_and_roundtrips() {
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {
+                    "name": "Person",
+                    "iri": "https://schema.org/Person",
+                    "disjoint_with": ["Company"],
+                    "keys": ["email"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "level": {"type": "string", "enum_values": ["junior", "senior"]},
+                        "rank": {"type": "integer", "enum_values": ["1", "2"]}
+                    }
+                },
+                {
+                    "name": "Company",
+                    "iri": "https://schema.org/Organization",
+                    "disjoint_with": ["Person"],
+                    "properties": {
+                        "name": {"type": "string"}
+                    }
+                }
+            ],
+            "relation_types": [
+                {
+                    "name": "WORKS_FOR",
+                    "source": "Person",
+                    "target": "Company",
+                    "cardinality": "many_to_one",
+                    "iri": "https://schema.org/worksFor"
+                },
+                {
+                    "name": "OWNS_BADGE",
+                    "source": "Person",
+                    "target": "Company",
+                    "cardinality": "one_to_one"
+                },
+                {
+                    "name": "EMPLOYED",
+                    "source": "Company",
+                    "target": "Person",
+                    "cardinality": "one_to_many"
+                },
+                {
+                    "name": "MENTORS",
+                    "source": "Person",
+                    "target": "Person"
+                }
+            ],
+            "constraints": [
+                {"kind": "irreflexive", "target": "MENTORS"}
+            ]
+        }))
+        .unwrap();
+        schema.validate().unwrap();
+
+        let meta: crate::ir::ExtractionMeta = serde_json::from_value(json!({
+            "input_modality": "text",
+            "schema_mode": "strict",
+            "extraction_strategy": "test",
+            "cache_hit": false,
+            "provider": "test",
+            "model_used": "test",
+            "elapsed_ms": 0
+        }))
+        .unwrap();
+        let ir = OntologyIR {
+            meta,
+            schema,
+            entities: Vec::new(),
+            relations: Vec::new(),
+            proposed_extensions: crate::ir::ProposedExtensions::default(),
+            source: crate::ir::SourceMetadata::default(),
+            passages: Vec::new(),
+            glossary: Vec::new(),
+            held: Vec::new(),
+        };
+        let doc = serialize_with_base(&ir, DEFAULT_BASE_IRI);
+        let graph = doc["@graph"].as_array().unwrap();
+
+        // Public IRIs must never carry schema rules directly.
+        for n in graph {
+            let id = n["@id"].as_str().unwrap_or_default();
+            if id.starts_with("https://schema.org/") {
+                for rule in [
+                    "owl:disjointWith",
+                    "owl:hasKey",
+                    "rdfs:subClassOf",
+                    "rdfs:domain",
+                    "rdfs:range",
+                ] {
+                    assert!(n.get(rule).is_none(), "public IRI {id} polluted with {rule}: {n}");
+                }
+            }
+        }
+
+        let node = |id: &str| {
+            graph
+                .iter()
+                .find(|n| n["@id"] == id)
+                .unwrap_or_else(|| panic!("missing node {id}"))
+        };
+
+        let person = node("urn:ontology-anything:vocab:Person");
+        assert_eq!(
+            person["owl:disjointWith"],
+            json!([{"@id": "urn:ontology-anything:vocab:Company"}])
+        );
+        assert_eq!(
+            person["owl:hasKey"],
+            json!({"@list": [{"@id": "urn:ontology-anything:vocab:email"}]})
+        );
+
+        let works_for = node("urn:ontology-anything:vocab:works_for");
+        let wf_types = works_for["@type"].as_array().unwrap();
+        assert!(wf_types.contains(&json!("owl:FunctionalProperty")));
+        assert!(!wf_types.contains(&json!("owl:InverseFunctionalProperty")));
+
+        let badge = node("urn:ontology-anything:vocab:owns_badge");
+        let badge_types = badge["@type"].as_array().unwrap();
+        assert!(badge_types.contains(&json!("owl:FunctionalProperty")));
+        assert!(badge_types.contains(&json!("owl:InverseFunctionalProperty")));
+
+        let employed = node("urn:ontology-anything:vocab:employed");
+        let emp_types = employed["@type"].as_array().unwrap();
+        assert!(!emp_types.contains(&json!("owl:FunctionalProperty")));
+        assert!(emp_types.contains(&json!("owl:InverseFunctionalProperty")));
+
+        let mentors = node("urn:ontology-anything:vocab:mentors");
+        assert!(mentors["@type"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("owl:IrreflexiveProperty")));
+
+        let level = node("urn:ontology-anything:vocab:level");
+        assert_eq!(
+            level["rdfs:range"],
+            json!({"@type": "rdfs:Datatype", "owl:oneOf": {"@list": ["junior", "senior"]}})
+        );
+        let rank = node("urn:ontology-anything:vocab:rank");
+        assert_eq!(
+            rank["rdfs:range"],
+            json!({
+                "@type": "rdfs:Datatype",
+                "owl:oneOf": {
+                    "@list": [
+                        {"@value": "1", "@type": "xsd:integer"},
+                        {"@value": "2", "@type": "xsd:integer"}
+                    ]
+                }
+            })
+        );
+
+        // Round-trip through `schema::jsonld` -> `schema::turtle::schema_from_triples`.
+        let triples = jsonld::parse_terms(&doc).unwrap();
+        let (rt_schema, warnings) = turtle::schema_from_triples(triples, "JSON-LD").unwrap();
+        for rule in [
+            "disjointWith",
+            "hasKey",
+            "Functional",
+            "Irreflexive",
+            "oneOf",
+        ] {
+            assert!(
+                !warnings.iter().any(|w| w.contains(rule)),
+                "round-trip should read {rule}: {warnings:?}"
+            );
+        }
+
+        let rt_person = rt_schema
+            .entity_types
+            .iter()
+            .find(|e| e.name == "Person")
+            .unwrap();
+        assert_eq!(rt_person.disjoint_with, vec!["Company"]);
+        assert_eq!(rt_person.keys, vec!["email"]);
+        assert_eq!(
+            rt_person.properties["level"].enum_values,
+            Some(vec!["junior".into(), "senior".into()])
+        );
+        assert_eq!(rt_person.properties["rank"].prop_type, "integer");
+        assert_eq!(
+            rt_person.properties["rank"].enum_values,
+            Some(vec!["1".into(), "2".into()])
+        );
+        assert_eq!(
+            rt_schema.cardinality_of("WORKS_FOR"),
+            Some(crate::schema::Cardinality::ManyToOne)
+        );
+        assert_eq!(
+            rt_schema.cardinality_of("OWNS_BADGE"),
+            Some(crate::schema::Cardinality::OneToOne)
+        );
+        assert_eq!(
+            rt_schema.cardinality_of("EMPLOYED"),
+            Some(crate::schema::Cardinality::OneToMany)
+        );
+        assert!(rt_schema
+            .constraints
+            .iter()
+            .any(|c| c.kind == "irreflexive" && c.target == "MENTORS"));
+    }
 }

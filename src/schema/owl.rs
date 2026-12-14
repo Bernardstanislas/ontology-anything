@@ -20,8 +20,28 @@ pub(crate) enum Node {
     /// A functor and its arguments; `""` for a bare `( ... )` group (`HasKey`).
     App(String, Vec<Node>),
     Iri(String),
-    Lit(String),
+    Lit {
+        value: String,
+        datatype: Option<String>,
+        lang: Option<String>,
+    },
     Anon(String),
+}
+
+impl Node {
+    fn plain_lit(value: impl Into<String>) -> Self {
+        Node::Lit {
+            value: value.into(),
+            datatype: None,
+            lang: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RawDatatype {
+    Iri(String),
+    Pname(String),
 }
 
 fn standard_prefixes() -> HashMap<String, String> {
@@ -50,7 +70,11 @@ enum FTok {
     Close,
     Eq,
     Iri(String),
-    Lit(String),
+    Lit {
+        value: String,
+        datatype: Option<RawDatatype>,
+        lang: Option<String>,
+    },
     Word(String),
 }
 
@@ -92,8 +116,13 @@ fn lex_functional(src: &str) -> Result<Vec<FTok>, String> {
             }
             '"' => {
                 let (v, next) = quoted(&c, i)?;
-                i = skip_literal_suffix(&c, next);
-                out.push(FTok::Lit(v));
+                let (datatype, lang, after) = parse_literal_suffix(&c, next)?;
+                i = after;
+                out.push(FTok::Lit {
+                    value: v,
+                    datatype,
+                    lang,
+                });
             }
             _ => {
                 let s = i;
@@ -127,29 +156,58 @@ fn quoted(c: &[char], at: usize) -> Result<(String, usize), String> {
     Ok((v, i + 1))
 }
 
-/// Skips `^^datatype` or `@lang` after a literal.
-fn skip_literal_suffix(c: &[char], mut i: usize) -> usize {
+/// Parses `^^datatype` or `@lang` after a literal, returning `(datatype, lang, next_index)`.
+fn parse_literal_suffix(
+    c: &[char],
+    mut i: usize,
+) -> Result<(Option<RawDatatype>, Option<String>, usize), String> {
     if c.get(i) == Some(&'^') && c.get(i + 1) == Some(&'^') {
         i += 2;
         if c.get(i) == Some(&'<') {
+            let s = i + 1;
             while i < c.len() && c[i] != '>' {
                 i += 1;
             }
+            if i >= c.len() {
+                return Err("a datatype IRI is missing its '>'".into());
+            }
+            let iri: String = c[s..i].iter().collect();
             i += 1;
+            return Ok((Some(RawDatatype::Iri(iri)), None, i));
         } else {
+            let s = i;
             while i < c.len()
                 && !c[i].is_whitespace()
                 && !matches!(c[i], '(' | ')' | ',' | '}' | ']')
             {
                 i += 1;
             }
+            let pn: String = c[s..i].iter().collect();
+            let dt = (!pn.is_empty()).then_some(RawDatatype::Pname(pn));
+            return Ok((dt, None, i));
         }
     } else if c.get(i) == Some(&'@') {
+        i += 1;
+        let s = i;
         while i < c.len() && !c[i].is_whitespace() && !matches!(c[i], '(' | ')' | ',' | '}' | ']') {
             i += 1;
         }
+        let tag: String = c[s..i].iter().collect();
+        let lang = (!tag.is_empty()).then(|| tag.to_ascii_lowercase());
+        return Ok((None, lang, i));
     }
-    i
+    Ok((None, None, i))
+}
+
+fn resolve_raw_datatype(
+    dt: Option<RawDatatype>,
+    prefixes: &HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    match dt {
+        Some(RawDatatype::Iri(iri)) => Ok(Some(iri)),
+        Some(RawDatatype::Pname(pn)) => expand(prefixes, &pn).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Parses OWL 2 Functional Syntax into its axioms.
@@ -202,7 +260,15 @@ fn f_node(
     *at += 1;
     match t {
         FTok::Iri(i) => Ok(Node::Iri(i)),
-        FTok::Lit(v) => Ok(Node::Lit(v)),
+        FTok::Lit {
+            value,
+            datatype,
+            lang,
+        } => Ok(Node::Lit {
+            value,
+            datatype: resolve_raw_datatype(datatype, prefixes)?,
+            lang,
+        }),
         FTok::Open => {
             let mut args = Vec::new();
             while toks.get(*at).is_some_and(|t| *t != FTok::Close) {
@@ -225,7 +291,7 @@ fn f_node(
         }
         FTok::Word(w) if w.starts_with("_:") => Ok(Node::Anon(w[2..].to_string())),
         FTok::Word(w) if w.contains(':') => Ok(Node::Iri(expand(prefixes, &w)?)),
-        FTok::Word(w) => Ok(Node::Lit(w)),
+        FTok::Word(w) => Ok(Node::plain_lit(w)),
         other => Err(format!("Functional Syntax: unexpected {other:?}")),
     }
 }
@@ -296,7 +362,35 @@ fn x_node(
     match l {
         "IRI" => return Ok(Node::Iri(resolve(base, el.text.trim()))),
         "AbbreviatedIRI" => return expand(prefixes, el.text.trim()).map(Node::Iri),
-        "Literal" => return Ok(Node::Lit(el.text.clone())),
+        "Literal" => {
+            let lang = el
+                .attr(XML_NS, "lang")
+                .or_else(|| el.attr_any("lang"))
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty());
+            let datatype = if lang.is_some() {
+                None
+            } else if let Some(dt) = el.attr_any("datatypeIRI") {
+                if dt.contains("://") || dt.starts_with("urn:") {
+                    Some(dt.to_string())
+                } else if let Some((p, _)) = dt.split_once(':') {
+                    if prefixes.contains_key(p) {
+                        Some(expand(prefixes, dt)?)
+                    } else {
+                        Some(resolve(base, dt))
+                    }
+                } else {
+                    Some(resolve(base, dt))
+                }
+            } else {
+                None
+            };
+            return Ok(Node::Lit {
+                value: el.text.clone(),
+                datatype,
+                lang,
+            });
+        }
         "AnonymousIndividual" => {
             return Ok(Node::Anon(el.attr_any("nodeID").unwrap_or("a").to_string()))
         }
@@ -304,7 +398,7 @@ fn x_node(
     }
     let mut args = Vec::new();
     if let Some(n) = el.attr_any("cardinality") {
-        args.push(Node::Lit(n.to_string()));
+        args.push(Node::plain_lit(n));
     }
     for c in &el.children {
         args.push(x_node(c, base, prefixes, l == "Declaration")?);
@@ -317,7 +411,11 @@ fn x_node(
 #[derive(Debug, Clone, PartialEq)]
 enum MTok {
     Iri(String),
-    Lit(String),
+    Lit {
+        value: String,
+        datatype: Option<RawDatatype>,
+        lang: Option<String>,
+    },
     Punct(char),
     Word(String),
 }
@@ -389,8 +487,13 @@ fn lex_manchester(src: &str) -> Result<Vec<MTok>, String> {
             }
             '"' => {
                 let (v, next) = quoted(&c, i)?;
-                i = skip_literal_suffix(&c, next);
-                out.push(MTok::Lit(v));
+                let (datatype, lang, after) = parse_literal_suffix(&c, next)?;
+                i = after;
+                out.push(MTok::Lit {
+                    value: v,
+                    datatype,
+                    lang,
+                });
             }
             _ => {
                 let s = i;
@@ -508,10 +611,18 @@ impl Man {
                 while self.peek().is_some_and(|t| *t != MTok::Punct('}')) {
                     match self.peek().cloned() {
                         Some(MTok::Punct(',')) => self.at += 1,
-                        Some(MTok::Lit(v)) => {
+                        Some(MTok::Lit {
+                            value,
+                            datatype,
+                            lang,
+                        }) => {
                             literal = true;
                             self.at += 1;
-                            items.push(Node::Lit(v));
+                            items.push(Node::Lit {
+                                value,
+                                datatype: resolve_raw_datatype(datatype, &self.prefixes)?,
+                                lang,
+                            });
                         }
                         _ => items.push(self.name()?),
                     }
@@ -520,9 +631,17 @@ impl Man {
                 let kind = if literal { "DataOneOf" } else { "ObjectOneOf" };
                 return Ok(Node::App(kind.into(), items));
             }
-            Some(MTok::Lit(v)) => {
+            Some(MTok::Lit {
+                value,
+                datatype,
+                lang,
+            }) => {
                 self.at += 1;
-                return Ok(Node::Lit(v));
+                return Ok(Node::Lit {
+                    value,
+                    datatype: resolve_raw_datatype(datatype, &self.prefixes)?,
+                    lang,
+                });
             }
             _ => {}
         }
@@ -555,7 +674,7 @@ impl Man {
         let w = w.to_string();
         self.at += 1;
         let data = |n: &Node| match n {
-            Node::Lit(_) => true,
+            Node::Lit { .. } => true,
             Node::Iri(i) => i.starts_with(XSD) || *i == format!("{RDFS}Literal"),
             Node::App(k, _) => k.starts_with("Data") || k == "DatatypeRestriction",
             _ => false,
@@ -597,7 +716,7 @@ impl Man {
                         ))
                     }
                 };
-                let mut args = vec![Node::Lit(n), p];
+                let mut args = vec![Node::plain_lit(n), p];
                 let mut is_data = false;
                 if filler_follows(self) {
                     let f = self.prim()?;
@@ -643,9 +762,17 @@ impl Man {
             }
             let p = self.name()?;
             let v = match self.peek().cloned() {
-                Some(MTok::Lit(v)) => {
+                Some(MTok::Lit {
+                    value,
+                    datatype,
+                    lang,
+                }) => {
                     self.at += 1;
-                    Node::Lit(v)
+                    Node::Lit {
+                        value,
+                        datatype: resolve_raw_datatype(datatype, &self.prefixes)?,
+                        lang,
+                    }
                 }
                 _ => self.name()?,
             };
@@ -751,12 +878,14 @@ impl Man {
                 let items = self.list(|m| match m.peek().cloned() {
                     Some(MTok::Word(w)) => {
                         m.at += 1;
-                        Ok(Node::Lit(w))
+                        Ok(Node::plain_lit(w))
                     }
                     other => Err(format!("Characteristics: expected a word, found {other:?}")),
                 })?;
                 for c in items {
-                    let Node::Lit(c) = c else { continue };
+                    let Node::Lit { value: c, .. } = c else {
+                        continue;
+                    };
                     let ax = match (c.as_str(), obj) {
                         ("Functional", _) => format!("Functional{pre}Property"),
                         (other, true) => format!("{other}ObjectProperty"),
@@ -777,9 +906,17 @@ impl Man {
                     }
                     let p = self.name()?;
                     let v = match self.peek().cloned() {
-                        Some(MTok::Lit(v)) => {
+                        Some(MTok::Lit {
+                            value,
+                            datatype,
+                            lang,
+                        }) => {
                             self.at += 1;
-                            Node::Lit(v)
+                            Node::Lit {
+                                value,
+                                datatype: resolve_raw_datatype(datatype, &self.prefixes)?,
+                                lang,
+                            }
                         }
                         _ => self.name()?,
                     };
@@ -930,7 +1067,11 @@ impl Emit {
     fn term(&mut self, n: &Node) -> Term {
         match n {
             Node::Iri(i) => Term::Iri(i.clone()),
-            Node::Lit(v) => Term::Literal(v.clone()),
+            Node::Lit {
+                value,
+                datatype,
+                lang,
+            } => Term::literal(value.clone(), datatype.clone(), lang.clone()),
             Node::Anon(a) => Term::Blank(format!("a{a}")),
             Node::App(k, args) => self.expression(k, args),
         }
@@ -952,7 +1093,7 @@ impl Emit {
     }
 
     fn expression(&mut self, k: &str, args: &[Node]) -> Term {
-        let arg = |i: usize| args.get(i).cloned().unwrap_or(Node::Lit(String::new()));
+        let arg = |i: usize| args.get(i).cloned().unwrap_or_else(|| Node::plain_lit(""));
         match k {
             "ObjectSomeValuesFrom" | "DataSomeValuesFrom" => {
                 let f = self.term(&arg(1));
@@ -966,9 +1107,13 @@ impl Emit {
                 let f = self.term(&arg(1));
                 self.restriction(&arg(0), vec![("hasValue", f)])
             }
-            "ObjectHasSelf" => {
-                self.restriction(&arg(0), vec![("hasSelf", Term::Literal("true".into()))])
-            }
+            "ObjectHasSelf" => self.restriction(
+                &arg(0),
+                vec![(
+                    "hasSelf",
+                    Term::literal("true", Some(format!("{XSD}boolean")), None),
+                )],
+            ),
             "ObjectMinCardinality"
             | "ObjectMaxCardinality"
             | "ObjectExactCardinality"
@@ -1051,7 +1196,7 @@ impl Emit {
                 self.add(
                     b.clone(),
                     owl("withRestrictions"),
-                    Term::Literal(String::new()),
+                    Term::plain_literal(""),
                 );
                 b
             }
@@ -1071,7 +1216,8 @@ impl Emit {
             .cloned()
             .collect();
         let ty = format!("{RDF}type");
-        let t = |e: &mut Emit, i: usize| e.term(args.get(i).unwrap_or(&Node::Lit(String::new())));
+        let empty = Node::plain_lit("");
+        let t = |e: &mut Emit, i: usize| e.term(args.get(i).unwrap_or(&empty));
         let pair = |e: &mut Emit, pred: &str| {
             for w in args.windows(2) {
                 let (a, b) = (e.term(&w[0]), e.term(&w[1]));
@@ -1264,5 +1410,102 @@ ObjectProperty: p
         assert!(ax
             .iter()
             .any(|a| matches!(a, Node::App(k, _) if k == "FunctionalObjectProperty")));
+    }
+
+    #[test]
+    fn functional_owlxml_manchester_preserve_literals_and_object_one_of() {
+        // Functional Syntax
+        let ofn = r##"Prefix(:=<http://ex.org/o#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Ontology(<http://ex.org/o>
+  Declaration(Class(:Sugar))
+  Declaration(DataProperty(:rank))
+  AnnotationAssertion(rdfs:comment :Sugar "Sucre"@FR)
+  AnnotationAssertion(rdfs:comment :Sugar "Sugar"@en)
+  EquivalentClasses(:Sugar ObjectOneOf(:Dry :Sweet))
+  DataPropertyDomain(:rank :Sugar)
+  DataPropertyRange(:rank DataOneOf("1"^^xsd:integer "2"^^xsd:integer))
+)"##;
+        let ax = parse_functional(ofn).unwrap();
+        let (triples, w1) = axioms_to_triples(&ax, "OWL Functional Syntax");
+        assert!(w1.is_empty(), "{w1:?}");
+        let (s, w2) = super::super::turtle::schema_from_triples(triples, "OWL Functional").unwrap();
+        assert!(w2.is_empty(), "{w2:?}");
+        let sugar = s.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        assert_eq!(sugar.description.as_deref(), Some("Sugar"));
+        assert_eq!(
+            sugar.properties["name"].enum_values,
+            Some(vec!["Dry".into(), "Sweet".into()])
+        );
+        assert_eq!(sugar.properties["rank"].prop_type, "integer");
+
+        // OWL/XML
+        let owx = r##"<Ontology xmlns="http://www.w3.org/2002/07/owl#" ontologyIRI="http://ex.org/o">
+  <Prefix name="" IRI="http://ex.org/o#"/>
+  <Prefix name="xsd" IRI="http://www.w3.org/2001/XMLSchema#"/>
+  <Prefix name="rdfs" IRI="http://www.w3.org/2000/01/rdf-schema#"/>
+  <Declaration><Class IRI="#Sugar"/></Declaration>
+  <Declaration><DataProperty IRI="#rank"/></Declaration>
+  <AnnotationAssertion>
+    <AnnotationProperty abbreviatedIRI="rdfs:comment"/>
+    <IRI>#Sugar</IRI>
+    <Literal xml:lang="fr">Sucre</Literal>
+  </AnnotationAssertion>
+  <AnnotationAssertion>
+    <AnnotationProperty abbreviatedIRI="rdfs:comment"/>
+    <IRI>#Sugar</IRI>
+    <Literal xml:lang="EN">Sugar</Literal>
+  </AnnotationAssertion>
+  <EquivalentClasses>
+    <Class IRI="#Sugar"/>
+    <ObjectOneOf><NamedIndividual IRI="#Dry"/><NamedIndividual IRI="#Sweet"/></ObjectOneOf>
+  </EquivalentClasses>
+  <DataPropertyDomain><DataProperty IRI="#rank"/><Class IRI="#Sugar"/></DataPropertyDomain>
+  <DataPropertyRange>
+    <DataProperty IRI="#rank"/>
+    <DataOneOf>
+      <Literal datatypeIRI="http://www.w3.org/2001/XMLSchema#integer">1</Literal>
+      <Literal datatypeIRI="http://www.w3.org/2001/XMLSchema#integer">2</Literal>
+    </DataOneOf>
+  </DataPropertyRange>
+</Ontology>"##;
+        let ax = parse_owl_xml(owx).unwrap();
+        let (triples, w1) = axioms_to_triples(&ax, "OWL/XML");
+        assert!(w1.is_empty(), "{w1:?}");
+        let (s, w2) = super::super::turtle::schema_from_triples(triples, "OWL/XML").unwrap();
+        assert!(w2.is_empty(), "{w2:?}");
+        let sugar = s.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        assert_eq!(sugar.description.as_deref(), Some("Sugar"));
+        assert_eq!(
+            sugar.properties["name"].enum_values,
+            Some(vec!["Dry".into(), "Sweet".into()])
+        );
+        assert_eq!(sugar.properties["rank"].prop_type, "integer");
+
+        // Manchester Syntax
+        let omn = r##"Prefix: : <http://ex.org/o#>
+Prefix: xsd: <http://www.w3.org/2001/XMLSchema#>
+Prefix: rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+Class: Sugar
+    Annotations: rdfs:comment "Sucre"@fr, rdfs:comment "Sugar"@en
+    EquivalentTo: {Dry, Sweet}
+DataProperty: rank
+    Domain: Sugar
+    Range: {"1"^^xsd:integer, "2"^^xsd:integer}
+"##;
+        let (ax, unread) = parse_manchester(omn).unwrap();
+        assert!(unread.is_empty(), "{unread:?}");
+        let (triples, w1) = axioms_to_triples(&ax, "Manchester");
+        assert!(w1.is_empty(), "{w1:?}");
+        let (s, w2) = super::super::turtle::schema_from_triples(triples, "Manchester").unwrap();
+        assert!(w2.is_empty(), "{w2:?}");
+        let sugar = s.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        assert_eq!(sugar.description.as_deref(), Some("Sugar"));
+        assert_eq!(
+            sugar.properties["name"].enum_values,
+            Some(vec!["Dry".into(), "Sweet".into()])
+        );
+        assert_eq!(sugar.properties["rank"].prop_type, "integer");
     }
 }

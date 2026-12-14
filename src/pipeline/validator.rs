@@ -421,21 +421,23 @@ fn check_cardinality(
         if ended(rel) {
             continue;
         }
-        let card = *cards
-            .entry(rel.relation_type.as_str())
-            .or_insert_with(|| schema.cardinality_of(&rel.relation_type));
-        let Some(card) = card else { continue };
-        if card.single_target() {
-            by_source
-                .entry((rel.relation_type.as_str(), rel.source_id.as_str()))
-                .or_default()
-                .push(rel);
-        }
-        if card.single_source() {
-            by_target
-                .entry((rel.relation_type.as_str(), rel.target_id.as_str()))
-                .or_default()
-                .push(rel);
+        for anc in schema.relation_ancestors(&rel.relation_type) {
+            let card = *cards
+                .entry(anc)
+                .or_insert_with(|| schema.cardinality_of(anc));
+            let Some(card) = card else { continue };
+            if card.single_target() {
+                by_source
+                    .entry((anc, rel.source_id.as_str()))
+                    .or_default()
+                    .push(rel);
+            }
+            if card.single_source() {
+                by_target
+                    .entry((anc, rel.target_id.as_str()))
+                    .or_default()
+                    .push(rel);
+            }
         }
     }
     let mut report = |groups: HashMap<(&str, &str), Vec<&Relation>>, side: &str| {
@@ -617,17 +619,23 @@ fn check_constraint(
         // Checked once per relation type in `check_cardinality`.
         ConstraintKind::Cardinality => {}
         ConstraintKind::Irreflexive => {
-            for r in relations.iter().filter(|r| r.relation_type == ty) {
+            for r in relations
+                .iter()
+                .filter(|r| schema.is_sub_relation(&r.relation_type, ty))
+            {
                 if r.source_id == r.target_id {
-                    out.push(violation(
-                        "relation",
-                        &r.id,
-                        "CONSTRAINT_IRREFLEXIVE",
+                    let msg = if r.relation_type == ty {
                         format!(
                             "relation '{}' of type '{ty}' links '{}' to itself",
                             r.id, r.source_id
-                        ),
-                    ));
+                        )
+                    } else {
+                        format!(
+                            "relation '{}' of type '{}' (sub-relation of '{ty}') links '{}' to itself",
+                            r.id, r.relation_type, r.source_id
+                        )
+                    };
+                    out.push(violation("relation", &r.id, "CONSTRAINT_IRREFLEXIVE", msg));
                 }
             }
         }
@@ -638,8 +646,29 @@ fn check_constraint(
             let incoming = c.params.get("direction").and_then(Value::as_str) == Some("in");
             let min = c.params.get("min").and_then(Value::as_u64);
             let max = c.params.get("max").and_then(Value::as_u64);
+            let class_filter = c.params.get("class").and_then(Value::as_str);
+            let entity_type_by_id: HashMap<&str, &str> = if class_filter.is_some() {
+                entities
+                    .iter()
+                    .map(|e| (e.id.as_str(), e.entity_type.as_str()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let mut counts: HashMap<&str, u64> = HashMap::new();
-            for r in relations.iter().filter(|r| r.relation_type == rel) {
+            for r in relations
+                .iter()
+                .filter(|r| schema.is_sub_relation(&r.relation_type, rel))
+            {
+                if let Some(req_class) = class_filter {
+                    let other_id = if incoming { &r.source_id } else { &r.target_id };
+                    let matches = entity_type_by_id
+                        .get(other_id.as_str())
+                        .is_some_and(|ot| schema.is_a(ot, req_class));
+                    if !matches {
+                        continue;
+                    }
+                }
                 let end = if incoming { &r.target_id } else { &r.source_id };
                 *counts.entry(end.as_str()).or_default() += 1;
             }
@@ -1022,5 +1051,90 @@ mod tests {
         ];
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
         assert!(v.is_empty(), "{v:#?}");
+    }
+
+    #[test]
+    fn inherited_cardinality_detects_cross_subrelation_conflict() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "cardinality": "many_to_one"},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_FATHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"}
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        let ents = vec![
+            ent("c", "Person", json!({"name": "Child"})),
+            ent("a", "Person", json!({"name": "Alice"})),
+            ent("b", "Person", json!({"name": "Bob"})),
+        ];
+        // Active HAS_MOTHER -> Alice and HAS_FATHER -> Bob violate functional HAS_PARENT.
+        let rels = vec![
+            rel("r1", "HAS_MOTHER", "c", "a", json!({})),
+            rel("r2", "HAS_FATHER", "c", "b", json!({})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
+        assert!(
+            v.iter().any(|x| x.code == "CARDINALITY_VIOLATION"),
+            "expected inherited CARDINALITY_VIOLATION, got {v:#?}"
+        );
+
+        // Ended edge (`valid_until`) is still excluded.
+        let rels_ended = vec![
+            rel("r1", "HAS_MOTHER", "c", "a", json!({"valid_until": "2020-01-01"})),
+            rel("r2", "HAS_FATHER", "c", "b", json!({})),
+        ];
+        let v_ok = validate_graph(&s, SchemaMode::Strict, &ents, &rels_ended);
+        assert!(v_ok.is_empty(), "{v_ok:#?}");
+    }
+
+    #[test]
+    fn subrelation_irreflexive_and_qualified_relation_count() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person"},
+                {"name": "Manager", "subclass_of": "Person"},
+                {"name": "Bot"}
+            ],
+            "relation_types": [
+                {"name": "REPORTS_TO", "source": "Person", "target": "*"},
+                {"name": "DIRECTLY_REPORTS_TO", "source": "Person", "target": "*", "subclass_of": "REPORTS_TO"}
+            ],
+            "constraints": [
+                {"kind": "irreflexive", "target": "REPORTS_TO"},
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "REPORTS_TO", "min": 1, "class": "Person"}}
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        let ents = vec![
+            ent("p1", "Person", json!({"name": "Alice"})),
+            ent("m1", "Manager", json!({"name": "Bob"})),
+            ent("p2", "Person", json!({"name": "Carol"})),
+            ent("bot", "Bot", json!({"name": "HelperBot"})),
+        ];
+        let rels = vec![
+            // p1 -> m1 via sub-relation satisfies min:1 class:Person (Manager is_a Person)
+            rel("r1", "DIRECTLY_REPORTS_TO", "p1", "m1", json!({})),
+            // m1 -> m1 via sub-relation violates irreflexive on REPORTS_TO
+            rel("r2", "DIRECTLY_REPORTS_TO", "m1", "m1", json!({})),
+            // p2 -> bot does NOT satisfy class:Person
+            rel("r3", "DIRECTLY_REPORTS_TO", "p2", "bot", json!({})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
+        assert!(
+            v.iter().any(|x| x.code == "CONSTRAINT_IRREFLEXIVE" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter().any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p2"),
+            "{v:#?}"
+        );
+        assert!(
+            !v.iter().any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p1"),
+            "p1 should satisfy relation_count via sub-relation to Manager: {v:#?}"
+        );
     }
 }
