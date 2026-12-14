@@ -59,7 +59,7 @@ const NEGATION_CUES: &str = r"(?ix)
         | ne | pas | jamais
         | nunca | no\s+es
     )\b
-    | \bn['’]\p{L}
+    | \bn['’][aeiouyhàâéèêëîïôœùûü]
     | ไม่ได้ | 아니 | 않았 | 않는 | 없다 | 아닌 | 不是 | 没有 | 从未
 ";
 
@@ -821,6 +821,8 @@ mod tests {
             "Annotated records remain valid.",
             "Eine kleine Firma in Berlin.",
             "Anne's team launched the product.",
+            "Anne works in N'Djamena.",
+            "N'Golo plays for Chelsea.",
         ] {
             assert!(
                 !has_negation(positive),

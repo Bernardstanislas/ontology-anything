@@ -34,7 +34,7 @@ fn key_sets<'a>(schema: &'a OntologySchema, ty: &str) -> Vec<Vec<&'a str>> {
         if ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Unique)
             && schema.is_a(ty, c.split_target().0)
         {
-            if let Some(p) = c.property() {
+            if let Some(p) = c.property().filter(|p| *p != "name") {
                 sets.push(vec![p]);
             }
         }
@@ -90,7 +90,7 @@ impl<'a> Groups<'a> {
         let entities = entities.into_iter();
         let mut defs = HashMap::new();
         let mut strong = HashMap::new();
-        let mut names = HashMap::new();
+        let mut names: HashMap<(&str, String), Vec<usize>> = HashMap::new();
         let mut by_key = Vec::new();
         let mut by_name = Vec::new();
         let mut fields = Vec::with_capacity(entities.size_hint().0);
@@ -116,14 +116,36 @@ impl<'a> Groups<'a> {
             for name in e.display_name().iter().chain(&e.aliases) {
                 let name = normalize(name);
                 if !name.is_empty() {
-                    if let Some(j) = names.insert((ty, name), i) {
-                        by_name.push((i, j));
+                    let bucket = names.entry((ty, name)).or_default();
+                    if bucket.last() != Some(&i) {
+                        bucket.push(i);
                     }
                 }
             }
         }
         drop(strong);
-        drop(names);
+        for bucket in names.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            let first = bucket[0];
+            // If the bucket contains a member whose fields conflict with `first`, link
+            // every member to both `first` and that conflicting representative so an
+            // unkeyed homonym is connected to both sides and never picks one arbitrarily.
+            let conflict_rep = bucket[1..].iter().copied().find(|&j| {
+                fields[first].iter().any(|(p, v)| {
+                    fields[j].iter().any(|(p2, v2)| p == p2 && v != v2)
+                })
+            });
+            for &i in &bucket[1..] {
+                by_name.push((i, first));
+                if let Some(rep) = conflict_rep {
+                    if i != rep {
+                        by_name.push((i, rep));
+                    }
+                }
+            }
+        }
         let mut groups = Groups {
             roots: (0..fields.len()).collect(),
             fields,
@@ -136,12 +158,42 @@ impl<'a> Groups<'a> {
     /// Validate a whole connected component before accepting weaker links.
     /// Otherwise an unkeyed mention between two homonyms would attach to
     /// whichever one happened to be processed first.
+    ///
+    /// Links whose two existing groups already have conflicting key fields are
+    /// dropped before forming components so an invalid pair cannot poison an
+    /// unrelated, unambiguous single-candidate link into one of those groups.
     pub fn join(&mut self, links: Vec<(usize, usize)>) {
         if links.is_empty() {
             return;
         }
+        let mut cur_fields: HashMap<usize, Vec<(&'a str, &String)>> = HashMap::new();
+        for (i, fields) in self.fields.iter().enumerate() {
+            if fields.is_empty() {
+                continue;
+            }
+            let r = root(&mut self.roots, i);
+            self.roots[i] = r;
+            let entry = cur_fields.entry(r).or_default();
+            for (p, v) in fields {
+                entry.push((p, v));
+            }
+        }
+        let directly_conflicts = |ra: usize, rb: usize| -> bool {
+            if ra == rb {
+                return false;
+            }
+            let (Some(fa), Some(fb)) = (cur_fields.get(&ra), cur_fields.get(&rb)) else {
+                return false;
+            };
+            fa.iter()
+                .any(|(pa, va)| fb.iter().any(|(pb, vb)| pa == pb && va != vb))
+        };
         let mut proposed = self.roots.clone();
         for (i, j) in links {
+            let (ra, rb) = (root(&mut self.roots, i), root(&mut self.roots, j));
+            if directly_conflicts(ra, rb) {
+                continue;
+            }
             let (a, b) = (root(&mut proposed, i), root(&mut proposed, j));
             proposed[a.max(b)] = a.min(b);
         }
@@ -161,5 +213,190 @@ impl<'a> Groups<'a> {
                 *old = new;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{merge_parts, OntologyIR, ProposedExtensions, SourceMetadata};
+    use crate::schema::{EntityTypeDef, PropertyDef, SchemaConstraint};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn make_entity(id: &str, ty: &str, props: &[(&str, &str)], aliases: &[&str]) -> Entity {
+        let mut map = BTreeMap::new();
+        for (k, v) in props {
+            map.insert((*k).to_string(), json!(v));
+        }
+        Entity {
+            id: id.to_string(),
+            entity_type: ty.to_string(),
+            properties: map,
+            aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+            provenance: vec![],
+            confidence: None,
+            lineage: None,
+        }
+    }
+
+    #[test]
+    fn unique_name_constraint_still_allows_alias_merge() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "name".into(),
+            PropertyDef {
+                prop_type: "string".into(),
+                required: true,
+                description: None,
+                enum_values: None,
+                unit: None,
+            },
+        );
+        let schema = OntologySchema {
+            entity_types: vec![EntityTypeDef {
+                name: "Product".into(),
+                description: None,
+                properties: props,
+                keys: vec!["name".into()],
+                synonyms: vec![],
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+                disjoint_with: vec![],
+            }],
+            relation_types: vec![],
+            constraints: vec![SchemaConstraint {
+                kind: "unique".into(),
+                target: "Product.name".into(),
+                params: Value::Null,
+            }],
+        };
+        let entities = [
+            make_entity("p1", "Product", &[("name", "Acme Widget")], &["AW"]),
+            make_entity("p2", "Product", &[("name", "AW")], &[]),
+        ];
+        let groups = Groups::new(&schema, entities.iter());
+        assert_eq!(groups.roots[0], groups.roots[1]);
+    }
+
+    #[test]
+    fn join_does_not_block_unambiguous_keyless_link_when_unrelated_pair_conflicts() {
+        let schema = OntologySchema {
+            entity_types: vec![EntityTypeDef {
+                name: "Employee".into(),
+                description: None,
+                properties: BTreeMap::new(),
+                keys: vec!["employee_id".into()],
+                synonyms: vec![],
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+                disjoint_with: vec![],
+            }],
+            relation_types: vec![],
+            constraints: vec![],
+        };
+        let entities = [
+            make_entity("e0", "Employee", &[("name", "Alex"), ("employee_id", "E1")], &[]),
+            make_entity(
+                "e1",
+                "Employee",
+                &[("name", "Alex Kim"), ("employee_id", "E2")],
+                &[],
+            ),
+            make_entity("e2", "Employee", &[("name", "Kim")], &[]),
+        ];
+        let mut groups = Groups::new(&schema, entities.iter());
+        // (0, 1) directly conflicts (E1 vs E2), while (2, 1) is an unambiguous keyless link.
+        groups.join(vec![(0, 1), (2, 1)]);
+        assert_ne!(groups.roots[0], groups.roots[1]);
+        assert_eq!(groups.roots[1], groups.roots[2]);
+
+        // Homonym guard still rejects an unkeyed mention linked to both conflicting sides.
+        let homonyms = [
+            make_entity("h0", "Employee", &[("name", "John"), ("employee_id", "E1")], &[]),
+            make_entity("h1", "Employee", &[("name", "John"), ("employee_id", "E2")], &[]),
+            make_entity("h2", "Employee", &[("name", "John")], &[]),
+        ];
+        let hgroups = Groups::new(&schema, homonyms.iter());
+        assert_ne!(hgroups.roots[0], hgroups.roots[1]);
+        assert_ne!(hgroups.roots[2], hgroups.roots[0]);
+        assert_ne!(hgroups.roots[2], hgroups.roots[1]);
+    }
+
+    #[test]
+    fn merge_parts_bridges_base_entities_regardless_of_part_order() {
+        let schema = OntologySchema {
+            entity_types: vec![EntityTypeDef {
+                name: "Employee".into(),
+                description: None,
+                properties: BTreeMap::new(),
+                keys: vec!["employee_id".into()],
+                synonyms: vec![],
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+                disjoint_with: vec![],
+            }],
+            relation_types: vec![],
+            constraints: vec![SchemaConstraint {
+                kind: "unique".into(),
+                target: "Employee.email".into(),
+                params: Value::Null,
+            }],
+        };
+        let make_part = |entities: Vec<Entity>| OntologyIR {
+            schema: schema.clone(),
+            entities,
+            relations: vec![],
+            proposed_extensions: ProposedExtensions::default(),
+            source: SourceMetadata::default(),
+            passages: vec![],
+            glossary: vec![],
+            held: vec![],
+            meta: serde_json::from_value(json!({
+                "input_modality": "text",
+                "schema_mode": "strict",
+                "extraction_strategy": "schema_driven",
+                "cache_hit": false,
+                "provider": "offline",
+                "model_used": "offline",
+                "elapsed_ms": 0
+            }))
+            .unwrap(),
+        };
+        let part1 = make_part(vec![
+            make_entity(
+                "e0",
+                "Employee",
+                &[("name", "Alex Kim"), ("employee_id", "E100")],
+                &[],
+            ),
+            make_entity(
+                "e1",
+                "Employee",
+                &[("name", "A. Kim"), ("email", "alex@acme.com")],
+                &[],
+            ),
+        ]);
+        let part2 = make_part(vec![make_entity(
+            "e2",
+            "Employee",
+            &[
+                ("name", "Alex Kim"),
+                ("employee_id", "E100"),
+                ("email", "alex@acme.com"),
+            ],
+            &[],
+        )]);
+
+        let forward = merge_parts(vec![part1.clone(), part2.clone()]).unwrap();
+        let reverse = merge_parts(vec![part2, part1]).unwrap();
+        assert_eq!(forward.entities.len(), 1);
+        assert_eq!(reverse.entities.len(), 1);
     }
 }
