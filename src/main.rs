@@ -16,7 +16,10 @@ use ontology_engine::cli;
 use ontology_engine::config::EngineConfig;
 use ontology_engine::pipeline::plugin::{looks_like_path, PluginStrategyConfig};
 use ontology_engine::provider::offline::OfflineProvider;
-use ontology_engine::schema::{ExtractionOptions, OutputFormat, ProviderOptions, SchemaMode};
+use ontology_engine::schema::{
+    ExecutionMode, ExtractionOptions, OutputFormat, ProviderOptions, SchemaMode, VerificationLevel,
+    VerificationPolicy,
+};
 
 #[derive(Parser)]
 #[command(
@@ -198,6 +201,17 @@ struct ExtractArgs {
     /// against a relation type's direction as `schema_violation` (doubles model calls)
     #[arg(long)]
     check_direction: bool,
+    /// Evidence and logic verification level (`l0`..`l4`): L0 unchecked, L1 citation match,
+    /// L2 semantic support, L3 cross-source corroboration, L4 logical/schema consistency
+    #[arg(long, value_enum, ignore_case = true)]
+    verification_level: Option<CliVerificationLevel>,
+    /// Policy when verification detects a conflict or failure (`warn`, `hold`, `reject`)
+    #[arg(long, value_enum, ignore_case = true)]
+    verification_policy: Option<CliVerificationPolicy>,
+    /// Execution mode controlling rule/model/verification routing (`fast`, `economical`,
+    /// `balanced`, `verified`)
+    #[arg(long, value_enum, ignore_case = true)]
+    execution_mode: Option<CliExecutionMode>,
     /// Folder input: merge every extracted file into one unified ontology graph (supporting
     /// any `-f` output format) with cross-file entity linking instead of JSON Lines
     #[arg(long)]
@@ -252,6 +266,66 @@ enum Mode {
     /// relation with its ends swapped) that bent the strict facts.
     #[value(alias = "unconstrained")]
     Open,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum CliVerificationLevel {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+}
+
+impl CliVerificationLevel {
+    fn into_level(self) -> VerificationLevel {
+        match self {
+            CliVerificationLevel::L0 => VerificationLevel::L0,
+            CliVerificationLevel::L1 => VerificationLevel::L1,
+            CliVerificationLevel::L2 => VerificationLevel::L2,
+            CliVerificationLevel::L3 => VerificationLevel::L3,
+            CliVerificationLevel::L4 => VerificationLevel::L4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum CliVerificationPolicy {
+    Warn,
+    Hold,
+    Reject,
+}
+
+impl CliVerificationPolicy {
+    fn into_policy(self) -> VerificationPolicy {
+        match self {
+            CliVerificationPolicy::Warn => VerificationPolicy::Warn,
+            CliVerificationPolicy::Hold => VerificationPolicy::Hold,
+            CliVerificationPolicy::Reject => VerificationPolicy::Reject,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum CliExecutionMode {
+    Fast,
+    Economical,
+    Balanced,
+    Verified,
+}
+
+impl CliExecutionMode {
+    fn into_mode(self) -> ExecutionMode {
+        match self {
+            CliExecutionMode::Fast => ExecutionMode::Fast,
+            CliExecutionMode::Economical => ExecutionMode::Economical,
+            CliExecutionMode::Balanced => ExecutionMode::Balanced,
+            CliExecutionMode::Verified => ExecutionMode::Verified,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -435,6 +509,13 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         source_tags: args.source_tags.iter().cloned().collect(),
         schema_warnings,
         check_direction: args.check_direction,
+        execution_mode: args.execution_mode.map(CliExecutionMode::into_mode),
+        verification_level: args
+            .verification_level
+            .map(CliVerificationLevel::into_level),
+        verification_policy: args
+            .verification_policy
+            .map(CliVerificationPolicy::into_policy),
         ..Default::default()
     };
 
@@ -795,12 +876,16 @@ async fn extract_dir_merged(
     let known_entities = options.known_entities.clone();
     let source_tags = options.source_tags.clone();
     let schema_warnings = options.schema_warnings.clone();
+    let verification_level = options.verification_level.take();
+    let verification_policy = options.verification_policy;
+    let user_schema = options.ontology_schema.clone();
     options.output_format = OutputFormat::PropertyGraph;
 
     let files = cli::walk_inputs(&args.file)?;
     let (mut ok, mut failed, mut skipped) = (0usize, 0usize, 0usize);
     let mut warnings: Vec<String> = Vec::new();
     let mut irs: Vec<ontology_engine::ir::OntologyIR> = Vec::new();
+    let mut source_texts: Vec<String> = Vec::new();
     let mut reuse_schema =
         options.schema_mode == SchemaMode::Auto && options.ontology_schema.is_none();
 
@@ -819,6 +904,11 @@ async fn extract_dir_merged(
         let res = match std::fs::read(&path) {
             Err(e) => Err(format!("cannot read {rel}: {e}")),
             Ok(data) => {
+                if verification_level.is_some() {
+                    if let Ok(text) = std::str::from_utf8(&data) {
+                        source_texts.push(text.to_string());
+                    }
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -872,6 +962,17 @@ async fn extract_dir_merged(
         )
         .into());
     };
+    if let Some(level) = verification_level {
+        let policy = verification_policy.unwrap_or(VerificationPolicy::Hold);
+        let joined_source = source_texts.join("\n");
+        ontology_engine::pipeline::evidence_levels::apply_verification(
+            &mut merged,
+            user_schema.as_ref(),
+            &joined_source,
+            level,
+            policy,
+        );
+    }
     if !warnings.is_empty() {
         merged.meta.partial = true;
         merged.meta.warnings.extend(warnings);

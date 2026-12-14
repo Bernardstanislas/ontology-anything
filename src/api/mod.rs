@@ -257,12 +257,36 @@ impl OntologyEngine {
         } else {
             format!("{model_key}+verifier={}", verifier.name())
         };
-        let model_key = if options.source_tags.is_empty() {
+        let mut model_key = if options.source_tags.is_empty() {
             model_key
         } else {
             let tags = serde_json::to_vec(&options.source_tags).unwrap_or_default();
             format!("{model_key}+tags={}", ContentCache::hash_bytes(&tags))
         };
+        if let Some(level) = options.verification_level {
+            model_key.push_str("+vlevel=");
+            model_key.push_str(level.as_str());
+        }
+        if let Some(policy) = options.verification_policy {
+            model_key.push_str("+vpolicy=");
+            model_key.push_str(policy.as_str());
+        }
+        if let Some(mode) = options.execution_mode {
+            model_key.push_str("+emode=");
+            model_key.push_str(mode.as_str());
+        }
+        if let Some(ref pv) = options.prompt_version {
+            model_key.push_str("+prompt=");
+            model_key.push_str(&ContentCache::hash_bytes(pv.as_bytes()));
+        }
+        if let Some(ref title) = options.source_title {
+            model_key.push_str("+title=");
+            model_key.push_str(&ContentCache::hash_bytes(title.as_bytes()));
+        }
+        if let Some(ref author) = options.source_author {
+            model_key.push_str("+author=");
+            model_key.push_str(&ContentCache::hash_bytes(author.as_bytes()));
+        }
 
         let cache_key = ContentCache::compute_key(
             &content_hash,
@@ -324,24 +348,30 @@ impl OntologyEngine {
         };
 
         let mut options = options;
+        let user_schema = options.ontology_schema.clone();
         if options.source_title.is_none() {
             options.source_title = parts.iter().find_map(|p| p.title.clone());
         }
-        // The verifier reads the input's text; `exact` needs none, so nothing is copied.
-        let source_text: Vec<String> = if verifier.keeps_strategy_verdicts() {
-            Vec::new()
-        } else {
-            parts
-                .iter()
-                .flat_map(|p| p.input.chunks.iter())
-                .filter_map(|c| c.text.clone())
-                .collect()
-        };
+        // The verifier and layered verification read the input's text; when neither
+        // needs it (`exact` without `verification_level`), nothing is copied.
+        let source_text: Vec<String> =
+            if verifier.keeps_strategy_verdicts() && options.verification_level.is_none() {
+                Vec::new()
+            } else {
+                parts
+                    .iter()
+                    .flat_map(|p| p.input.chunks.iter())
+                    .filter_map(|c| c.text.clone())
+                    .collect()
+            };
         let post = Post {
             verifier: verifier.as_ref(),
             source_text: &source_text,
             source_blake3: &content_hash,
             strategy: strategy.name(),
+            schema: user_schema.as_ref(),
+            verification_level: options.verification_level,
+            verification_policy: options.verification_policy,
         };
         let n_parts = parts.len();
         if n_parts == 1 && parts[0].is_plain() {
@@ -394,25 +424,6 @@ impl OntologyEngine {
                 &mut ir,
             )
             .await?;
-            if let Some(level) = options.verification_level {
-                let policy = options
-                    .verification_policy
-                    .unwrap_or(crate::schema::VerificationPolicy::Hold);
-                let src_text: String = part
-                    .input
-                    .chunks
-                    .iter()
-                    .filter_map(|c| c.text.as_deref())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                crate::pipeline::evidence_levels::apply_verification(
-                    &mut ir,
-                    options.ontology_schema.as_ref(),
-                    &src_text,
-                    level,
-                    policy,
-                );
-            }
             drop(part);
             crate::pipeline::lineage::stamp(
                 &mut ir,
@@ -425,7 +436,6 @@ impl OntologyEngine {
             post.run(&mut ir).await?;
             return Ok(self.store(cache_key, finish(ir, &options)));
         }
-        let user_schema = options.ontology_schema.clone();
         let mut archive_failures: Vec<String> = Vec::new();
         let has_prebuilt = parts.iter().any(|p| p.prebuilt.is_some());
         let mut irs = Vec::with_capacity(n_parts);
@@ -699,13 +709,16 @@ impl OntologyEngine {
     }
 }
 
-/// What every result goes through after its strategy: the evidence verifier and the
-/// source's hash, the same for every strategy and every part.
+/// What every result goes through after its strategy: the evidence verifier, layered
+/// verification (`L0`..`L4`), and the source's hash, the same for every strategy and every part.
 struct Post<'a> {
     verifier: &'a dyn Verifier,
     source_text: &'a [String],
     source_blake3: &'a str,
     strategy: &'a str,
+    schema: Option<&'a crate::schema::OntologySchema>,
+    verification_level: Option<crate::schema::VerificationLevel>,
+    verification_policy: Option<crate::schema::VerificationPolicy>,
 }
 
 impl Post<'_> {
@@ -717,6 +730,19 @@ impl Post<'_> {
             .unwrap_or_else(|| vec![ir.meta.model_used.clone()]);
         let base = crate::pipeline::lineage::base(self.source_blake3, self.strategy, models);
         crate::pipeline::verifier::apply(ir, self.verifier, self.source_text, &base).await?;
+        if let Some(level) = self.verification_level {
+            let policy = self
+                .verification_policy
+                .unwrap_or(crate::schema::VerificationPolicy::Hold);
+            let joined_source = self.source_text.join("\n");
+            crate::pipeline::evidence_levels::apply_verification(
+                ir,
+                self.schema,
+                &joined_source,
+                level,
+                policy,
+            );
+        }
         ir.meta.source_blake3 = Some(self.source_blake3.to_string());
         ir.source.blake3 = Some(self.source_blake3.to_string());
         Ok(())
