@@ -5,7 +5,10 @@
 
 use serde_json::Value;
 
-use super::{aom, jsonld, jsonschema, owl, rdfxml, sql, turtle, xml, OntologySchema};
+use super::{
+    aom, graphql, jsonld, jsonschema, owl, rdfxml, sql, turtle, xml, EntityTypeDef, IriSource,
+    OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaFormat {
@@ -23,6 +26,7 @@ pub enum SchemaFormat {
     Manchester,
     SqlDdl,
     JsonSchema,
+    GraphqlSdl,
 }
 
 impl SchemaFormat {
@@ -40,6 +44,7 @@ impl SchemaFormat {
             Self::Manchester => "manchester owl syntax",
             Self::SqlDdl => "sql ddl",
             Self::JsonSchema => "json schema",
+            Self::GraphqlSdl => "graphql sdl",
         }
     }
 }
@@ -47,7 +52,7 @@ impl SchemaFormat {
 /// What a schema file can be, for error messages and `--help`.
 pub const FORMATS_HELP: &str = "this engine's schema (JSON or YAML), an auto-ontology-mcp export, \
 Turtle, N-Triples, RDF/XML, JSON-LD, OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, \
-SQL DDL or JSON Schema";
+SQL DDL, JSON Schema or GraphQL SDL";
 
 const MANCHESTER_FRAMES: &[&str] = &[
     "Prefix:",
@@ -155,6 +160,9 @@ pub fn detect(raw: &str, ext: &str) -> SchemaFormat {
     if sql::looks_like_sql(t) {
         return SchemaFormat::SqlDdl;
     }
+    if graphql::looks_like_graphql(t) {
+        return SchemaFormat::GraphqlSdl;
+    }
     match ext {
         "ttl" | "turtle" | "n3" | "owl" => SchemaFormat::Turtle,
         "nt" => SchemaFormat::NTriples,
@@ -163,6 +171,7 @@ pub fn detect(raw: &str, ext: &str) -> SchemaFormat {
         "ofn" => SchemaFormat::OwlFunctional,
         "omn" => SchemaFormat::Manchester,
         "sql" | "ddl" => SchemaFormat::SqlDdl,
+        "graphql" | "gql" => SchemaFormat::GraphqlSdl,
         "jsonld" => SchemaFormat::JsonLd,
         "json" => SchemaFormat::Json,
         _ => match serde_yaml::from_str::<Value>(t) {
@@ -242,6 +251,8 @@ pub fn schema_from_text(
         SchemaFormat::SqlDdl => {
             sql::schema_from_sql_with_warnings(raw).map_err(|e| format!("SQL DDL: {e}"))?
         }
+        SchemaFormat::GraphqlSdl => graphql::schema_from_graphql_with_warnings(raw)
+            .map_err(|e| format!("GraphQL SDL: {e}"))?,
         SchemaFormat::Json
         | SchemaFormat::Yaml
         | SchemaFormat::AomExport
@@ -268,8 +279,207 @@ pub fn schema_from_text(
     Ok((schema, warnings, format))
 }
 
+/// True when `v` is a `meta-ontology concepts` / `export --to ontology-anything` JSON
+/// document: either the combined `concepts.json` (wrapping `ontology_anything_schema`) or
+/// the standalone `schema.json` (`entity_types` whose entries use `attributes` or top-level
+/// `name` + `version` metadata).
+pub fn is_meta_ontology_schema(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    if m.get("ontology_anything_schema").is_some_and(Value::is_object) {
+        return true;
+    }
+    let Some(ets) = m.get("entity_types").and_then(Value::as_array) else {
+        return false;
+    };
+    if ets
+        .iter()
+        .any(|e| e.get("attributes").is_some_and(Value::is_array))
+    {
+        return true;
+    }
+    m.get("name").is_some_and(Value::is_string) && m.get("version").is_some_and(Value::is_string)
+}
+
+fn meta_ontology_schema_from_value(v: &Value) -> Result<OntologySchema, String> {
+    let root = match v.get("ontology_anything_schema") {
+        Some(inner) if inner.is_object() => inner,
+        _ => v,
+    };
+    let Some(obj) = root.as_object() else {
+        return Err("meta-ontology schema must be a JSON object".into());
+    };
+    let raw_ets = obj
+        .get("entity_types")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "meta-ontology schema missing `entity_types` array".to_string())?;
+
+    let mut entity_types = Vec::with_capacity(raw_ets.len());
+    for (idx, item) in raw_ets.iter().enumerate() {
+        let Some(et) = item.as_object() else {
+            return Err(format!("meta-ontology entity_types[{idx}] must be an object"));
+        };
+        let name = et
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("meta-ontology entity_types[{idx}] missing `name`"))?
+            .to_string();
+        let description = et
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let iri = et.get("iri").and_then(Value::as_str).map(str::to_string);
+        let iri_source = if let Some(src) = et.get("iri_source") {
+            serde_json::from_value(src.clone()).ok()
+        } else {
+            iri.as_ref().map(|_| IriSource::User)
+        };
+        let mut properties: std::collections::BTreeMap<String, PropertyDef> =
+            if let Some(p) = et.get("properties") {
+                serde_json::from_value(p.clone())
+                    .map_err(|e| format!("meta-ontology entity `{name}` properties: {e}"))?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        let mut keys: Vec<String> = et
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(attrs) = et.get("attributes").and_then(Value::as_array) {
+            for (ai, attr) in attrs.iter().enumerate() {
+                let Some(am) = attr.as_object() else {
+                    return Err(format!(
+                        "meta-ontology entity `{name}`.attributes[{ai}] must be an object"
+                    ));
+                };
+                let attr_name = am
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("meta-ontology entity `{name}`.attributes[{ai}] missing `name`")
+                    })?
+                    .to_string();
+                let prop_type = am
+                    .get("data_type")
+                    .or_else(|| am.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("string")
+                    .to_string();
+                let required = am
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let attr_desc = am
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let enum_values = am.get("enum_values").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+                let unit = am.get("unit").and_then(Value::as_str).map(str::to_string);
+                if am.get("is_key").and_then(Value::as_bool) == Some(true)
+                    && !keys.contains(&attr_name)
+                {
+                    keys.push(attr_name.clone());
+                }
+                properties.insert(
+                    attr_name,
+                    PropertyDef {
+                        prop_type,
+                        required,
+                        description: attr_desc,
+                        enum_values,
+                        unit,
+                    },
+                );
+            }
+        }
+
+        let synonyms: Vec<String> = et
+            .get("synonyms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let same_as: Vec<String> = et
+            .get("same_as")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let subclass_of = et
+            .get("subclass_of")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let disjoint_with: Vec<String> = et
+            .get("disjoint_with")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        entity_types.push(EntityTypeDef {
+            name,
+            description,
+            properties,
+            keys,
+            synonyms,
+            iri,
+            iri_source,
+            same_as,
+            subclass_of,
+            disjoint_with,
+        });
+    }
+
+    let relation_types: Vec<RelationTypeDef> = match obj.get("relation_types") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| format!("meta-ontology relation_types: {e}"))?,
+        _ => Vec::new(),
+    };
+    let constraints: Vec<SchemaConstraint> = match obj.get("constraints") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| format!("meta-ontology constraints: {e}"))?,
+        _ => Vec::new(),
+    };
+
+    Ok(OntologySchema {
+        entity_types,
+        relation_types,
+        constraints,
+    })
+}
+
 /// Reads a schema given as a JSON value: this engine's schema, an auto-ontology-mcp
-/// export, JSON-LD, a JSON Schema, or a string holding schema text in any format.
+/// export, a meta-ontology export, JSON-LD, a JSON Schema, or a string holding schema
+/// text in any format.
 pub fn schema_from_value(
     v: &Value,
     yaml: bool,
@@ -287,6 +497,7 @@ pub fn schema_from_value(
             .map_err(|e| format!("auto-ontology-mcp export: {e}"))?,
         SchemaFormat::JsonSchema => jsonschema::schema_from_json_schema_with_warnings(v)
             .map_err(|e| format!("JSON Schema: {e}"))?,
+        _ if is_meta_ontology_schema(v) => (meta_ontology_schema_from_value(v)?, Vec::new()),
         _ => {
             super::check_schema_keys(v)?;
             (
@@ -328,6 +539,10 @@ mod tests {
             SchemaFormat::Manchester
         );
         assert_eq!(detect("CREATE TABLE t (id INT);", ""), SchemaFormat::SqlDdl);
+        assert_eq!(
+            detect("type Person { id: ID! name: String }", ""),
+            SchemaFormat::GraphqlSdl
+        );
         assert_eq!(
             detect(r##"{"$defs": {"A": {"type": "object"}}}"##, ""),
             SchemaFormat::JsonSchema

@@ -46,12 +46,53 @@ const MULTILINGUAL_PRONOUNS: &[&str] = &[
     "他", "她", "它", "他们", "她們", "其", "该", "彼", "彼女",
 ];
 
-/// Negation cues that block deterministic relation recovery in a local clause.
-const NEGATION_CUES: &[&str] = &[
-    " not ", " never ", " no longer ", " neither ", " nor ", " didn't ", " doesn't ", " wasn't ",
-    " weren't ", " cannot ", " can't ", " won't ", " without ", " denied ", " falsely ",
-    "ไม่ได้", "아니", "않았", "않는", "없다", "아닌", "nicht", "kein", "ne ", " pas ", "jamais",
-    " nunca ", " no es ", "不是", "没有", "从未",
+/// Word-boundary negation cues (Latin/ASCII scripts) that block deterministic relation
+/// recovery and trigger L2 negation detection.
+const NEGATION_WORD_CUES: &[&str] = &[
+    // English
+    "not",
+    "never",
+    "no longer",
+    "neither",
+    "nor",
+    "didn't",
+    "doesn't",
+    "wasn't",
+    "weren't",
+    "cannot",
+    "can't",
+    "won't",
+    "without",
+    "denied",
+    "falsely",
+    // German
+    "nicht",
+    "kein",
+    "keine",
+    "keinen",
+    "keinem",
+    "keiner",
+    "keines",
+    // French
+    "ne",
+    "pas",
+    "jamais",
+    // Spanish
+    "nunca",
+    "no es",
+];
+
+/// Substring negation cues for scripts without ASCII whitespace word boundaries.
+const NEGATION_SUBSTRING_CUES: &[&str] = &[
+    "ไม่ได้",
+    "아니",
+    "않았",
+    "않는",
+    "없다",
+    "아닌",
+    "不是",
+    "没有",
+    "从未",
 ];
 
 /// Coarse semantic family inferred purely from a user schema's relation name, description,
@@ -129,10 +170,60 @@ pub fn contains_multilingual_pronoun(text: &str) -> bool {
     })
 }
 
-/// True when `span` contains an explicit negation cue.
+fn contains_word_cue(text: &str, cue: &str) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(cue) {
+        let start = offset + pos;
+        let end = start + cue.len();
+        let left_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + cue.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_french_elided_ne(text: &str) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find("n'") {
+        let start = offset + pos;
+        let end = start + 2;
+        let left_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = text[end..].chars().next().is_some_and(char::is_alphabetic);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// True when `span` contains an explicit negation cue (matched on word boundaries for
+/// Latin-script cues so words like `Anne`, `one`, `June`, `done`, or `phone` are not
+/// mistaken for French `ne`).
 pub fn has_negation(span: &str) -> bool {
-    let lower = format!(" {} ", span.to_lowercase());
-    NEGATION_CUES.iter().any(|cue| lower.contains(cue))
+    let lower = span.to_lowercase().replace('’', "'");
+    if NEGATION_WORD_CUES
+        .iter()
+        .any(|cue| contains_word_cue(&lower, cue))
+    {
+        return true;
+    }
+    if contains_french_elided_ne(&lower) {
+        return true;
+    }
+    NEGATION_SUBSTRING_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// Infers a coarse semantic family from a user relation definition (name + description +
@@ -793,4 +884,47 @@ fn find_best_mention(sent: &str, forms: &[String]) -> Option<(usize, usize)> {
 
 fn slice_chars(s: &str, start: usize, end: usize) -> String {
     s.chars().skip(start).take(end.saturating_sub(start)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negation_uses_word_boundaries_and_avoids_false_positives() {
+        // Positive sentences whose words end in `ne` or contain cue substrings.
+        for positive in [
+            "Anne works for Acme Corp.",
+            "One engineer joined in June 2024.",
+            "The work was done by phone.",
+            "Annotated records remain valid.",
+            "Eine kleine Firma in Berlin.",
+            "Anne's team launched the product.",
+        ] {
+            assert!(
+                !has_negation(positive),
+                "positive sentence flagged as negated: {positive:?}"
+            );
+        }
+
+        // True negations across languages.
+        for negative in [
+            "Anne does not work for Acme Corp.",
+            "He never joined Acme Corp.",
+            "Il ne travaille pas chez Acme.",
+            "Elle n'est pas directrice d'Acme.",
+            "Il n’a jamais travaillé chez Acme.",
+            "Er arbeitet nicht bei Acme.",
+            "Sie hat kein Büro in Berlin.",
+            "Sie hat keine Tochtergesellschaft.",
+            "Ella nunca trabajó en Acme.",
+            "그는 Acme에서 일하지 않는다.",
+            "他不是Acme的员工。",
+        ] {
+            assert!(
+                has_negation(negative),
+                "negated sentence missed: {negative:?}"
+            );
+        }
+    }
 }

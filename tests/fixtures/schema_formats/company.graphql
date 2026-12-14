@@ -1,0 +1,46 @@
+# Company ontology in GraphQL SDL.
+"""A person or organization that participates in business relationships."""
+interface Party {
+  id: ID!
+  name: String!
+}
+
+enum CompanyStatus {
+  active
+  closed
+}
+
+"""An individual employed by a company."""
+type Person implements Party {
+  id: ID!
+  name: String!
+  email: String! @unique
+  age: Int
+  worksFor: Company!
+  projects: [Project!]
+}
+
+"""A business organization."""
+type Company implements Party {
+  id: ID!
+  name: String!
+  status: CompanyStatus
+  revenue: Float
+  public: Boolean
+  locatedIn: City
+}
+
+"""A geographic city."""
+type City {
+  id: ID!
+  name: String!
+}
+
+"""A project delivered by a team."""
+type Project {
+  code: String! @key
+  title: String!
+}
+
+"""Any entity that can be searched."""
+union Searchable = City | Project
