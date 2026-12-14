@@ -16,7 +16,9 @@
 //!    whether the text states that relation with a verbatim evidence span and no negation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,13 +48,20 @@ const MULTILINGUAL_PRONOUNS: &[&str] = &[
     "他", "她", "它", "他们", "她們", "其", "该", "彼", "彼女",
 ];
 
-/// Negation cues that block deterministic relation recovery in a local clause.
-const NEGATION_CUES: &[&str] = &[
-    " not ", " never ", " no longer ", " neither ", " nor ", " didn't ", " doesn't ", " wasn't ",
-    " weren't ", " cannot ", " can't ", " won't ", " without ", " denied ", " falsely ",
-    "ไม่ได้", "아니", "않았", "않는", "없다", "아닌", "nicht", "kein", "ne ", " pas ", "jamais",
-    " nunca ", " no es ", "不是", "没有", "从未",
-];
+// Match whole words in space-delimited languages. French n' attaches to
+// the following word. Korean stems take endings, and Thai and Chinese
+// cues can occur without spaces on either side.
+const NEGATION_CUES: &str = r"(?ix)
+    \b(?:
+        not | never | no\s+longer | neither | nor | cannot | without | denied | falsely
+        | (?:did|does|was|were|ca|wo)n['’]t
+        | nicht | kein(?:e[mnrs]?)?
+        | ne | pas | jamais
+        | nunca | no\s+es
+    )\b
+    | \bn['’]\p{L}
+    | ไม่ได้ | 아니 | 않았 | 않는 | 없다 | 아닌 | 不是 | 没有 | 从未
+";
 
 /// Coarse semantic family inferred purely from a user schema's relation name, description,
 /// and endpoint types. Used only to match schema-requested relations against multilingual
@@ -131,8 +140,9 @@ pub fn contains_multilingual_pronoun(text: &str) -> bool {
 
 /// True when `span` contains an explicit negation cue.
 pub fn has_negation(span: &str) -> bool {
-    let lower = format!(" {} ", span.to_lowercase());
-    NEGATION_CUES.iter().any(|cue| lower.contains(cue))
+    static CUES: OnceLock<Regex> = OnceLock::new();
+    CUES.get_or_init(|| Regex::new(NEGATION_CUES).expect("valid negation cues"))
+        .is_match(span)
 }
 
 /// Infers a coarse semantic family from a user relation definition (name + description +
