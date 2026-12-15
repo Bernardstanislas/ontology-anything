@@ -707,6 +707,7 @@ impl ExtractionStrategy for MapReduceV1Strategy {
                 .clone()
                 .unwrap_or_else(|| ctx.filename.clone()),
             kind: input.modality.as_str().to_string(),
+            uri: options.source_uri.clone(),
             author: options.source_author.clone(),
             published_on: Some(chrono::Utc::now().format("%Y-%m-%d").to_string()),
             summary: Some(format!(

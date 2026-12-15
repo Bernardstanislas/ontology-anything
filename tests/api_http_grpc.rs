@@ -609,3 +609,105 @@ async fn test_text_output_formats_by_name_over_http_and_grpc() {
         .contains("%% meta.extraction_strategy: "));
     server.abort();
 }
+
+#[tokio::test]
+async fn test_source_uri_option_and_cache_separation_over_http_and_grpc() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+    let app = http::router(engine.clone());
+    let boundary = "URIBOUNDARY";
+    let text = "Alice leads the Ontology Engine at Acme Corp.".as_bytes();
+
+    // 1. HTTP sync extraction with source_uri v1 (miss -> hit) and v2 (miss).
+    let run_http = |uri: &str| {
+        let app = app.clone();
+        let opts = json!({
+            "schema_mode": "auto",
+            "output_format": "auto_ontology_mcp",
+            "source_title": "Spec",
+            "source_uri": uri
+        })
+        .to_string();
+        async move {
+            let mp = build_multipart(boundary, "spec.txt", "text/plain", text, Some(&opts));
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/ontology/extract")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+
+    let h1 = run_http("https://example.com/spec/v1").await;
+    assert_eq!(h1["source"]["uri"], "https://example.com/spec/v1");
+    assert_eq!(h1["meta"]["cache_hit"], false);
+
+    let h1_hit = run_http("https://example.com/spec/v1").await;
+    assert_eq!(h1_hit["source"]["uri"], "https://example.com/spec/v1");
+    assert_eq!(h1_hit["meta"]["cache_hit"], true);
+
+    let h2 = run_http("https://example.com/spec/v2").await;
+    assert_eq!(h2["source"]["uri"], "https://example.com/spec/v2");
+    assert_eq!(h2["meta"]["cache_hit"], false);
+
+    // 2. gRPC extraction with source_uri v1 (miss -> hit) and v2 (miss).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let svc = GrpcOntologyService::new(engine).into_server();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let mut client = OntologyServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    async fn call_grpc(
+        client: &mut OntologyServiceClient<tonic::transport::Channel>,
+        text: &[u8],
+        uri: &str,
+    ) -> (bool, Value) {
+        let opts = json!({
+            "schema_mode": "auto",
+            "output_format": "auto_ontology_mcp",
+            "source_title": "gRPC Spec",
+            "source_uri": uri
+        })
+        .to_string();
+        let req = ExtractOntologyRequest {
+            data: text.to_vec(),
+            filename: "grpc_spec.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            options_json: opts,
+        };
+        let resp = client.extract_ontology(req).await.unwrap().into_inner();
+        let val: Value = serde_json::from_str(&resp.result_json).unwrap();
+        (resp.cache_hit, val)
+    }
+
+    let (g1_hit, g1_val) = call_grpc(&mut client, text, "https://example.com/grpc/v1").await;
+    assert!(!g1_hit);
+    assert_eq!(g1_val["source"]["uri"], "https://example.com/grpc/v1");
+
+    let (g1_hit2, g1_val2) = call_grpc(&mut client, text, "https://example.com/grpc/v1").await;
+    assert!(g1_hit2);
+    assert_eq!(g1_val2["source"]["uri"], "https://example.com/grpc/v1");
+
+    let (g2_hit, g2_val) = call_grpc(&mut client, text, "https://example.com/grpc/v2").await;
+    assert!(!g2_hit);
+    assert_eq!(g2_val["source"]["uri"], "https://example.com/grpc/v2");
+
+    server.abort();
+}

@@ -358,6 +358,7 @@ impl GroundedV17Strategy {
                     .clone()
                     .unwrap_or_else(|| ctx.filename.clone()),
                 kind: "text".to_string(),
+                uri: options.source_uri.clone(),
                 author: options.source_author.clone(),
                 published_on: None,
                 summary: None,

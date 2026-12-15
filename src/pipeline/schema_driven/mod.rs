@@ -3464,6 +3464,7 @@ pub async fn extract(
             tags: Default::default(),
             title,
             kind: input.modality.as_str().to_string(),
+            uri: options.source_uri.clone(),
             author: options.source_author.clone(),
             published_on: None,
             summary: None,

@@ -615,6 +615,8 @@ pub fn resolve_held_ends(ir: &mut OntologyIR) {
 pub struct SourceMetadata {
     pub title: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

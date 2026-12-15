@@ -1186,6 +1186,7 @@ async fn run_sample_bench() {
             tags: Default::default(),
             title: "Bench Graph".to_string(),
             kind: "text".to_string(),
+            uri: None,
             author: None,
             published_on: None,
             summary: None,

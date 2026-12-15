@@ -534,6 +534,9 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
     let schema = &ir.schema;
     let mut out = Vec::new();
     for et in &schema.entity_types {
+        if et.name.trim().is_empty() {
+            continue;
+        }
         let mut relations: Vec<Value> = Vec::new();
         if let Some(parent) = &et.subclass_of {
             relations.push(json!({
@@ -673,6 +676,9 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     let mut entity_defs: Vec<Value> = Vec::with_capacity(names.len());
     for sn in &names {
         let type_name = sn.entity_type.as_str();
+        if type_name.trim().is_empty() {
+            continue;
+        }
         let et = ir.schema.entity_types.iter().find(|t| t.name == type_name);
         let mut columns: Vec<Value> = Vec::new();
         let mut col_names: BTreeSet<String> = BTreeSet::new();
@@ -863,8 +869,14 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     let mut omitted_temporal: Vec<String> = Vec::new();
 
     for ent in &ir.entities {
-        let display = ent.display_name().unwrap_or_else(|| ent.id.clone());
+        let display = ent
+            .display_name()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| ent.id.clone());
         entity_name_by_id.insert(ent.id.as_str(), display.clone());
+        if ent.entity_type.trim().is_empty() {
+            continue;
+        }
 
         let keys = keys_by_type.get(ent.entity_type.as_str());
         let mut row = Map::new();
@@ -981,8 +993,14 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     }
 
     let mut concepts: Vec<Value> = type_concepts(ir);
-    concepts.extend(ir.entities.iter().map(|ent| {
-            let name = ent.display_name().unwrap_or_else(|| ent.id.clone());
+    concepts.extend(ir.entities.iter().filter_map(|ent| {
+            let name = ent
+                .display_name()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| ent.id.clone());
+            if name.trim().is_empty() {
+                return None;
+            }
             let locator = ent
                 .provenance
                 .first()
@@ -1011,7 +1029,7 @@ pub fn serialize(ir: &OntologyIR) -> Value {
             }
             let relations = rels_by_source.remove(ent.id.as_str()).unwrap_or_default();
 
-            json!({
+            Some(json!({
                 "name": name,
                 "description": description,
                 "body": body,
@@ -1019,13 +1037,14 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                 "locator": locator,
                 "evidence": evidence,
                 "relations": relations
-            })
+            }))
         }));
 
     // 4. Passages -> `save_passages` items (kind is quote, summary or note)
     let passages: Vec<Value> = ir
         .passages
         .iter()
+        .filter(|p| !p.text.trim().is_empty())
         .map(|p| {
             let mut v = json!({
                 "text": p.text,
@@ -1133,15 +1152,53 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     );
 
     let mut source = serde_json::to_value(&ir.source).unwrap_or_else(|_| json!({}));
-    if let Some(auth) = ir
-        .source
-        .tags
-        .get("authority")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(obj) = source.as_object_mut() {
+    if let Some(obj) = source.as_object_mut() {
+        if let Some(auth) = ir
+            .source
+            .tags
+            .get("authority")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("authority".into(), Value::String(auth.to_string()));
+        }
+        let resolved_uri = ir
+            .source
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ir.source
+                    .tags
+                    .get("uri")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match resolved_uri {
+            Some(uri) => {
+                obj.insert("uri".into(), Value::String(uri.to_string()));
+            }
+            None => {
+                obj.remove("uri");
+            }
+        }
+        if !passages.is_empty() {
+            let has_title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_uri = obj
+                .get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_title && !has_uri {
+                obj.insert(
+                    "title".into(),
+                    Value::String(ir.meta.input_modality.as_str().to_string()),
+                );
+            }
         }
     }
 
