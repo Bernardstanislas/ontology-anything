@@ -808,3 +808,205 @@ fn meta_ontology_relation_types_merge_via_lca_or_widen_with_warning() {
     );
     assert_eq!(out["schema"]["relation_types"][0]["source"], "*");
 }
+
+#[test]
+fn mol68_export_oa_schema_loads_cleanly_and_warns_wildcard_source_in_aom() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    // MOL-68 `exportOaSchema` output: already deduplicated relation_types where shared
+    // parent concepts (`SharedWorker`) are used when available, and `*` otherwise.
+    let mol68_schema = serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "entity_types": [
+            {
+                "name": "SharedWorker",
+                "iri": "urn:meta-ontology:shared:SharedWorker",
+                "attributes": [{"name": "name", "data_type": "string", "required": true, "is_key": true}]
+            },
+            {
+                "name": "Staff",
+                "subclass_of": "SharedWorker",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Worker",
+                "subclass_of": "SharedWorker",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Office",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Dept",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Project",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Building",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            }
+        ],
+        "relation_types": [
+            {"name": "basedIn", "source": "SharedWorker", "target": "Office"},
+            {"name": "locatedIn", "source": "*", "target": "Building"}
+        ]
+    });
+
+    // 1. Direct schema_from_value: no widening warnings, relation_endpoints_match works.
+    let (schema, warnings, _) =
+        ontology_engine::schema::load::schema_from_value(&mol68_schema, false).unwrap();
+    assert!(
+        warnings.is_empty(),
+        "MOL-68 deduplicated schema should load with no warnings: {warnings:?}"
+    );
+    schema.validate().unwrap();
+    assert!(schema.relation_endpoints_match("basedIn", "Staff", "Office"));
+    assert!(schema.relation_endpoints_match("basedIn", "Worker", "Office"));
+    assert!(schema.relation_endpoints_match("locatedIn", "Dept", "Building"));
+    assert!(schema.relation_endpoints_match("locatedIn", "Project", "Building"));
+
+    // 2. API ExtractionOptions::parse: no warnings.
+    let parsed = ExtractionOptions::parse(
+        &serde_json::json!({
+            "schema_mode": "strict",
+            "ontology_schema": mol68_schema
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        parsed.schema_warnings.is_empty(),
+        "unexpected API warnings: {:?}",
+        parsed.schema_warnings
+    );
+    parsed.ontology_schema.as_ref().unwrap().validate().unwrap();
+
+    // 3. CLI `--schema` with property_graph: no widening warning on stderr.
+    let dir = tempfile::tempdir().unwrap();
+    let schema_file = dir.path().join("mol68.json");
+    std::fs::write(
+        &schema_file,
+        serde_json::to_string_pretty(&mol68_schema).unwrap(),
+    )
+    .unwrap();
+    let (pg_out, pg_stderr) = extract(&schema_file);
+    assert!(
+        !pg_stderr.contains("widened"),
+        "unexpected widening warning on stderr: {pg_stderr}"
+    );
+    let rts = pg_out["schema"]["relation_types"].as_array().unwrap();
+    assert_eq!(rts.len(), 2);
+
+    // 4. CLI `--schema` with `-f auto_ontology_mcp`: meta.warnings includes `locatedIn` wildcard source.
+    let aom_cmd = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .args(["extract", "examples/team.csv", "--offline", "-m", "strict"])
+        .args(["-f", "auto_ontology_mcp", "--schema"])
+        .arg(&schema_file)
+        .output()
+        .unwrap();
+    assert!(
+        aom_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aom_cmd.stderr)
+    );
+    let aom_out: Value = serde_json::from_slice(&aom_cmd.stdout).unwrap();
+    let aom_warnings: Vec<&str> = aom_out["meta"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        aom_warnings.iter().any(|w| {
+            w.contains("wildcard-source relation types (1)")
+                && w.contains("locatedIn * -> Building")
+        }),
+        "expected wildcard-source warning for locatedIn in auto_ontology_mcp output, got: {aom_warnings:#?}"
+    );
+}
+
+#[test]
+fn sql_ddl_parallel_prefix_families_and_cross_family_fk_warnings_surface() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    let sql = r#"
+CREATE TABLE v1_customers (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+CREATE TABLE v1_orders (id INT PRIMARY KEY, customer_id INT REFERENCES v1_customers(id), total NUMERIC(10,2));
+CREATE TABLE v1_items (id INT PRIMARY KEY, order_id INT REFERENCES v1_orders(id), sku TEXT);
+
+CREATE TABLE v2_customers (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+CREATE TABLE v2_orders (id INT PRIMARY KEY, customer_id INT REFERENCES v1_customers(id), total NUMERIC(10,2));
+CREATE TABLE v2_items (id INT PRIMARY KEY, order_id INT REFERENCES v2_orders(id), sku TEXT);
+
+CREATE TABLE orders_hist (id INT PRIMARY KEY, customer_id INT, total NUMERIC(10,2));
+CREATE TABLE orders_history (id INT PRIMARY KEY, customer_id INT, total NUMERIC(10,2));
+"#;
+
+    let (schema, warnings, fmt) = schema_from_text(sql, "sql").unwrap();
+    assert_eq!(fmt, SchemaFormat::SqlDdl);
+    schema.validate().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("SQL DDL schema: parallel prefix families detected (v1, v2")),
+        "expected parallel prefix families warning, got: {warnings:#?}"
+    );
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("SQL DDL schema: cross-family foreign key")
+                && w.contains("v2_orders.customer_id -> v1_customers")
+        }),
+        "expected cross-family foreign key warning, got: {warnings:#?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("orders_hist") || w.contains("orders_history")),
+        "history tables must not appear in family warnings: {warnings:#?}"
+    );
+
+    // API ExtractionOptions::parse surfaces the warnings.
+    let parsed = ExtractionOptions::parse(
+        &serde_json::json!({
+            "schema_mode": "strict",
+            "ontology_schema": sql
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(parsed
+        .schema_warnings
+        .iter()
+        .any(|w| w.contains("parallel prefix families detected")));
+    assert!(parsed
+        .schema_warnings
+        .iter()
+        .any(|w| w.contains("cross-family foreign key")));
+
+    // CLI `--schema` surfaces the warnings on stderr and meta.warnings.
+    let dir = tempfile::tempdir().unwrap();
+    let sql_file = dir.path().join("families.sql");
+    std::fs::write(&sql_file, sql).unwrap();
+    let (out, stderr) = extract(&sql_file);
+    assert!(
+        stderr.contains("parallel prefix families detected")
+            && stderr.contains("cross-family foreign key"),
+        "expected warnings on stderr, got: {stderr}"
+    );
+    let meta_warnings = out["meta"]["warnings"].to_string();
+    assert!(
+        meta_warnings.contains("parallel prefix families detected")
+            && meta_warnings.contains("cross-family foreign key"),
+        "expected warnings in meta.warnings, got: {meta_warnings}"
+    );
+}

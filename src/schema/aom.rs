@@ -877,6 +877,10 @@ fn apply_links(
             continue;
         };
         let target_is_type = types.contains(&l.target);
+        let is_wildcard_rel_type = l.target == "*"
+            && l.description
+                .as_deref()
+                .is_some_and(|d| d.starts_with(RELATION_TYPE_PREFIX));
         match l.relation.as_str() {
             "is_a" | "subclass_of" if target_is_type && l.target != et.name => {
                 match &et.subclass_of {
@@ -899,7 +903,7 @@ fn apply_links(
             "overlaps" if target_is_type => {
                 unread.add("overlaps class mappings", text);
             }
-            _ if target_is_type => {
+            _ if target_is_type || is_wildcard_rel_type => {
                 let name = l
                     .description
                     .as_deref()
@@ -1171,9 +1175,9 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
         &bodies,
         &mut unread,
     );
-    // A ref to an entity the export does not define has no end to land on.
+    // A ref to an entity the export does not define has no end to land on (except `*`).
     let before = relation_types.len();
-    relation_types.retain(|r| entity_types.iter().any(|e| e.name == r.target));
+    relation_types.retain(|r| r.target == "*" || entity_types.iter().any(|e| e.name == r.target));
     let dangling_refs = before - relation_types.len();
     // Two entities may share an English relation name with different ends; keep the
     // first and suffix the rest with the target so names stay unique.

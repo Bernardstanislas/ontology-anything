@@ -597,7 +597,7 @@ fn check_constraint(
                 .params
                 .get("pattern")
                 .and_then(Value::as_str)
-                .and_then(|s| regex::Regex::new(s).ok())
+                .and_then(|s| crate::schema::compile_schema_pattern(s).ok())
             else {
                 return;
             };

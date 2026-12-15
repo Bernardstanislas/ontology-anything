@@ -444,7 +444,7 @@ impl<'a> SchemaIndex<'a> {
                         .params
                         .get("pattern")
                         .and_then(Value::as_str)
-                        .and_then(|p| regex::Regex::new(p).ok())
+                        .and_then(|p| crate::schema::compile_schema_pattern(p).ok())
                     {
                         let s = v
                             .as_str()
