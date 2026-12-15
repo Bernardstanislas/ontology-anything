@@ -626,3 +626,185 @@ fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
     let err = ontology_engine::schema::load::schema_from_value(&typo, false).unwrap_err();
     assert!(err.contains("enum_value") && err.contains("cardinalty"), "{err}");
 }
+
+#[test]
+fn meta_ontology_relation_types_merge_via_lca_or_widen_with_warning() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    // Case 1: duplicate relation_types with a common `subclass_of` ancestor (`SharedStaff`)
+    // merge cleanly with no warnings and preserve metadata (`iri`, `description`, `cardinality`).
+    let lca_schema_json = serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "entity_types": [
+            {
+                "name": "SharedStaff",
+                "iri": "urn:meta-ontology:shared:SharedStaff",
+                "attributes": [{"name": "name", "data_type": "string", "required": true, "is_key": true}]
+            },
+            {
+                "name": "Staff",
+                "subclass_of": "SharedStaff",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Worker",
+                "subclass_of": "SharedStaff",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            },
+            {
+                "name": "Office",
+                "attributes": [{"name": "name", "data_type": "string", "required": true}]
+            }
+        ],
+        "relation_types": [
+            {
+                "name": "basedIn",
+                "source": "Staff",
+                "target": "Office",
+                "description": "Office where staff member is based",
+                "iri": "urn:meta-ontology:rel:basedIn"
+            },
+            {
+                "name": "basedIn",
+                "source": "Worker",
+                "target": "Office",
+                "cardinality": "many_to_one"
+            },
+            {
+                "name": "basedIn",
+                "source": "Staff",
+                "target": "Office"
+            }
+        ]
+    });
+
+    let lca_concepts_json = serde_json::json!({
+        "format": "meta-ontology-concepts/v1",
+        "ontology_anything_schema": lca_schema_json,
+        "known_entities": {
+            "format": "ontology-anything-known-entities",
+            "version": "0.1.0",
+            "count": 0,
+            "entities": []
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    for (label, doc) in [
+        ("lca_schema.json", &lca_schema_json),
+        ("lca_concepts.json", &lca_concepts_json),
+    ] {
+        let (schema, warnings, _) =
+            ontology_engine::schema::load::schema_from_value(doc, false).unwrap();
+        assert!(warnings.is_empty(), "{label}: {warnings:?}");
+        schema.validate().unwrap();
+        assert_eq!(schema.relation_types.len(), 1);
+        let r = &schema.relation_types[0];
+        assert_eq!(r.name, "basedIn");
+        assert_eq!(r.source, "SharedStaff");
+        assert_eq!(r.target, "Office");
+        assert_eq!(
+            r.description.as_deref(),
+            Some("Office where staff member is based")
+        );
+        assert_eq!(r.iri.as_deref(), Some("urn:meta-ontology:rel:basedIn"));
+        assert_eq!(r.cardinality.as_deref(), Some("many_to_one"));
+        assert!(schema.relation_endpoints_match("basedIn", "Staff", "Office"));
+        assert!(schema.relation_endpoints_match("basedIn", "Worker", "Office"));
+        assert!(schema.relation_endpoints_match("basedIn", "SharedStaff", "Office"));
+
+        // API ExtractionOptions::parse
+        let opts = serde_json::json!({
+            "schema_mode": "strict",
+            "ontology_schema": doc
+        });
+        let parsed = ExtractionOptions::parse(&opts.to_string())
+            .unwrap_or_else(|e| panic!("{label} API parse: {e}"));
+        assert!(parsed.schema_warnings.is_empty(), "{label}: {:?}", parsed.schema_warnings);
+        let api_schema = parsed.ontology_schema.unwrap();
+        api_schema.validate().unwrap();
+        assert_eq!(api_schema.relation_types.len(), 1);
+        assert_eq!(api_schema.relation_types[0].source, "SharedStaff");
+
+        // CLI --schema
+        let f = dir.path().join(label);
+        std::fs::write(&f, serde_json::to_string_pretty(doc).unwrap()).unwrap();
+        let (out, stderr) = extract(&f);
+        assert!(!stderr.contains("widened"), "{label}: {stderr}");
+        let rts = out["schema"]["relation_types"].as_array().unwrap();
+        assert_eq!(rts.len(), 1);
+        assert_eq!(rts[0]["name"], "basedIn");
+        assert_eq!(rts[0]["source"], "SharedStaff");
+        assert_eq!(rts[0]["target"], "Office");
+    }
+
+    // Case 2: duplicate relation_types with no common `subclass_of` ancestor widen the
+    // differing side to `*` and record a warning in both CLI and API paths.
+    let widened_schema_json = serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "entity_types": [
+            {"name": "Staff", "attributes": [{"name": "name", "data_type": "string"}]},
+            {"name": "Worker", "attributes": [{"name": "name", "data_type": "string"}]},
+            {"name": "Office", "attributes": [{"name": "name", "data_type": "string"}]}
+        ],
+        "relation_types": [
+            {"name": "basedIn", "source": "Staff", "target": "Office"},
+            {"name": "basedIn", "source": "Worker", "target": "Office"}
+        ]
+    });
+
+    let (schema, warnings, _) =
+        ontology_engine::schema::load::schema_from_value(&widened_schema_json, false).unwrap();
+    schema.validate().unwrap();
+    assert_eq!(schema.relation_types.len(), 1);
+    assert_eq!(schema.relation_types[0].source, "*");
+    assert_eq!(schema.relation_types[0].target, "Office");
+    assert!(schema.relation_endpoints_match("basedIn", "Staff", "Office"));
+    assert!(schema.relation_endpoints_match("basedIn", "Worker", "Office"));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("basedIn") && w.contains("widened source to '*'") && w.contains("[Staff, Worker]")),
+        "expected widening warning, got {warnings:?}"
+    );
+
+    // API ExtractionOptions::parse propagates schema_warnings
+    let parsed = ExtractionOptions::parse(
+        &serde_json::json!({
+            "schema_mode": "strict",
+            "ontology_schema": widened_schema_json
+        })
+        .to_string(),
+    )
+    .unwrap();
+    parsed.validate().unwrap();
+    assert!(
+        parsed
+            .schema_warnings
+            .iter()
+            .any(|w| w.contains("basedIn") && w.contains("widened source to '*'")),
+        "expected API schema_warnings, got {:?}",
+        parsed.schema_warnings
+    );
+
+    // CLI --schema surfaces the warning on stderr and meta.warnings
+    let widened_file = dir.path().join("widened_schema.json");
+    std::fs::write(
+        &widened_file,
+        serde_json::to_string_pretty(&widened_schema_json).unwrap(),
+    )
+    .unwrap();
+    let (out, stderr) = extract(&widened_file);
+    assert!(
+        stderr.contains("widened source to '*'"),
+        "expected stderr warning, got: {stderr}"
+    );
+    let meta_warnings = out["meta"]["warnings"].to_string();
+    assert!(
+        meta_warnings.contains("widened source to '*'"),
+        "expected meta.warnings entry, got: {meta_warnings}"
+    );
+    assert_eq!(out["schema"]["relation_types"][0]["source"], "*");
+}

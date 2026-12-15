@@ -118,6 +118,10 @@ pub struct KnownEntity {
     pub canonical_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Source-ontology member class names (exported by `meta-ontology concepts`),
+    /// accepted alongside `entity_type` when matching extracted entities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_types: Vec<String>,
     /// Key property values (`{"ticker": "ACME"}`), also accepted as `key` or
     /// `properties`. Set on the matched entity; they also drive its id.
     #[serde(

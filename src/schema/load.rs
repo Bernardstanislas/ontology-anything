@@ -302,7 +302,129 @@ pub fn is_meta_ontology_schema(v: &Value) -> bool {
     m.get("name").is_some_and(Value::is_string) && m.get("version").is_some_and(Value::is_string)
 }
 
-fn meta_ontology_schema_from_value(v: &Value) -> Result<OntologySchema, String> {
+fn entity_ancestors<'a>(entity_types: &'a [EntityTypeDef], ty: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut cur = Some(ty);
+    let mut hops = 0;
+    while let Some(t) = cur {
+        if out.contains(&t) {
+            break;
+        }
+        out.push(t);
+        hops += 1;
+        if hops > entity_types.len() {
+            break;
+        }
+        cur = entity_types
+            .iter()
+            .find(|e| e.name == t)
+            .and_then(|e| e.subclass_of.as_deref());
+    }
+    out
+}
+
+fn lowest_common_ancestor(entity_types: &[EntityTypeDef], types: &[String]) -> Option<String> {
+    if types.is_empty() {
+        return None;
+    }
+    if types.len() == 1 {
+        return Some(types[0].clone());
+    }
+    let chains: Vec<Vec<&str>> = types
+        .iter()
+        .map(|t| entity_ancestors(entity_types, t.as_str()))
+        .collect();
+    chains[0]
+        .iter()
+        .copied()
+        .find(|cand| chains[1..].iter().all(|c| c.contains(cand)))
+        .map(str::to_string)
+}
+
+fn merge_meta_ontology_relations(
+    entity_types: &[EntityTypeDef],
+    raw: Vec<RelationTypeDef>,
+    warnings: &mut Vec<String>,
+) -> Vec<RelationTypeDef> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<RelationTypeDef>> =
+        std::collections::HashMap::new();
+    for rt in raw {
+        if !groups.contains_key(&rt.name) {
+            order.push(rt.name.clone());
+        }
+        groups.entry(rt.name.clone()).or_default().push(rt);
+    }
+
+    let mut merged = Vec::with_capacity(order.len());
+    for name in order {
+        let mut group = groups.remove(&name).unwrap_or_default();
+        if group.len() == 1 {
+            merged.push(group.pop().unwrap());
+            continue;
+        }
+        let mut sources: Vec<String> = Vec::new();
+        let mut targets: Vec<String> = Vec::new();
+        let mut first = group.remove(0);
+        sources.push(first.source.clone());
+        targets.push(first.target.clone());
+
+        for other in group {
+            if !sources.contains(&other.source) {
+                sources.push(other.source);
+            }
+            if !targets.contains(&other.target) {
+                targets.push(other.target);
+            }
+            if first.description.is_none() {
+                first.description = other.description;
+            }
+            for (k, v) in other.properties {
+                first.properties.entry(k).or_insert(v);
+            }
+            if first.cardinality.is_none() {
+                first.cardinality = other.cardinality;
+            }
+            if first.iri.is_none() && other.iri.is_some() {
+                first.iri = other.iri;
+                first.iri_source = other.iri_source;
+            }
+            for sa in other.same_as {
+                if !first.same_as.contains(&sa) {
+                    first.same_as.push(sa);
+                }
+            }
+            if first.subclass_of.is_none() {
+                first.subclass_of = other.subclass_of;
+            }
+        }
+
+        let merge_side = |endpoints: &[String], side: &str, warnings: &mut Vec<String>| -> String {
+            if endpoints.len() == 1 {
+                return endpoints[0].clone();
+            }
+            match lowest_common_ancestor(entity_types, endpoints) {
+                Some(lca) => lca,
+                None => {
+                    warnings.push(format!(
+                        "meta-ontology schema: relation '{}' widened {} to '*' from [{}]",
+                        name,
+                        side,
+                        endpoints.join(", ")
+                    ));
+                    "*".to_string()
+                }
+            }
+        };
+
+        first.source = merge_side(&sources, "source", warnings);
+        first.target = merge_side(&targets, "target", warnings);
+        merged.push(first);
+    }
+    merged
+}
+
+fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<String>), String> {
     let root = match v.get("ontology_anything_schema") {
         Some(inner) if inner.is_object() => inner,
         _ => v,
@@ -459,22 +581,28 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<OntologySchema, String> 
         });
     }
 
-    let relation_types: Vec<RelationTypeDef> = match obj.get("relation_types") {
+    let raw_relation_types: Vec<RelationTypeDef> = match obj.get("relation_types") {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone())
             .map_err(|e| format!("meta-ontology relation_types: {e}"))?,
         _ => Vec::new(),
     };
+    let mut warnings = Vec::new();
+    let relation_types =
+        merge_meta_ontology_relations(&entity_types, raw_relation_types, &mut warnings);
     let constraints: Vec<SchemaConstraint> = match obj.get("constraints") {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone())
             .map_err(|e| format!("meta-ontology constraints: {e}"))?,
         _ => Vec::new(),
     };
 
-    Ok(OntologySchema {
-        entity_types,
-        relation_types,
-        constraints,
-    })
+    Ok((
+        OntologySchema {
+            entity_types,
+            relation_types,
+            constraints,
+        },
+        warnings,
+    ))
 }
 
 /// Reads a schema given as a JSON value: this engine's schema, an auto-ontology-mcp
@@ -497,7 +625,7 @@ pub fn schema_from_value(
             .map_err(|e| format!("auto-ontology-mcp export: {e}"))?,
         SchemaFormat::JsonSchema => jsonschema::schema_from_json_schema_with_warnings(v)
             .map_err(|e| format!("JSON Schema: {e}"))?,
-        _ if is_meta_ontology_schema(v) => (meta_ontology_schema_from_value(v)?, Vec::new()),
+        _ if is_meta_ontology_schema(v) => meta_ontology_schema_from_value(v)?,
         _ => {
             super::check_schema_keys(v)?;
             (

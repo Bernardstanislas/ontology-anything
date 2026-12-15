@@ -84,10 +84,13 @@ pub fn apply_known_entities(ir: &mut OntologyIR, known: &[KnownEntity]) -> usize
             .collect();
         let hit = forms.iter().find_map(|f| {
             index.get(&normalize_name(f)).and_then(|cands| {
-                cands
-                    .iter()
-                    .copied()
-                    .find(|&c| type_matches(ir, &e.entity_type, &known[c].entity_type))
+                cands.iter().copied().find(|&c| {
+                    type_matches(ir, &e.entity_type, &known[c].entity_type)
+                        || known[c]
+                            .member_types
+                            .iter()
+                            .any(|mt| type_matches(ir, &e.entity_type, mt))
+                })
             })
         });
         let Some(c) = hit else {

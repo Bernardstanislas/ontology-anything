@@ -402,3 +402,134 @@ fn meta_ontology_known_entities_and_concepts_json_apply_via_cli_and_api() {
     let err = ontology_engine::schema::known_entities_from_value(bad).unwrap_err();
     assert!(err.contains("type"), "{err}");
 }
+
+#[test]
+fn meta_ontology_mol66_member_types_match_local_schema_via_cli_and_api() {
+    // MOL-66 output shape: `aliases` is empty and source-ontology class names live in
+    // `member_types`, while `entity_type` is the shared concept class (`SharedOrg`).
+    let mol66_known_entities = json!({
+        "format": "ontology-anything-known-entities",
+        "version": "0.1.0",
+        "count": 1,
+        "entities": [
+            {
+                "name": "Acme Corp",
+                "entity_type": "SharedOrg",
+                "canonical_key": "acme-shared-001",
+                "aliases": [],
+                "member_types": ["Organization", "Company"],
+                "sources": ["sales", "billing"]
+            }
+        ]
+    });
+
+    let mol66_concepts = json!({
+        "format": "meta-ontology-concepts/v1",
+        "ontology_anything_schema": {
+            "name": "meta_ontology_shared_schema",
+            "version": "0.1.0",
+            "entity_types": [
+                {
+                    "name": "SharedOrg",
+                    "iri": "urn:meta-ontology:shared:SharedOrg",
+                    "attributes": [
+                        {"name": "key", "data_type": "string", "required": true, "is_key": true}
+                    ]
+                }
+            ],
+            "relation_types": []
+        },
+        "known_entities": mol66_known_entities
+    });
+
+    for (label, doc) in [
+        ("known_entities.json", &mol66_known_entities),
+        ("concepts.json", &mol66_concepts),
+    ] {
+        let parsed = ontology_engine::schema::known_entities_from_value(doc.clone())
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].entity_type, "SharedOrg");
+        assert!(parsed[0].aliases.is_empty());
+        assert_eq!(parsed[0].member_types, ["Organization", "Company"]);
+        assert_eq!(parsed[0].canonical_key.as_deref(), Some("acme-shared-001"));
+        assert_eq!(parsed[0].sources, ["sales", "billing"]);
+
+        let opts = ontology_engine::schema::ExtractionOptions::parse(
+            &json!({ "known_entities": doc }).to_string(),
+        )
+        .unwrap_or_else(|e| panic!("{label} via API options: {e}"));
+        assert_eq!(opts.known_entities.len(), 1);
+        assert_eq!(
+            opts.known_entities[0].member_types,
+            ["Organization", "Company"]
+        );
+    }
+
+    // Local schema (`examples/team.schema.yaml`) declares `Organization` without `SharedOrg`.
+    // Both MOL-66 empty-aliases shape and aliased `member_types`-only matching normalize cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let docs = write_docs(dir.path());
+    for (fname, doc) in [
+        ("mol66_known_entities.json", &mol66_known_entities),
+        ("mol66_concepts.json", &mol66_concepts),
+    ] {
+        let ke_path = dir.path().join(fname);
+        std::fs::write(&ke_path, serde_json::to_string_pretty(doc).unwrap()).unwrap();
+        let pg = cli(&[
+            docs[0].as_str(),
+            "--schema",
+            "examples/team.schema.yaml",
+            "--offline",
+            "--known-entities",
+            ke_path.to_str().unwrap(),
+        ]);
+        let acme = entity(&pg, "Organization", "Acme Corp");
+        assert_eq!(
+            acme["properties"]["key"], "acme-shared-001",
+            "{fname}: matched via member_types on local schema"
+        );
+    }
+
+    // Extracted type is `Organization`, known entity has `entity_type: "SharedOrg"`,
+    // `member_types: ["Organization", "Company"]`, `aliases: ["Acme Corp"]`.
+    let aliased_member_types = json!({
+        "format": "ontology-anything-known-entities",
+        "version": "0.1.0",
+        "count": 1,
+        "entities": [
+            {
+                "name": "Acme Corporation",
+                "entity_type": "SharedOrg",
+                "canonical_key": "org-acme-shared",
+                "aliases": ["Acme Corp"],
+                "member_types": ["Organization", "Company"],
+                "sources": ["sales", "billing"]
+            }
+        ]
+    });
+    let ke_path = dir.path().join("aliased_member_types.json");
+    std::fs::write(
+        &ke_path,
+        serde_json::to_string_pretty(&aliased_member_types).unwrap(),
+    )
+    .unwrap();
+    let pg = cli(&[
+        docs[0].as_str(),
+        "--schema",
+        "examples/team.schema.yaml",
+        "--offline",
+        "--known-entities",
+        ke_path.to_str().unwrap(),
+    ]);
+    let acme = entity(&pg, "Organization", "Acme Corporation");
+    assert_eq!(acme["properties"]["key"], "org-acme-shared");
+    assert!(
+        acme["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "Acme Corp"),
+        "surface form kept as alias: {acme}"
+    );
+}

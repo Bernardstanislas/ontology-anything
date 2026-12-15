@@ -2143,3 +2143,66 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
         );
     }
 }
+
+#[test]
+fn lean_apply_mappings_overlaps_in_export_warns_without_creating_relation_type() {
+    use ontology_engine::schema::aom::schema_from_aom_with_warnings;
+    use ontology_engine::schema::ExtractionOptions;
+
+    // Simulates an `export_ontology` document after `apply_lean_mappings` stored
+    // `is_a`, `disjoint_with`, `same_as`, and `overlaps` class mappings with `proof_id`.
+    let export = json!({
+        "format": "auto-ontology-mcp/v1",
+        "terms": [
+            {"name": "Staff", "spec": {"table": "staff", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text"}]}},
+            {"name": "Employee", "spec": {"table": "employees", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text"}]}},
+            {"name": "Contractor", "spec": {"table": "contractors", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text"}]}},
+            {"name": "Bot", "spec": {"table": "bots", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text"}]}}
+        ],
+        "term_relations": [
+            {"source": "Employee", "relation": "is_a", "target": "Staff", "proof_id": "p1"},
+            {"source": "Employee", "relation": "disjoint_with", "target": "Bot", "proof_id": "p2"},
+            {"source": "Employee", "relation": "overlaps", "target": "Contractor", "proof_id": "p3"}
+        ]
+    });
+
+    let (schema, ws) = schema_from_aom_with_warnings(&export).unwrap();
+    schema.validate().unwrap();
+    let emp = schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == "Employee")
+        .unwrap();
+    assert_eq!(emp.subclass_of.as_deref(), Some("Staff"));
+    assert_eq!(emp.disjoint_with, ["Bot"]);
+    assert!(
+        !schema.relation_types.iter().any(|r| r.name == "OVERLAPS"),
+        "overlaps must not become an OVERLAPS relation type: {:?}",
+        schema.relation_types
+    );
+    assert!(
+        ws.iter()
+            .any(|w| w.contains("overlaps class mappings not read (1)")
+                && w.contains("Employee overlaps Contractor")),
+        "expected overlaps warning, got {ws:#?}"
+    );
+
+    // Same via API ExtractionOptions::parse.
+    let opts = ExtractionOptions::parse(
+        &json!({"schema_mode": "hybrid", "ontology_schema": export}).to_string(),
+    )
+    .unwrap();
+    let api_schema = opts.ontology_schema.unwrap();
+    assert!(!api_schema.relation_types.iter().any(|r| r.name == "OVERLAPS"));
+    assert!(
+        opts.schema_warnings
+            .iter()
+            .any(|w| w.contains("overlaps class mappings not read (1)")),
+        "expected API schema_warnings to include overlaps warning: {:?}",
+        opts.schema_warnings
+    );
+}
