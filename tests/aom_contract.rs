@@ -330,6 +330,40 @@ fn check_contract(out: &Value, ctx: &str) {
             !name.trim().is_empty(),
             "{ctx}: entities[{i}] must have a non-empty name"
         );
+        if let Some(cols) = e.get("columns").filter(|v| !v.is_null()) {
+            let cols = cols
+                .as_array()
+                .unwrap_or_else(|| panic!("{ctx}: entities[{i}].columns must be an array"));
+            for (j, col) in cols.iter().enumerate() {
+                assert!(
+                    col.is_object(),
+                    "{ctx}: entities[{i}].columns[{j}] must be an object"
+                );
+                let col_name = col.get("name").and_then(Value::as_str).unwrap_or("");
+                assert!(
+                    !col_name.trim().is_empty(),
+                    "{ctx}: entities[{i}].columns[{j}] must have a non-empty name"
+                );
+            }
+        }
+        if let Some(keys) = e.get("keys").filter(|v| !v.is_null()) {
+            assert!(
+                keys.is_array(),
+                "{ctx}: entities[{i}].keys must be an array"
+            );
+        }
+        if let Some(syns) = e.get("synonyms").filter(|v| !v.is_null()) {
+            assert!(
+                syns.is_array(),
+                "{ctx}: entities[{i}].synonyms must be an array"
+            );
+        }
+        if let Some(ont) = e.get("ontology").filter(|v| !v.is_null()) {
+            assert!(
+                ont.is_object(),
+                "{ctx}: entities[{i}].ontology must be an object"
+            );
+        }
     }
     for (i, c) in out["concepts"].as_array().unwrap().iter().enumerate() {
         let name = c.get("name").and_then(Value::as_str).unwrap_or("");
@@ -337,6 +371,39 @@ fn check_contract(out: &Value, ctx: &str) {
             !name.trim().is_empty(),
             "{ctx}: concepts[{i}] must have a non-empty name"
         );
+        if let Some(rels) = c.get("relations").filter(|v| !v.is_null()) {
+            let rels = rels
+                .as_array()
+                .unwrap_or_else(|| panic!("{ctx}: concepts[{i}].relations must be an array"));
+            for (j, rel) in rels.iter().enumerate() {
+                assert!(
+                    rel.is_object(),
+                    "{ctx}: concepts[{i}].relations[{j}] must be an object"
+                );
+                let rel_name = rel.get("relation").and_then(Value::as_str).unwrap_or("");
+                let target = rel.get("target").and_then(Value::as_str).unwrap_or("");
+                assert!(
+                    !rel_name.trim().is_empty(),
+                    "{ctx}: concepts[{i}].relations[{j}] must have a non-empty relation"
+                );
+                assert!(
+                    !target.trim().is_empty(),
+                    "{ctx}: concepts[{i}].relations[{j}] must have a non-empty target"
+                );
+            }
+        }
+        if let Some(syns) = c.get("synonyms").filter(|v| !v.is_null()) {
+            assert!(
+                syns.is_array(),
+                "{ctx}: concepts[{i}].synonyms must be an array"
+            );
+        }
+        if let Some(ont) = c.get("ontology").filter(|v| !v.is_null()) {
+            assert!(
+                ont.is_object(),
+                "{ctx}: concepts[{i}].ontology must be an object"
+            );
+        }
     }
     for (i, p) in passages.iter().enumerate() {
         let text = p.get("text").and_then(Value::as_str).unwrap_or("");
@@ -352,7 +419,38 @@ fn check_contract(out: &Value, ctx: &str) {
                 !entity.trim().is_empty(),
                 "{ctx}: records[{i}] must have a non-empty entity"
             );
+            let rows = r
+                .get("records")
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{ctx}: records[{i}].records must be an array"));
+            for (j, row) in rows.iter().enumerate() {
+                assert!(
+                    row.is_object(),
+                    "{ctx}: records[{i}].records[{j}] must be an object"
+                );
+            }
         }
+    }
+    if let Some(glossary) = out.get("glossary").filter(|v| !v.is_null()) {
+        let glossary = glossary
+            .as_array()
+            .unwrap_or_else(|| panic!("{ctx}: glossary must be an array"));
+        for (i, g) in glossary.iter().enumerate() {
+            assert!(g.is_object(), "{ctx}: glossary[{i}] must be an object");
+            let gname = g.get("name").and_then(Value::as_str).unwrap_or("");
+            let gdef = g.get("definition").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                !gname.trim().is_empty(),
+                "{ctx}: glossary[{i}] must have a non-empty name"
+            );
+            assert!(
+                !gdef.trim().is_empty(),
+                "{ctx}: glossary[{i}] must have a non-empty definition"
+            );
+        }
+    }
+    if let Some(held) = out.get("held").filter(|v| !v.is_null()) {
+        assert!(held.is_array(), "{ctx}: held must be an array");
     }
 }
 
@@ -2035,6 +2133,8 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
         ("non_digit_tag", r"^\P{N}+$"),
         ("decimal_id", r"^\p{gc=Nd}+$"),
         ("han_label", r"^\p{Han}+$"),
+        ("negated_letter", r"^\p{^L}+$"),
+        ("double_neg_num", r"^\P{^N}+$"),
     ];
 
     let mut props = BTreeMap::new();
@@ -2080,6 +2180,8 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
     ent_props.insert("non_digit_tag".into(), json!("alpha"));
     ent_props.insert("decimal_id".into(), json!("12345"));
     ent_props.insert("han_label".into(), json!("漢字"));
+    ent_props.insert("negated_letter".into(), json!("123-!"));
+    ent_props.insert("double_neg_num".into(), json!("987"));
 
     let ir = OntologyIR {
         meta: temporal_test_meta(),
@@ -2142,6 +2244,47 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
             roundtrip.constraints
         );
     }
+
+    // Invalid Unicode category (`^[a\p{X}]+$`) is rejected by OntologySchema::validate()
+    // and reported as an unread constraint warning when loaded from an AOM export.
+    let mut bad_schema = roundtrip.clone();
+    bad_schema.constraints.push(SchemaConstraint {
+        kind: "pattern".to_string(),
+        target: "CodeItem.upper_code".to_string(),
+        params: json!({"pattern": r"^[a\p{X}]+$"}),
+    });
+    assert!(
+        bad_schema.validate().is_err(),
+        "invalid Unicode category pattern must fail OntologySchema::validate()"
+    );
+    let bad_export = json!({
+        "format": "auto-ontology-mcp/v1",
+        "terms": [{
+            "name": "CodeItem",
+            "spec": {
+                "table": "code_items",
+                "keys": ["upper_code"],
+                "columns": [{
+                    "name": "upper_code",
+                    "type": "text",
+                    "pattern": r"^[a\p{X}]+$"
+                }]
+            }
+        }]
+    });
+    let (loaded_bad, bad_ws) = schema_from_aom_with_warnings(&bad_export).unwrap();
+    loaded_bad.validate().unwrap();
+    assert!(
+        loaded_bad.constraints.is_empty(),
+        "invalid pattern constraint must not be kept: {:?}",
+        loaded_bad.constraints
+    );
+    assert!(
+        bad_ws
+            .iter()
+            .any(|w| w.contains("constraints not read (1)")),
+        "invalid pattern must be reported as unread warning, got: {bad_ws:#?}"
+    );
 }
 
 #[test]
@@ -2204,5 +2347,266 @@ fn lean_apply_mappings_overlaps_in_export_warns_without_creating_relation_type()
             .any(|w| w.contains("overlaps class mappings not read (1)")),
         "expected API schema_warnings to include overlaps warning: {:?}",
         opts.schema_warnings
+    );
+}
+
+#[test]
+fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
+    use ontology_engine::ir::{
+        Entity, GlossaryItem, OntologyIR, ProposedExtensions, Relation, SourceMetadata,
+    };
+    use ontology_engine::schema::{EntityTypeDef, PropertyDef, RelationTypeDef};
+    use std::collections::BTreeMap;
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "name".to_string(),
+        PropertyDef {
+            prop_type: "string".to_string(),
+            required: true,
+            description: None,
+            enum_values: None,
+            unit: None,
+        },
+    );
+    let schema = OntologySchema {
+        entity_types: vec![EntityTypeDef {
+            name: "Person".to_string(),
+            description: None,
+            properties: props,
+            keys: vec!["name".to_string()],
+            synonyms: vec![],
+            iri: None,
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: Some("   ".to_string()),
+            disjoint_with: vec!["".to_string(), "  ".to_string()],
+        }],
+        relation_types: vec![RelationTypeDef {
+            name: "EMPTY_TARGET".to_string(),
+            description: None,
+            source: "Person".to_string(),
+            target: "   ".to_string(),
+            properties: BTreeMap::new(),
+            cardinality: None,
+            iri: None,
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: None,
+        }],
+        constraints: vec![],
+    };
+
+    let mut p_props = BTreeMap::new();
+    p_props.insert("name".into(), json!("Alice"));
+
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema,
+        entities: vec![Entity {
+            lineage: None,
+            id: "p1".into(),
+            entity_type: "Person".into(),
+            properties: p_props,
+            aliases: vec![],
+            provenance: vec![],
+            confidence: Some(1.0),
+        }],
+        relations: vec![
+            Relation {
+                id: "r1".into(),
+                relation_type: "KNOWS".into(),
+                source_id: "p1".into(),
+                target_id: "   ".into(),
+                properties: BTreeMap::new(),
+                provenance: vec![],
+                confidence: Some(1.0),
+                lineage: None,
+            },
+            Relation {
+                id: "r2".into(),
+                relation_type: "   ".into(),
+                source_id: "p1".into(),
+                target_id: "p1".into(),
+                properties: BTreeMap::new(),
+                provenance: vec![],
+                confidence: Some(1.0),
+                lineage: None,
+            },
+        ],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Filter test".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![
+            GlossaryItem {
+                name: "".into(),
+                definition: "No name".into(),
+            },
+            GlossaryItem {
+                name: "BlankDef".into(),
+                definition: "   ".into(),
+            },
+            GlossaryItem {
+                name: "  Ontology  ".into(),
+                definition: "  A formal representation of domain knowledge.  ".into(),
+            },
+        ],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "filtered blank glossary and empty relation targets");
+
+    let glossary = out["glossary"].as_array().unwrap();
+    assert_eq!(glossary.len(), 1);
+    assert_eq!(glossary[0]["name"], "Ontology");
+    assert_eq!(
+        glossary[0]["definition"],
+        "A formal representation of domain knowledge."
+    );
+    let alice = out["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Alice")
+        .unwrap();
+    assert!(
+        alice["relations"].as_array().unwrap().is_empty(),
+        "empty relation targets/verbs must be skipped: {}",
+        alice["relations"]
+    );
+    let ws = warnings(&out);
+    assert!(
+        ws.iter().any(|w| w.contains("omitted 2 blank glossary")),
+        "expected omitted glossary warning, got: {ws:#?}"
+    );
+}
+
+#[test]
+fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
+    use ontology_engine::ir::{OntologyIR, ProposedExtensions, SourceMetadata};
+    use ontology_engine::schema::aom::schema_from_aom_with_warnings;
+    use ontology_engine::schema::{EntityTypeDef, PropertyDef, RelationTypeDef};
+    use std::collections::BTreeMap;
+
+    let name_props = || {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "name".to_string(),
+            PropertyDef {
+                prop_type: "string".to_string(),
+                required: true,
+                description: None,
+                enum_values: None,
+                unit: None,
+            },
+        );
+        props
+    };
+
+    let schema = OntologySchema {
+        entity_types: vec![
+            EntityTypeDef {
+                name: "Person".into(),
+                description: None,
+                properties: name_props(),
+                keys: vec!["name".into()],
+                synonyms: vec![],
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+                disjoint_with: vec![],
+            },
+            EntityTypeDef {
+                name: "Building".into(),
+                description: None,
+                properties: name_props(),
+                keys: vec!["name".into()],
+                synonyms: vec![],
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+                disjoint_with: vec![],
+            },
+        ],
+        relation_types: vec![
+            RelationTypeDef {
+                name: "MENTIONS".into(),
+                description: None,
+                source: "Person".into(),
+                target: "*".into(),
+                properties: BTreeMap::new(),
+                cardinality: None,
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+            },
+            RelationTypeDef {
+                name: "locatedIn".into(),
+                description: None,
+                source: "*".into(),
+                target: "Building".into(),
+                properties: BTreeMap::new(),
+                cardinality: None,
+                iri: None,
+                iri_source: None,
+                same_as: vec![],
+                subclass_of: None,
+            },
+        ],
+        constraints: vec![],
+    };
+    schema.validate().unwrap();
+
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema,
+        entities: vec![],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Wildcard relations".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "wildcard relation types");
+
+    // `source: "*"` relation type is explicitly warned in meta.warnings.
+    let ws = warnings(&out);
+    assert!(
+        ws.iter().any(|w| {
+            w.contains("wildcard-source relation types (1)")
+                && w.contains("locatedIn * -> Building")
+        }),
+        "expected wildcard-source warning, got: {ws:#?}"
+    );
+
+    // `source: Entity -> target: "*"` relation type round-trips without warnings.
+    let (roundtrip, rt_ws) = schema_from_aom_with_warnings(&out).unwrap();
+    assert!(
+        rt_ws.is_empty(),
+        "wildcard target relation should round-trip cleanly without warnings, got: {rt_ws:#?}"
+    );
+    roundtrip.validate().unwrap();
+    assert!(
+        roundtrip
+            .relation_types
+            .iter()
+            .any(|r| r.name == "MENTIONS" && r.source == "Person" && r.target == "*"),
+        "expected Person -MENTIONS-> * to survive round-trip, got: {:?}",
+        roundtrip.relation_types
     );
 }

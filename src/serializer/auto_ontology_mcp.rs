@@ -538,14 +538,24 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
             continue;
         }
         let mut relations: Vec<Value> = Vec::new();
-        if let Some(parent) = &et.subclass_of {
+        if let Some(parent) = et
+            .subclass_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             relations.push(json!({
                 "relation": "is_a",
                 "target": parent,
                 "description": format!("{} is a subtype of {}", et.name, parent)
             }));
         }
-        for other in &et.disjoint_with {
+        for other in et
+            .disjoint_with
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             relations.push(json!({
                 "relation": "disjoint_with",
                 "target": other,
@@ -553,12 +563,20 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
             }));
         }
         for rt in schema.relation_types.iter().filter(|r| r.source == et.name) {
+            let target = rt.target.trim();
+            if rt.name.trim().is_empty() || target.is_empty() {
+                continue;
+            }
+            let verb = relation_verb(&rt.name);
+            if verb.trim().is_empty() {
+                continue;
+            }
             relations.push(json!({
-                "relation": relation_verb(&rt.name),
-                "target": rt.target,
+                "relation": verb,
+                "target": target,
                 "description": format!(
                     "{RELATION_TYPE_PREFIX}{} from {} to {}",
-                    rt.name, rt.source, rt.target
+                    rt.name, rt.source, target
                 )
             }));
         }
@@ -646,6 +664,13 @@ fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
         }
     }
     kinds.push(("relation type iri, same_as and subclass_of", rel_terms));
+    let wildcard_sources: Vec<String> = schema
+        .relation_types
+        .iter()
+        .filter(|r| r.source.trim() == "*")
+        .map(|r| format!("{} * -> {}", r.name, r.target))
+        .collect();
+    kinds.push(("wildcard-source relation types", wildcard_sources));
     kinds
         .into_iter()
         .filter(|(_, items)| !items.is_empty())
@@ -940,11 +965,18 @@ pub fn serialize(ir: &OntologyIR) -> Value {
     // 3. Concepts with snake_case relation verbs -> `save_concept` arguments
     let mut rels_by_source: HashMap<&str, Vec<Value>> = HashMap::new();
     for rel in &ir.relations {
+        if rel.relation_type.trim().is_empty() {
+            continue;
+        }
         let verb = relation_verb(&rel.relation_type);
         let target_name = entity_name_by_id
             .get(rel.target_id.as_str())
             .cloned()
             .unwrap_or_else(|| rel.target_id.clone());
+        let target_trimmed = target_name.trim();
+        if verb.trim().is_empty() || target_trimmed.is_empty() {
+            continue;
+        }
         let evidence = rel
             .provenance
             .first()
@@ -957,12 +989,12 @@ pub fn serialize(ir: &OntologyIR) -> Value {
             .or_default()
             .push({
                 let description = match &rel.lineage {
-                    Some(l) => format!("{} -> {} ({})", verb, target_name, lineage_note(l)),
-                    None => format!("{} -> {}", verb, target_name),
+                    Some(l) => format!("{} -> {} ({})", verb, target_trimmed, lineage_note(l)),
+                    None => format!("{} -> {}", verb, target_trimmed),
                 };
                 let mut r = json!({
                     "relation": verb,
-                    "target": target_name,
+                    "target": target_trimmed,
                     "description": description,
                     "evidence": evidence
                 });
@@ -1059,7 +1091,23 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         })
         .collect();
 
-    // 5. Held facts (conflicts, schema violations, unverified candidates)
+    // 5. Glossary entries -> `save_glossary` items (require non-empty name and definition)
+    let mut glossary: Vec<Value> = Vec::new();
+    let mut omitted_glossary = 0usize;
+    for g in &ir.glossary {
+        let name = g.name.trim();
+        let def = g.definition.trim();
+        if name.is_empty() || def.is_empty() {
+            omitted_glossary += 1;
+            continue;
+        }
+        glossary.push(json!({
+            "name": name,
+            "definition": def
+        }));
+    }
+
+    // 6. Held facts (conflicts, schema violations, unverified candidates)
     let held: Vec<Value> = ir
         .held
         .iter()
@@ -1132,6 +1180,11 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                 "auto_ontology_mcp: omitted invalid temporal metadata ({}): {}",
                 omitted_temporal.len(),
                 omitted_temporal.join("; ")
+            ));
+        }
+        if omitted_glossary > 0 {
+            extra_warnings.push(format!(
+                "auto_ontology_mcp: omitted {omitted_glossary} blank glossary entry(ies)"
             ));
         }
         if !extra_warnings.is_empty() {
@@ -1209,7 +1262,7 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         "records": records,
         "concepts": concepts,
         "passages": passages,
-        "glossary": ir.glossary,
+        "glossary": glossary,
         "held": held
     })
 }

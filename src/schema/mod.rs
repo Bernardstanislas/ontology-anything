@@ -1106,7 +1106,7 @@ impl OntologySchema {
                 let Some(p) = c.params.get("pattern").and_then(Value::as_str) else {
                     return bad("params.pattern must be a string".into());
                 };
-                if let Err(e) = regex::Regex::new(p) {
+                if let Err(e) = compile_schema_pattern(p) {
                     return bad(format!("invalid pattern: {e}"));
                 }
             }
@@ -1626,6 +1626,48 @@ fn normalize_model_properties(props: Value) -> Value {
         Value::Object(m) => Value::Object(m.into_iter().map(|(k, d)| (k, to_def(d))).collect()),
         _ => Value::Object(Default::default()),
     }
+}
+
+/// Compiles a schema `pattern` constraint regex, normalizing Perl/AOM Unicode property
+/// caret negation (`\p{^...}` -> `\P{...}`, `\P{^...}` -> `\p{...}`) via XOR so both
+/// Rust's `regex` engine and `auto-ontology-mcp`'s `rust_regex.py` agree.
+pub fn compile_schema_pattern(pattern: &str) -> std::result::Result<regex::Regex, regex::Error> {
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    normalized.push_str("\\\\");
+                }
+                Some(kind @ ('p' | 'P')) => {
+                    chars.next();
+                    let mut rest = chars.clone();
+                    if rest.next() == Some('{') && rest.next() == Some('^') {
+                        chars.next(); // '{'
+                        chars.next(); // '^'
+                        let flipped = if kind == 'p' { 'P' } else { 'p' };
+                        normalized.push('\\');
+                        normalized.push(flipped);
+                        normalized.push('{');
+                    } else {
+                        normalized.push('\\');
+                        normalized.push(kind);
+                    }
+                }
+                Some(other) => {
+                    chars.next();
+                    normalized.push('\\');
+                    normalized.push(other);
+                }
+                None => normalized.push('\\'),
+            }
+        } else {
+            normalized.push(c);
+        }
+    }
+    regex::Regex::new(&normalized)
 }
 
 #[cfg(test)]

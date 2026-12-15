@@ -18,7 +18,7 @@
 //! Everything else that states a rule (other `CHECK`s, triggers, views, functions,
 //! `ON DELETE` actions...) is counted by kind and returned as warnings.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::turtle::upper_snake;
 use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
@@ -894,7 +894,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             .get(&(ent.to_string(), col.to_string()))
             .cloned()
     });
-    let warnings = r
+    let mut warnings = r
         .unread
         .into_iter()
         .map(|(kind, targets)| {
@@ -905,6 +905,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             )
         })
         .collect::<Vec<_>>();
+    warnings.extend(detect_table_family_warnings(&r.tables));
     tracing::info!(
         tables = entity_types.len(),
         relations = relation_types.len(),
@@ -953,6 +954,195 @@ fn debug_unknown(ent: &str, col: &str, target: &str) {
         target,
         "foreign key to a table the file does not create"
     );
+}
+
+const FAMILY_COL_JACCARD_THRESHOLD: f64 = 0.8;
+const FAMILY_FK_JACCARD_THRESHOLD: f64 = 0.5;
+const FAMILY_MIN_PAIR_EVIDENCE: usize = 3;
+
+fn is_history_token(tok: &str) -> bool {
+    matches!(tok, "hist" | "history")
+}
+
+/// Splits a SQL table name on `_` into `(prefix, base)` in lowercase, returning `None`
+/// if there is no underscore, either side is empty, or any `_`-separated token is a
+/// history marker (`hist` / `history`).
+fn split_table_family(name: &str) -> Option<(String, String)> {
+    let lower = name.to_ascii_lowercase();
+    if lower.split('_').any(is_history_token) {
+        return None;
+    }
+    let (prefix, base) = lower.split_once('_')?;
+    if prefix.is_empty() || base.is_empty() {
+        return None;
+    }
+    Some((prefix.to_string(), base.to_string()))
+}
+
+fn jaccard_set<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
+    let union = a.union(b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    inter as f64 / union as f64
+}
+
+/// Detects parallel prefix table families (e.g. `v1_*` vs `v2_*`, `old_*` vs `new_*`)
+/// ported from `auto-ontology-mcp`'s `detect_table_families`, and returns non-destructive
+/// warnings for detected families and any declared `FOREIGN KEY` crossing between
+/// competing parallel families.
+fn detect_table_family_warnings(tables: &[Table]) -> Vec<String> {
+    // Full column sets (including inline FK columns) and prefix-stripped FK signatures per table.
+    let mut table_prefix: HashMap<String, String> = HashMap::new();
+    let mut by_base: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    let mut col_sets: Vec<HashSet<String>> = Vec::with_capacity(tables.len());
+    let mut fk_sigs: Vec<HashSet<(String, String)>> = Vec::with_capacity(tables.len());
+
+    for (idx, t) in tables.iter().enumerate() {
+        let cols: HashSet<String> = t
+            .columns
+            .iter()
+            .map(|(c, _)| c.to_ascii_lowercase())
+            .chain(t.fks.iter().map(|(c, _)| c.to_ascii_lowercase()))
+            .collect();
+        col_sets.push(cols);
+
+        let split = split_table_family(&t.name);
+        let prefix_with_sep = split.as_ref().map(|(p, _)| format!("{p}_"));
+        let sigs: HashSet<(String, String)> = t
+            .fks
+            .iter()
+            .map(|(col, target)| {
+                let target_lower = target.to_ascii_lowercase();
+                let norm_target = prefix_with_sep
+                    .as_deref()
+                    .and_then(|pfx| target_lower.strip_prefix(pfx))
+                    .unwrap_or(&target_lower)
+                    .to_string();
+                (col.to_ascii_lowercase(), norm_target)
+            })
+            .collect();
+        fk_sigs.push(sigs);
+
+        if let Some((prefix, base)) = split {
+            table_prefix.insert(t.name.to_ascii_lowercase(), prefix.clone());
+            by_base.entry(base).or_default().push((prefix, idx));
+        }
+    }
+
+    // Count shared bases with high column or mirrored-FK similarity for each prefix pair.
+    let mut pair_bases: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (base, entries) in &by_base {
+        if entries.len() < 2 {
+            continue;
+        }
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (ref p1, idx1) = entries[i];
+                let (ref p2, idx2) = entries[j];
+                if p1 == p2 {
+                    continue;
+                }
+                let col_sim = jaccard_set(&col_sets[idx1], &col_sets[idx2]);
+                let fk_sim = jaccard_set(&fk_sigs[idx1], &fk_sigs[idx2]);
+                if col_sim >= FAMILY_COL_JACCARD_THRESHOLD || fk_sim >= FAMILY_FK_JACCARD_THRESHOLD
+                {
+                    let key = if p1 < p2 {
+                        (p1.clone(), p2.clone())
+                    } else {
+                        (p2.clone(), p1.clone())
+                    };
+                    pair_bases.entry(key).or_default().insert(base.clone());
+                }
+            }
+        }
+    }
+
+    let confirmed_pairs: Vec<((String, String), BTreeSet<String>)> = pair_bases
+        .into_iter()
+        .filter(|(_, bases)| bases.len() >= FAMILY_MIN_PAIR_EVIDENCE)
+        .collect();
+    if confirmed_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    // Group confirmed parallel prefixes into connected components so cross-family FK checks
+    // only flag FKs between competing parallel families.
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ((p1, p2), _) in &confirmed_pairs {
+        adj.entry(p1.clone()).or_default().insert(p2.clone());
+        adj.entry(p2.clone()).or_default().insert(p1.clone());
+    }
+    let mut prefix_component: HashMap<String, usize> = HashMap::new();
+    let mut components: Vec<BTreeSet<String>> = Vec::new();
+    for start in adj.keys() {
+        if prefix_component.contains_key(start) {
+            continue;
+        }
+        let comp_id = components.len();
+        let mut comp = BTreeSet::new();
+        let mut stack = vec![start.clone()];
+        while let Some(cur) = stack.pop() {
+            if comp.insert(cur.clone()) {
+                prefix_component.insert(cur.clone(), comp_id);
+                if let Some(neighbors) = adj.get(&cur) {
+                    for n in neighbors {
+                        if !comp.contains(n) {
+                            stack.push(n.clone());
+                        }
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    let mut warnings = Vec::new();
+    for comp in &components {
+        let prefixes: Vec<&str> = comp.iter().map(String::as_str).collect();
+        let mut shared_bases: BTreeSet<&str> = BTreeSet::new();
+        for ((p1, p2), bases) in &confirmed_pairs {
+            if comp.contains(p1) && comp.contains(p2) {
+                for b in bases {
+                    shared_bases.insert(b.as_str());
+                }
+            }
+        }
+        let bases_list: Vec<&str> = shared_bases.into_iter().collect();
+        warnings.push(format!(
+            "SQL DDL schema: parallel prefix families detected ({}; {} shared tables: {})",
+            prefixes.join(", "),
+            bases_list.len(),
+            bases_list.join(", ")
+        ));
+    }
+
+    // Warn on any declared FOREIGN KEY crossing between different parallel prefix families.
+    for t in tables {
+        let Some(src_prefix) = table_prefix.get(&t.name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(&src_comp) = prefix_component.get(src_prefix) else {
+            continue;
+        };
+        for (col, target) in &t.fks {
+            let Some(dst_prefix) = table_prefix.get(&target.to_ascii_lowercase()) else {
+                continue;
+            };
+            let Some(&dst_comp) = prefix_component.get(dst_prefix) else {
+                continue;
+            };
+            if src_comp == dst_comp && src_prefix != dst_prefix {
+                warnings.push(format!(
+                    "SQL DDL schema: cross-family foreign key {}.{} -> {} ({} -> {})",
+                    t.name, col, target, src_prefix, dst_prefix
+                ));
+            }
+        }
+    }
+
+    warnings
 }
 
 #[cfg(test)]
@@ -1008,6 +1198,82 @@ CREATE TRIGGER t AFTER INSERT ON team_member BEGIN SELECT 1; END;
             w.iter()
                 .any(|w| w.contains("CHECK constraint not read (1)")),
             "{w:?}"
+        );
+    }
+
+    #[test]
+    fn detects_parallel_prefix_families_and_cross_family_fk() {
+        let sql = r#"
+CREATE TABLE v1_customers (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+CREATE TABLE v1_orders (
+  id INT PRIMARY KEY,
+  customer_id INT REFERENCES v1_customers(id),
+  total NUMERIC(10, 2)
+);
+CREATE TABLE v1_items (
+  id INT PRIMARY KEY,
+  order_id INT REFERENCES v1_orders(id),
+  sku TEXT
+);
+
+CREATE TABLE v2_customers (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+CREATE TABLE v2_orders (
+  id INT PRIMARY KEY,
+  customer_id INT REFERENCES v1_customers(id),
+  total NUMERIC(10, 2)
+);
+CREATE TABLE v2_items (
+  id INT PRIMARY KEY,
+  order_id INT REFERENCES v2_orders(id),
+  sku TEXT
+);
+"#;
+        let (schema, warnings) = schema_from_sql_with_warnings(sql).unwrap();
+        schema.validate().unwrap();
+        // Existing entity and relation naming is preserved.
+        assert!(schema.entity_types.iter().any(|e| e.name == "V1Customers"));
+        assert!(schema.entity_types.iter().any(|e| e.name == "V2Orders"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("SQL DDL schema: parallel prefix families detected (v1, v2")),
+            "expected parallel prefix family warning, got: {warnings:#?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains("SQL DDL schema: cross-family foreign key")
+                    && w.contains("v2_orders.customer_id -> v1_customers")
+            }),
+            "expected cross-family FK warning, got: {warnings:#?}"
+        );
+    }
+
+    #[test]
+    fn history_tables_do_not_trigger_parallel_prefix_family_warnings() {
+        let sql = r#"
+CREATE TABLE hist_customers (id INT PRIMARY KEY, name TEXT, email TEXT);
+CREATE TABLE hist_orders (id INT PRIMARY KEY, customer_id INT REFERENCES hist_customers(id), total NUMERIC);
+CREATE TABLE hist_items (id INT PRIMARY KEY, order_id INT REFERENCES hist_orders(id), sku TEXT);
+
+CREATE TABLE history_customers (id INT PRIMARY KEY, name TEXT, email TEXT);
+CREATE TABLE history_orders (id INT PRIMARY KEY, customer_id INT REFERENCES history_customers(id), total NUMERIC);
+CREATE TABLE history_items (id INT PRIMARY KEY, order_id INT REFERENCES history_orders(id), sku TEXT);
+
+CREATE TABLE customers_hist (id INT PRIMARY KEY, name TEXT, email TEXT);
+CREATE TABLE customers_history (id INT PRIMARY KEY, name TEXT, email TEXT);
+CREATE TABLE orders_hist (id INT PRIMARY KEY, customer_id INT, total NUMERIC);
+CREATE TABLE orders_history (id INT PRIMARY KEY, customer_id INT, total NUMERIC);
+CREATE TABLE items_hist (id INT PRIMARY KEY, order_id INT, sku TEXT);
+CREATE TABLE items_history (id INT PRIMARY KEY, order_id INT, sku TEXT);
+"#;
+        let (schema, warnings) = schema_from_sql_with_warnings(sql).unwrap();
+        schema.validate().unwrap();
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("parallel prefix families detected")
+                    || w.contains("cross-family foreign key")),
+            "history tables must not trigger table family warnings: {warnings:#?}"
         );
     }
 }
