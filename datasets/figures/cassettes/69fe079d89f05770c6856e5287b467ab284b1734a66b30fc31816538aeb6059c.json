@@ -1,0 +1,13 @@
+{
+  "key": "69fe079d89f05770c6856e5287b467ab284b1734a66b30fc31816538aeb6059c",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "c88389d395b7c42131b8c7453982b240562ec9e7a8b5b13ece8390b6797d9bd5",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"HARBORLINE GROUP\",\"properties\":{},\"aliases\":[],\"evidence\":\"FIGURE 1. GROUP STRUCTURE HARBORLINE GROUP\"},{\"id\":\"e2\",\"type\":\"Organization\",\"name\":\"HARBORLINE FREIGHT\",\"properties\":{},\"aliases\":[],\"evidence\":\"HARBORLINE FREIGHT\"},{\"id\":\"e3\",\"type\":\"Organization\",\"name\":\"HARBORLINE AIR\",\"properties\":{},\"aliases\":[],\"evidence\":\"HARBORLINE AIR\"},{\"id\":\"e4\",\"type\":\"Organization\",\"name\":\"KESTREL PORTS\",\"properties\":{},\"aliases\":[],\"evidence\":\"KESTREL PORTS\"}],\"relations\":[{\"type\":\"SUBSIDIARY_OF\",\"source_id\":\"e2\",\"target_id\":\"e1\",\"properties\":{}},{\"type\":\"SUBSIDIARY_OF\",\"source_id\":\"e3\",\"target_id\":\"e1\",\"properties\":{}},{\"type\":\"SUBSIDIARY_OF\",\"source_id\":\"e4\",\"target_id\":\"e1\",\"properties\":{}}]}",
+  "prompt_tokens": 2095,
+  "cached_tokens": 0,
+  "completion_tokens": 217,
+  "latency_ms": 2517,
+  "reported_cost_usd": 0.0016985,
+  "recorded_at": "2026-12-15T10:32:49.693283+00:00"
+}

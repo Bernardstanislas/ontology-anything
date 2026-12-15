@@ -1,0 +1,13 @@
+{
+  "key": "eb8a4e7a580c9308c3129a628bdd4e2c644098f0305ff6b0c322a5611616d25a",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "b0794ad35f8c30a75fc1a49375b1cc9c6ee1367aba5af3ecae21f53508f0ed52",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Person\",\"name\":\"Anika Rao\",\"properties\":{},\"aliases\":[],\"evidence\":\"Anika Rao is the chief executive of Pelican Dairy.\"},{\"id\":\"e2\",\"type\":\"Organization\",\"name\":\"Pelican Dairy\",\"properties\":{},\"aliases\":[],\"evidence\":\"Anika Rao is the chief executive of Pelican Dairy.\"}],\"relations\":[{\"type\":\"CEO_OF\",\"source_id\":\"e1\",\"target_id\":\"e2\",\"properties\":{}}]}",
+  "prompt_tokens": 1067,
+  "cached_tokens": 0,
+  "completion_tokens": 103,
+  "latency_ms": 2942,
+  "reported_cost_usd": 0.0008425,
+  "recorded_at": "2026-12-15T10:32:45.801430+00:00"
+}

@@ -1,0 +1,13 @@
+{
+  "key": "350d6f38147b5f9b8d05c06f124d232396fb5d96edbced3c849b433290d84fc4",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "671bf68dc4bca02f560c240de218d5a44357cf80071b1d8267778bb6e174efac",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"Quillon Systems\",\"properties\":{},\"aliases\":[],\"evidence\":\"Quillon Systems designs handheld scanners for warehouses.\"},{\"id\":\"e2\",\"type\":\"Product\",\"name\":\"handheld scanners\",\"properties\":{},\"aliases\":[],\"evidence\":\"Quillon Systems designs handheld scanners for warehouses.\"}],\"relations\":[{\"type\":\"MAKES\",\"source_id\":\"e1\",\"target_id\":\"e2\",\"properties\":{}}]}",
+  "prompt_tokens": 1071,
+  "cached_tokens": 0,
+  "completion_tokens": 98,
+  "latency_ms": 2947,
+  "reported_cost_usd": 0.0008295,
+  "recorded_at": "2026-12-15T10:32:45.806545+00:00"
+}
