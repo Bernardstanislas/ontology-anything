@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,6 +11,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::error::{EngineError, Result};
+use crate::schema::OutputFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +60,8 @@ pub struct JobStatus {
 
 struct JobRecord {
     status: JobStatus,
-    result: Option<Value>,
+    result: Option<Bytes>,
+    output_format: OutputFormat,
     spool_path: Option<PathBuf>,
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     tx: broadcast::Sender<JobStatus>,
@@ -69,12 +72,20 @@ pub struct JobManager {
     jobs: RwLock<HashMap<String, JobRecord>>,
     spool_dir: PathBuf,
     worker_semaphore: Arc<Semaphore>,
+    max_queued_jobs: usize,
     ttl: Duration,
+}
+
+fn active_job_count(jobs: &HashMap<String, JobRecord>) -> usize {
+    jobs.values()
+        .filter(|r| !r.status.status.is_terminal())
+        .count()
 }
 
 impl JobManager {
     pub fn new(
         max_concurrent_jobs: usize,
+        max_queued_jobs: usize,
         ttl_secs: u64,
         spool_dir: Option<PathBuf>,
     ) -> Result<Self> {
@@ -96,6 +107,7 @@ impl JobManager {
             jobs: RwLock::new(HashMap::new()),
             spool_dir: dir,
             worker_semaphore: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
+            max_queued_jobs: max_queued_jobs.max(1),
             ttl: Duration::from_secs(ttl_secs.max(1)),
         })
     }
@@ -112,11 +124,35 @@ impl JobManager {
         self.worker_semaphore.clone()
     }
 
+    pub fn max_queued_jobs(&self) -> usize {
+        self.max_queued_jobs
+    }
+
+    /// Number of non-terminal (queued/running) jobs currently tracked.
+    pub async fn active_jobs(&self) -> usize {
+        let jobs = self.jobs.read().await;
+        active_job_count(&jobs)
+    }
+
+    /// Fast capacity check before writing an incoming upload to disk.
+    pub async fn can_accept(&self) -> bool {
+        self.active_jobs().await < self.max_queued_jobs
+    }
+
     pub async fn create_job(
         &self,
         job_id: String,
         spool_path: PathBuf,
-    ) -> (JobStatus, tokio::sync::oneshot::Receiver<()>) {
+        output_format: OutputFormat,
+    ) -> Result<(JobStatus, tokio::sync::oneshot::Receiver<()>)> {
+        let mut jobs = self.jobs.write().await;
+        if active_job_count(&jobs) >= self.max_queued_jobs {
+            return Err(EngineError::TooManyRequests(format!(
+                "async job queue capacity ({}) exceeded; retry later",
+                self.max_queued_jobs
+            )));
+        }
+
         let now = Utc::now();
         let status = JobStatus {
             job_id: job_id.clone(),
@@ -134,14 +170,15 @@ impl JobManager {
         let record = JobRecord {
             status: status.clone(),
             result: None,
+            output_format,
             spool_path: Some(spool_path),
             cancel_tx: Some(cancel_tx),
             tx,
             completed_at: None,
         };
 
-        self.jobs.write().await.insert(job_id, record);
-        (status, cancel_rx)
+        jobs.insert(job_id, record);
+        Ok((status, cancel_rx))
     }
 
     pub async fn update_progress(
@@ -165,6 +202,11 @@ impl JobManager {
     }
 
     pub async fn complete_job(&self, job_id: &str, result: Value) {
+        let bytes = Bytes::from(serde_json::to_vec(&result).unwrap_or_default());
+        self.complete_job_bytes(job_id, bytes).await;
+    }
+
+    pub async fn complete_job_bytes(&self, job_id: &str, result: Bytes) {
         let mut spool_to_remove = None;
         {
             let mut jobs = self.jobs.write().await;
@@ -238,16 +280,18 @@ impl JobManager {
             .ok_or_else(|| EngineError::NotFound(format!("job '{job_id}' not found")))
     }
 
-    pub async fn get_result(&self, job_id: &str) -> Result<Value> {
+    pub async fn get_result_bytes(&self, job_id: &str) -> Result<(Bytes, OutputFormat)> {
         let jobs = self.jobs.read().await;
         let rec = jobs
             .get(job_id)
             .ok_or_else(|| EngineError::NotFound(format!("job '{job_id}' not found")))?;
         match rec.status.status {
-            JobState::Completed => rec
-                .result
-                .clone()
-                .ok_or_else(|| EngineError::Internal("completed job missing result".to_string())),
+            JobState::Completed => {
+                let bytes = rec.result.clone().ok_or_else(|| {
+                    EngineError::Internal("completed job missing result".to_string())
+                })?;
+                Ok((bytes, rec.output_format))
+            }
             JobState::Failed => Err(EngineError::UnprocessableEntity(
                 rec.status
                     .error
@@ -262,6 +306,12 @@ impl JobManager {
                 rec.status.status.as_str()
             ))),
         }
+    }
+
+    pub async fn get_result(&self, job_id: &str) -> Result<Value> {
+        let (bytes, _) = self.get_result_bytes(job_id).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| EngineError::Internal(format!("stored job result is not valid JSON: {e}")))
     }
 
     pub async fn subscribe(
@@ -317,5 +367,132 @@ pub fn remove_spool_file(path: Option<PathBuf>) {
                 warn!(path = %p.display(), error = %e, "failed to remove spool file");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_limit_enforced_and_slots_recovered_on_terminal_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::new(2, 2, 60, Some(dir.path().to_path_buf())).unwrap();
+        assert!(mgr.can_accept().await);
+        assert_eq!(mgr.active_jobs().await, 0);
+
+        let sp1 = mgr.allocate_spool_path("j1");
+        let sp2 = mgr.allocate_spool_path("j2");
+        let sp3 = mgr.allocate_spool_path("j3");
+        std::fs::write(&sp1, b"a").unwrap();
+        std::fs::write(&sp2, b"b").unwrap();
+
+        mgr.create_job("j1".into(), sp1.clone(), OutputFormat::PropertyGraph)
+            .await
+            .unwrap();
+        mgr.create_job("j2".into(), sp2.clone(), OutputFormat::Turtle)
+            .await
+            .unwrap();
+        assert_eq!(mgr.active_jobs().await, 2);
+        assert!(!mgr.can_accept().await);
+
+        let err = mgr
+            .create_job("j3".into(), sp3.clone(), OutputFormat::Mermaid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::TooManyRequests(_)),
+            "expected TooManyRequests, got {err:?}"
+        );
+
+        // Complete j1 -> frees one slot and deletes sp1
+        mgr.complete_job_bytes("j1", Bytes::from_static(br#"{"entities":[]}"#))
+            .await;
+        assert!(!sp1.exists());
+        assert_eq!(mgr.active_jobs().await, 1);
+        assert!(mgr.can_accept().await);
+
+        // Create j3 now succeeds
+        std::fs::write(&sp3, b"c").unwrap();
+        mgr.create_job("j3".into(), sp3.clone(), OutputFormat::Mermaid)
+            .await
+            .unwrap();
+        assert_eq!(mgr.active_jobs().await, 2);
+        assert!(!mgr.can_accept().await);
+
+        // Fail j2 -> frees one slot and deletes sp2
+        mgr.fail_job("j2", "boom".into()).await;
+        assert!(!sp2.exists());
+        assert_eq!(mgr.active_jobs().await, 1);
+        assert!(mgr.can_accept().await);
+
+        // Cancel j3 -> frees remaining slot and deletes sp3
+        let st = mgr.cancel_job("j3").await.unwrap();
+        assert_eq!(st.status, JobState::Cancelled);
+        assert!(!sp3.exists());
+        assert_eq!(mgr.active_jobs().await, 0);
+        assert!(mgr.can_accept().await);
+    }
+
+    #[tokio::test]
+    async fn bytes_and_output_format_roundtrip_and_compat_get_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::new(1, 4, 60, Some(dir.path().to_path_buf())).unwrap();
+
+        let sp = mgr.allocate_spool_path("fmt1");
+        std::fs::write(&sp, b"payload").unwrap();
+        mgr.create_job("fmt1".into(), sp.clone(), OutputFormat::Turtle)
+            .await
+            .unwrap();
+
+        let payload = Bytes::from(
+            serde_json::to_vec(&json!({
+                "format": "turtle",
+                "media_type": "text/turtle",
+                "content": "@prefix ex: <urn:example:> .\n"
+            }))
+            .unwrap(),
+        );
+        mgr.complete_job_bytes("fmt1", payload.clone()).await;
+
+        let (got_bytes, got_fmt) = mgr.get_result_bytes("fmt1").await.unwrap();
+        assert_eq!(got_bytes, payload);
+        assert_eq!(got_fmt, OutputFormat::Turtle);
+
+        let val = mgr.get_result("fmt1").await.unwrap();
+        assert_eq!(val["format"], "turtle");
+        assert!(!sp.exists());
+    }
+
+    #[tokio::test]
+    async fn ttl_expiration_removes_job_and_lingering_spool_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = JobManager::new(1, 4, 1, Some(dir.path().to_path_buf())).unwrap();
+
+        let sp = mgr.allocate_spool_path("exp1");
+        std::fs::write(&sp, b"lingering").unwrap();
+        mgr.create_job("exp1".into(), sp.clone(), OutputFormat::JsonLd)
+            .await
+            .unwrap();
+        mgr.complete_job_bytes("exp1", Bytes::from_static(br#"{"@graph":[]}"#))
+            .await;
+
+        // Re-create a lingering spool file and re-attach to verify cleanup_expired removes it too.
+        std::fs::write(&sp, b"lingering").unwrap();
+        {
+            let mut jobs = mgr.jobs.write().await;
+            let rec = jobs.get_mut("exp1").unwrap();
+            rec.spool_path = Some(sp.clone());
+            rec.completed_at = Some(Instant::now() - Duration::from_secs(5));
+        }
+
+        let removed = mgr.cleanup_expired().await;
+        assert_eq!(removed, 1);
+        assert!(!sp.exists());
+        assert!(matches!(
+            mgr.get_status("exp1").await,
+            Err(EngineError::NotFound(_))
+        ));
     }
 }

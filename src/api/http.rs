@@ -3,6 +3,7 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::api::OntologyEngine;
 use crate::error::{EngineError, Result};
 use crate::jobs::remove_spool_file;
-use crate::schema::ExtractionOptions;
+use crate::schema::{ExtractionOptions, OutputFormat};
 
 pub fn router(engine: Arc<OntologyEngine>) -> Router {
     Router::new()
@@ -19,6 +20,7 @@ pub fn router(engine: Arc<OntologyEngine>) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/strategies", get(list_strategies))
+        .route("/v1/verifiers", get(list_verifiers))
         .route("/v1/ontology/extract", post(extract_sync))
         .route("/v1/ontology/jobs", post(submit_job))
         .route("/v1/ontology/jobs/{job_id}", get(get_job_status))
@@ -57,6 +59,19 @@ async fn list_strategies(State(engine): State<Arc<OntologyEngine>>) -> impl Into
     )
 }
 
+/// Every evidence verifier the server can run (`exact`, `fuzzy`, `off`, and `[[verifiers]]` plugins).
+async fn list_verifiers(State(engine): State<Arc<OntologyEngine>>) -> impl IntoResponse {
+    let verifiers = engine.list_verifiers();
+    let default = verifiers
+        .iter()
+        .find(|v| v.default)
+        .map(|v| v.name.clone());
+    (
+        StatusCode::OK,
+        Json(json!({ "default": default, "verifiers": verifiers })),
+    )
+}
+
 async fn metrics(State(engine): State<Arc<OntologyEngine>>) -> impl IntoResponse {
     let body = engine.metrics.render_prometheus();
     (
@@ -71,6 +86,34 @@ async fn metrics(State(engine): State<Arc<OntologyEngine>>) -> impl IntoResponse
 
 fn parse_options(raw: &str) -> Result<ExtractionOptions> {
     ExtractionOptions::parse(raw).map_err(EngineError::BadRequest)
+}
+
+fn build_extraction_response(result: Bytes, format: OutputFormat) -> axum::response::Response {
+    // Text formats answer with the text itself; `neo4j_csv` (several files) stays JSON.
+    if format.is_text() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result) {
+            if let Some((_, content)) = crate::serializer::envelope_content(&v) {
+                tracing::info!(
+                    format = format.as_str(),
+                    bytes = content.len(),
+                    "text format returned raw"
+                );
+                let media = format!("{}; charset=utf-8", format.media_type());
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, media)],
+                    content.to_string(),
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json".to_string())],
+        result,
+    )
+        .into_response()
 }
 
 async fn extract_sync(
@@ -128,39 +171,26 @@ async fn extract_sync(
 
     let format = options.output_format;
     let result = engine
-        .extract_sync_json(&bytes, filename, content_type, options)
+        .extract_sync_json_bytes(Bytes::from(bytes), filename, content_type, options)
         .await?;
-    // Text formats answer with the text itself; `neo4j_csv` (several files) stays JSON.
-    if format.is_text() {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result) {
-            if let Some((_, content)) = crate::serializer::envelope_content(&v) {
-                tracing::info!(
-                    format = format.as_str(),
-                    bytes = content.len(),
-                    "text format returned raw"
-                );
-                let media = format!("{}; charset=utf-8", format.media_type());
-                return Ok((
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, media)],
-                    content.to_string(),
-                )
-                    .into_response());
-            }
-        }
-    }
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json".to_string())],
-        result,
-    )
-        .into_response())
+    Ok(build_extraction_response(result, format))
 }
 
 async fn submit_job(
     State(engine): State<Arc<OntologyEngine>>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
+    if !engine.jobs.can_accept().await {
+        engine
+            .metrics
+            .jobs_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(EngineError::TooManyRequests(format!(
+            "async job queue capacity ({}) exceeded; retry later",
+            engine.jobs.max_queued_jobs()
+        )));
+    }
+
     let max_bytes = engine.config.limits.async_max_bytes;
     let spool_id = Uuid::new_v4().to_string();
     let spool_path = engine.jobs.allocate_spool_path(&spool_id);
@@ -251,9 +281,9 @@ async fn get_job_status(
 async fn get_job_result(
     State(engine): State<Arc<OntologyEngine>>,
     Path(job_id): Path<String>,
-) -> Result<impl IntoResponse> {
-    let res = engine.jobs.get_result(&job_id).await?;
-    Ok((StatusCode::OK, Json(res)))
+) -> Result<axum::response::Response> {
+    let (res, format) = engine.jobs.get_result_bytes(&job_id).await?;
+    Ok(build_extraction_response(res, format))
 }
 
 async fn cancel_job(

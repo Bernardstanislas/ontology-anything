@@ -711,3 +711,365 @@ async fn test_source_uri_option_and_cache_separation_over_http_and_grpc() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_http_async_queue_limit_429_and_spool_cleanup() {
+    let mut cfg = EngineConfig::default();
+    cfg.limits.max_concurrent_jobs = 1;
+    cfg.limits.max_queued_jobs = 1;
+
+    let engine = Arc::new(OntologyEngine::new(cfg).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+    let app = http::router(engine.clone());
+
+    // Occupy the single queued slot directly in JobManager so the queue is deterministically full.
+    let held_spool = engine.jobs.allocate_spool_path("held-slot");
+    std::fs::write(&held_spool, b"held").unwrap();
+    engine
+        .jobs
+        .create_job(
+            "held-slot".to_string(),
+            held_spool.clone(),
+            ontology_engine::schema::OutputFormat::PropertyGraph,
+        )
+        .await
+        .unwrap();
+
+    let boundary = "QUEUECAP429";
+    let mp = build_multipart(
+        boundary,
+        "burst.txt",
+        "text/plain",
+        b"Alice works at Acme Corp.",
+        None,
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ontology/jobs")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Release the held slot and verify zero leftover spool files in the spool directory.
+    engine.jobs.cancel_job("held-slot").await.unwrap();
+    let leftover: Vec<_> = std::fs::read_dir(engine.jobs.spool_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "spool files leaked after 429 rejection: {:?}",
+        leftover.iter().map(|e| e.path()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_async_job_prevalidation_rejects_invalid_provider_strategy_verifier() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+    let app = http::router(engine.clone());
+    let boundary = "PREVALBOUND";
+
+    let bad_options = [
+        json!({"extraction_strategy": "no_such_strategy"}).to_string(),
+        json!({"verifier": "no_such_verifier"}).to_string(),
+        json!({"provider": {"name": "no_such_provider"}}).to_string(),
+    ];
+
+    // 1. HTTP POST /v1/ontology/jobs immediately returns 400 Bad Request
+    for opts in &bad_options {
+        let mp = build_multipart(
+            boundary,
+            "doc.txt",
+            "text/plain",
+            b"Alice works at Acme Corp.",
+            Some(opts),
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ontology/jobs")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for options {opts}"
+        );
+    }
+
+    // 2. gRPC SubmitExtractionJob immediately returns InvalidArgument
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let svc = GrpcOntologyService::new(engine.clone()).into_server();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let mut client = OntologyServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    for opts in &bad_options {
+        let chunks = vec![
+            SubmitJobChunk {
+                payload: Some(Payload::Metadata(JobMetadata {
+                    filename: "doc.txt".to_string(),
+                    content_type: "text/plain".to_string(),
+                    options_json: opts.clone(),
+                })),
+            },
+            SubmitJobChunk {
+                payload: Some(Payload::ChunkData(b"Alice works at Acme Corp.".to_vec())),
+            },
+        ];
+        let err = client
+            .submit_extraction_job(tokio_stream::iter(chunks))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "expected InvalidArgument for options {opts}, got {err:?}"
+        );
+    }
+    server.abort();
+
+    // Verify zero leftover spool files
+    let leftover: Vec<_> = std::fs::read_dir(engine.jobs.spool_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "spool files leaked after prevalidation failures: {:?}",
+        leftover.iter().map(|e| e.path()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_http_async_job_result_returns_raw_text_for_turtle_and_mermaid() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+    let app = http::router(engine.clone());
+    let boundary = "TEXTJOBBOUND";
+
+    for (fmt, expected_ct, expected_marker) in [
+        ("turtle", "text/turtle; charset=utf-8", "@prefix"),
+        ("mermaid", "text/vnd.mermaid; charset=utf-8", "graph LR"),
+    ] {
+        let opts = json!({
+            "schema_mode": "auto",
+            "output_format": fmt
+        })
+        .to_string();
+        let mp = build_multipart(
+            boundary,
+            "note.txt",
+            "text/plain",
+            "김철수 CTO가 Rust 엔진을 설계합니다.".as_bytes(),
+            Some(&opts),
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ontology/jobs")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let job_val: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let job_id = job_val["job_id"].as_str().unwrap().to_string();
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let st_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/ontology/jobs/{job_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let st_val: Value =
+                serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            if st_val["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "job for {fmt} did not complete in time");
+
+        let res_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/ontology/jobs/{job_id}/result"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_resp.status(), StatusCode::OK);
+        let ct = res_resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(ct, expected_ct, "wrong content-type for {fmt}");
+        let body = res_resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains(expected_marker),
+            "expected raw {fmt} containing {expected_marker:?}, got:\n{text}"
+        );
+        assert!(
+            !text.trim_start().starts_with('{'),
+            "expected raw {fmt}, not JSON envelope:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_grpc_async_job_result_preserves_output_format() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let svc = GrpcOntologyService::new(engine).into_server();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let mut client = OntologyServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    for fmt in ["property_graph", "json_ld", "auto_ontology_mcp", "turtle"] {
+        let chunks = vec![
+            SubmitJobChunk {
+                payload: Some(Payload::Metadata(JobMetadata {
+                    filename: "grpc_fmt.txt".to_string(),
+                    content_type: "text/plain".to_string(),
+                    options_json: json!({
+                        "schema_mode": "auto",
+                        "output_format": fmt
+                    })
+                    .to_string(),
+                })),
+            },
+            SubmitJobChunk {
+                payload: Some(Payload::ChunkData(
+                    "김철수 CTO가 Ontology Engine을 설계합니다."
+                        .as_bytes()
+                        .to_vec(),
+                )),
+            },
+        ];
+
+        let job = client
+            .submit_extraction_job(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut watch = client
+            .watch_job(JobIdRequest {
+                job_id: job.job_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        while let Some(msg) = watch.next().await {
+            if msg.unwrap().status == "completed" {
+                break;
+            }
+        }
+
+        let res = client
+            .get_job_result(JobIdRequest { job_id: job.job_id })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            res.output_format, fmt,
+            "gRPC GetJobResult should preserve output_format '{fmt}'"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_http_get_verifiers_lists_default_and_registered() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    let app = http::router(engine);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/verifiers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(val["default"], "exact");
+    let names: Vec<&str> = val["verifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"exact"));
+    assert!(names.contains(&"fuzzy"));
+    assert!(names.contains(&"off"));
+}

@@ -16,6 +16,7 @@ pub struct EngineMetrics {
     pub jobs_completed: AtomicU64,
     pub jobs_failed: AtomicU64,
     pub jobs_cancelled: AtomicU64,
+    pub jobs_rejected: AtomicU64,
     pub total_latency_ms: AtomicU64,
     pub evidence_verified_total: AtomicU64,
     /// Indexed like `HeldReason::ALL`.
@@ -183,6 +184,7 @@ impl EngineMetrics {
         let jobs_done = self.jobs_completed.load(Ordering::Relaxed);
         let jobs_fail = self.jobs_failed.load(Ordering::Relaxed);
         let jobs_cancel = self.jobs_cancelled.load(Ordering::Relaxed);
+        let jobs_reject = self.jobs_rejected.load(Ordering::Relaxed);
         let lat_ms = self.total_latency_ms.load(Ordering::Relaxed);
 
         format!(
@@ -222,6 +224,9 @@ impl EngineMetrics {
              # HELP ontology_jobs_cancelled_total Total async jobs cancelled\n\
              # TYPE ontology_jobs_cancelled_total counter\n\
              ontology_jobs_cancelled_total {jobs_cancel}\n\
+             # HELP ontology_jobs_rejected_total Total async jobs rejected due to queue capacity\n\
+             # TYPE ontology_jobs_rejected_total counter\n\
+             ontology_jobs_rejected_total {jobs_reject}\n\
              # HELP ontology_request_latency_ms_sum Cumulative request latency in milliseconds\n\
              # TYPE ontology_request_latency_ms_sum counter\n\
              ontology_request_latency_ms_sum {lat_ms}\n\

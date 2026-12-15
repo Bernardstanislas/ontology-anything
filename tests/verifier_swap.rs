@@ -186,3 +186,64 @@ fn a_configured_verifier_is_picked_by_name() {
         .iter()
         .all(|a| a == "plugin:quote_in_source"));
 }
+
+#[test]
+fn verifiers_subcommand_lists_builtins_and_configured_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("c.toml");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/plugins/quote_in_source.py");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[[verifiers]]\nname = \"quote_in_source\"\ndescription = \"checks quote in source\"\ncommand = [\"python3\", {:?}]\n",
+            script.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Plain text output
+    let plain = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("RUST_LOG")
+        .env("ONTOLOGY_CONFIG", &cfg)
+        .args(["verifiers"])
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let stdout = String::from_utf8(plain.stdout).unwrap();
+    assert!(stdout.contains("exact"), "{stdout}");
+    assert!(stdout.contains("fuzzy"), "{stdout}");
+    assert!(stdout.contains("off"), "{stdout}");
+    assert!(stdout.contains("quote_in_source"), "{stdout}");
+    assert!(stdout.contains("(default)"), "{stdout}");
+
+    // JSON output
+    let json_out = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("RUST_LOG")
+        .env("ONTOLOGY_CONFIG", &cfg)
+        .args(["verifiers", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let arr = rows.as_array().expect("verifiers --json returns an array");
+    let names: Vec<&str> = arr.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"exact"), "{names:?}");
+    assert!(names.contains(&"fuzzy"), "{names:?}");
+    assert!(names.contains(&"off"), "{names:?}");
+    assert!(names.contains(&"quote_in_source"), "{names:?}");
+    let exact = arr.iter().find(|r| r["name"] == "exact").unwrap();
+    assert_eq!(exact["default"], true);
+}

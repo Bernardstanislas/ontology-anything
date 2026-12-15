@@ -114,6 +114,17 @@ impl OntologyService for GrpcOntologyService {
         &self,
         request: Request<Streaming<SubmitJobChunk>>,
     ) -> Result<Response<JobStatusResponse>, Status> {
+        if !self.engine.jobs.can_accept().await {
+            self.engine
+                .metrics
+                .jobs_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Status::from(EngineError::TooManyRequests(format!(
+                "async job queue capacity ({}) exceeded; retry later",
+                self.engine.jobs.max_queued_jobs()
+            ))));
+        }
+
         let mut stream = request.into_inner();
         let max_bytes = self.engine.config.limits.async_max_bytes;
         let spool_id = Uuid::new_v4().to_string();
@@ -244,23 +255,15 @@ impl OntologyService for GrpcOntologyService {
         &self,
         request: Request<JobIdRequest>,
     ) -> Result<Response<ExtractOntologyResponse>, Status> {
-        let val = self
+        let (bytes, format) = self
             .engine
             .jobs
-            .get_result(&request.into_inner().job_id)
+            .get_result_bytes(&request.into_inner().job_id)
             .await
             .map_err(Status::from)?;
-        // A job's options are gone; text formats name themselves in their envelope.
-        let format = val
-            .get("format")
-            .and_then(|f| f.as_str())
-            .filter(|f| {
-                crate::schema::OutputFormat::ALL
-                    .iter()
-                    .any(|x| x.as_str() == *f)
-            })
-            .unwrap_or("");
-        let resp = value_to_extract_response(&val, format)?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Status::internal(format!("stored job result is not valid JSON: {e}")))?;
+        let resp = value_to_extract_response(&val, format.as_str())?;
         Ok(Response::new(resp))
     }
 

@@ -146,6 +146,7 @@ pub struct LimitsConfig {
     pub max_concurrent_requests: usize,
     pub max_concurrent_ai_calls: usize,
     pub max_concurrent_jobs: usize,
+    pub max_queued_jobs: usize,
     pub job_ttl_secs: u64,
 }
 
@@ -158,6 +159,7 @@ impl Default for LimitsConfig {
             max_concurrent_requests: 16,
             max_concurrent_ai_calls: 8,
             max_concurrent_jobs: 8,
+            max_queued_jobs: 64,
             job_ttl_secs: 3600,
         }
     }
