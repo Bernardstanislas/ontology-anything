@@ -896,6 +896,9 @@ fn apply_links(
                     et.same_as.push(l.target);
                 }
             }
+            "overlaps" if target_is_type => {
+                unread.add("overlaps class mappings", text);
+            }
             _ if target_is_type => {
                 let name = l
                     .description
@@ -1345,5 +1348,39 @@ mod tests {
     fn plain_schema_is_not_aom() {
         let v = json!({"entity_types": [{"name": "A", "properties": {}}]});
         assert!(!looks_like_aom_schema(&v));
+    }
+
+    #[test]
+    fn overlaps_term_relation_warns_instead_of_creating_relation_type() {
+        let v = json!({
+            "format": "auto-ontology-mcp/v1",
+            "terms": [
+                {"name": "Employee", "spec": {"table": "employees", "keys": ["name"],
+                 "columns": [{"name": "name", "type": "text"}]}},
+                {"name": "Contractor", "spec": {"table": "contractors", "keys": ["name"],
+                 "columns": [{"name": "name", "type": "text"}]}}
+            ],
+            "term_relations": [
+                {
+                    "source": "Employee",
+                    "relation": "overlaps",
+                    "target": "Contractor",
+                    "proof_id": "lean-proof-overlaps-1"
+                }
+            ]
+        });
+        let (s, w) = schema_from_aom_with_warnings(&v).unwrap();
+        s.validate().unwrap();
+        assert!(
+            !s.relation_types.iter().any(|r| r.name == "OVERLAPS"),
+            "overlaps must not become a domain relation type: {:?}",
+            s.relation_types
+        );
+        assert!(
+            w.iter()
+                .any(|msg| msg.contains("overlaps class mappings not read (1)")
+                    && msg.contains("Employee overlaps Contractor")),
+            "expected overlaps class mapping warning, got: {w:#?}"
+        );
     }
 }

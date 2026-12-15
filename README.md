@@ -676,7 +676,7 @@ Once ingested, `auto-ontology-mcp` can run `audit_rules` against column constrai
 
 ### Meta Ontology Lean
 
-[**Meta Ontology Lean**](https://github.com/gogoymh/meta-ontology-lean) reads the `property_graph` output of several groups and checks the mappings that connect their ontologies with Lean. It keeps [`tests/fixtures/property_graph/example.json`](tests/fixtures/property_graph/example.json) as its copy of the contract, and [`tests/property_graph_contract.rs`](tests/property_graph_contract.rs) fails here before the shape can drift from it.
+[**Meta Ontology Lean**](https://github.com/gogoymh/meta-ontology-lean) reads the `property_graph` output of several groups and checks the mappings that connect their ontologies with Lean. It keeps [`tests/fixtures/property_graph/example.json`](tests/fixtures/property_graph/example.json) as its copy of the contract, and [`tests/property_graph_contract.rs`](tests/property_graph_contract.rs) fails here before the shape can drift from it. `ontology-anything` also reads `meta-ontology concepts` outputs directly: pass the exported shared schema (`schema.json` or `concepts.json`, including `relation_types`) to `--schema` or `ontology_schema`, and pass the canonical entity list (`known_entities.json` or `concepts.json`, including `member_types`) to `--known-entities` or `known_entities`.
 
 ## Benchmarks
 
