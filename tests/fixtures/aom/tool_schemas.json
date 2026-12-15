@@ -705,6 +705,19 @@
     ],
     "type": "object"
   },
+  "ingest_ontology_anything": {
+    "additionalProperties": false,
+    "properties": {
+      "payload": {
+        "description": "JSON string produced by `ontology-anything extract -f auto_ontology_mcp`.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "payload"
+    ],
+    "type": "object"
+  },
   "save_concept": {
     "additionalProperties": false,
     "properties": {

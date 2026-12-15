@@ -1079,3 +1079,90 @@ fn readme_lists_agents_in_priority_order() {
         .collect();
     priority_prefix_holds(&listed, "README install example");
 }
+
+#[test]
+fn source_uri_flag_and_url_input_populate_source_uri() {
+    // 1. Explicit `--source-uri` flag on file input.
+    let doc = json(&run(&[
+        "extract",
+        "examples/team.csv",
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+        "--source-uri",
+        "https://example.com/docs/team.csv",
+    ]));
+    assert_eq!(doc["source"]["uri"], "https://example.com/docs/team.csv");
+
+    // 2. `--merge` folder input preserves `--source-uri`.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("examples/team.csv", dir.path().join("team.csv")).unwrap();
+    let merged = json(&run(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--merge",
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+        "--source-uri",
+        "https://example.com/docs/merged-team",
+    ]));
+    assert_eq!(
+        merged["source"]["uri"],
+        "https://example.com/docs/merged-team"
+    );
+
+    // 3. URL input automatically sets `source.uri` to the input URL unless overridden.
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let csv = std::fs::read("examples/team.csv").unwrap();
+    let csv_for_server = csv.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                csv_for_server.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(&csv_for_server).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let url = format!("http://{addr}/team.csv");
+    let from_url = json(&run(&[
+        "extract",
+        &url,
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+    ]));
+    assert_eq!(from_url["source"]["uri"], url);
+
+    let overridden = json(&run(&[
+        "extract",
+        &url,
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+        "--source-uri",
+        "https://canonical.example.com/team.csv",
+    ]));
+    assert_eq!(
+        overridden["source"]["uri"],
+        "https://canonical.example.com/team.csv"
+    );
+    server.join().unwrap();
+}

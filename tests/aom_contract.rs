@@ -263,6 +263,97 @@ fn check_contract(out: &Value, ctx: &str) {
         &json!({"entries": out["glossary"]}),
         &schemas,
     );
+
+    // `ingest_ontology_anything` accepts the whole payload as a JSON string.
+    let payload_str = serde_json::to_string(out).expect("serialize payload");
+    assert_valid(
+        "ingest_ontology_anything",
+        &json!({"payload": payload_str}),
+        &schemas,
+    );
+
+    // `auto-ontology-mcp` trilogy.parse_payload(payload, "ontology_anything") invariants:
+    let top = out
+        .as_object()
+        .unwrap_or_else(|| panic!("{ctx}: top-level output must be a JSON object"));
+    let is_nonempty_val = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    };
+    let has_any_section = [
+        "source",
+        "entities",
+        "records",
+        "concepts",
+        "passages",
+        "glossary",
+        "held",
+    ]
+    .iter()
+    .any(|k| top.get(*k).is_some_and(is_nonempty_val));
+    assert!(
+        has_any_section,
+        "{ctx}: trilogy.parse_payload requires at least one non-empty top-level section"
+    );
+    if let Some(src) = top.get("source").filter(|v| !v.is_null()) {
+        assert!(
+            src.is_object(),
+            "{ctx}: source must be a JSON object when present"
+        );
+    }
+    let passages = out["passages"].as_array().unwrap();
+    if !passages.is_empty() {
+        let src = top
+            .get("source")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{ctx}: passages require a non-empty source object"));
+        let has_title = src
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_uri = src
+            .get("uri")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        assert!(
+            has_title || has_uri,
+            "{ctx}: passages require source.title or source.uri to be non-empty"
+        );
+    }
+    for (i, e) in out["entities"].as_array().unwrap().iter().enumerate() {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !name.trim().is_empty(),
+            "{ctx}: entities[{i}] must have a non-empty name"
+        );
+    }
+    for (i, c) in out["concepts"].as_array().unwrap().iter().enumerate() {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !name.trim().is_empty(),
+            "{ctx}: concepts[{i}] must have a non-empty name"
+        );
+    }
+    for (i, p) in passages.iter().enumerate() {
+        let text = p.get("text").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !text.trim().is_empty(),
+            "{ctx}: passages[{i}] must have non-empty text"
+        );
+    }
+    if let Some(recs) = out.get("records").and_then(Value::as_array) {
+        for (i, r) in recs.iter().enumerate() {
+            let entity = r.get("entity").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                !entity.trim().is_empty(),
+                "{ctx}: records[{i}] must have a non-empty entity"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1778,4 +1869,277 @@ fn trilogy_audit_rules_pattern() {
         "pattern constraint lost on roundtrip: {:?}",
         roundtrip.constraints
     );
+}
+
+#[test]
+fn source_uri_propagates_and_validates_against_schema() {
+    use ontology_engine::ir::{OntologyIR, ProposedExtensions, SourceMetadata};
+
+    // 1. Direct SourceMetadata.uri serializes to source.uri and passes schema validation.
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema: temporal_test_schema(),
+        entities: vec![],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Team Spec".into(),
+            kind: "text".into(),
+            uri: Some("  https://example.com/specs/team.md  ".into()),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    assert_eq!(out["source"]["uri"], "https://example.com/specs/team.md");
+    check_contract(&out, "direct SourceMetadata.uri");
+
+    // 2. CLI `--source-uri` sets source.uri.
+    let cli_uri = json_of(&[
+        "examples/team.csv",
+        "--schema",
+        "examples/team.schema.yaml",
+        "--offline",
+        "--source-uri",
+        "https://example.com/team.csv",
+        "-f",
+        "auto_ontology_mcp",
+    ]);
+    assert_eq!(cli_uri["source"]["uri"], "https://example.com/team.csv");
+    check_contract(&cli_uri, "CLI --source-uri");
+
+    // 3. CLI `--source-tag uri=...` promotes to source.uri.
+    let tag_uri = json_of(&[
+        "examples/team.csv",
+        "--schema",
+        "examples/team.schema.yaml",
+        "--offline",
+        "--source-tag",
+        "uri=https://example.com/from-tag.csv",
+        "-f",
+        "auto_ontology_mcp",
+    ]);
+    assert_eq!(
+        tag_uri["source"]["uri"],
+        "https://example.com/from-tag.csv"
+    );
+    check_contract(&tag_uri, "CLI --source-tag uri");
+
+    // 4. Without uri or tag, source.uri is omitted.
+    let no_uri = json_of(&[
+        "examples/team.csv",
+        "--schema",
+        "examples/team.schema.yaml",
+        "--offline",
+        "-f",
+        "auto_ontology_mcp",
+    ]);
+    assert!(
+        no_uri["source"].get("uri").is_none(),
+        "source.uri should be omitted when unset: {}",
+        no_uri["source"]
+    );
+}
+
+#[test]
+fn empty_passages_and_blank_source_preserve_trilogy_parse_payload_invariants() {
+    use ontology_engine::ir::{Entity, OntologyIR, Passage, ProposedExtensions, SourceMetadata};
+    use std::collections::BTreeMap;
+
+    let mut blank_props = BTreeMap::new();
+    blank_props.insert("name".into(), json!("   "));
+
+    let mut valid_props = BTreeMap::new();
+    valid_props.insert("name".into(), json!("Alice"));
+
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema: temporal_test_schema(),
+        entities: vec![
+            Entity {
+                lineage: None,
+                id: "   ".into(),
+                entity_type: "   ".into(),
+                properties: blank_props,
+                aliases: vec![],
+                provenance: vec![],
+                confidence: Some(1.0),
+            },
+            Entity {
+                lineage: None,
+                id: "p1".into(),
+                entity_type: "Person".into(),
+                properties: valid_props,
+                aliases: vec![],
+                provenance: vec![],
+                confidence: Some(1.0),
+            },
+        ],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "   ".into(),
+            kind: "text".into(),
+            uri: None,
+            ..Default::default()
+        },
+        passages: vec![
+            Passage {
+                text: "".into(),
+                kind: "quote".into(),
+                heading: None,
+                locator: "p0".into(),
+                terms: vec![],
+            },
+            Passage {
+                text: "   \n\t  ".into(),
+                kind: "quote".into(),
+                heading: None,
+                locator: "p1".into(),
+                terms: vec![],
+            },
+            Passage {
+                text: "Alice works at Acme Corp.".into(),
+                kind: "quote".into(),
+                heading: None,
+                locator: "p2".into(),
+                terms: vec!["Alice".into()],
+            },
+        ],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "empty passages and blank source");
+    let passages = out["passages"].as_array().unwrap();
+    assert_eq!(passages.len(), 1, "blank passages must be filtered out");
+    assert_eq!(passages[0]["text"], "Alice works at Acme Corp.");
+    assert_eq!(
+        out["source"]["title"], "text",
+        "non-empty fallback title required when passages exist and title/uri are blank"
+    );
+}
+
+#[test]
+fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
+    use ontology_engine::ir::{Entity, OntologyIR, ProposedExtensions, SourceMetadata};
+    use ontology_engine::schema::aom::schema_from_aom_with_warnings;
+    use ontology_engine::schema::{EntityTypeDef, PropertyDef, SchemaConstraint};
+    use std::collections::BTreeMap;
+
+    let patterns = [
+        ("upper_code", r"^\p{Lu}+$"),
+        ("non_digit_tag", r"^\P{N}+$"),
+        ("decimal_id", r"^\p{gc=Nd}+$"),
+        ("han_label", r"^\p{Han}+$"),
+    ];
+
+    let mut props = BTreeMap::new();
+    let mut constraints = Vec::new();
+    for (col, pat) in patterns {
+        props.insert(
+            col.to_string(),
+            PropertyDef {
+                prop_type: "string".to_string(),
+                required: true,
+                description: None,
+                enum_values: None,
+                unit: None,
+            },
+        );
+        constraints.push(SchemaConstraint {
+            kind: "pattern".to_string(),
+            target: format!("CodeItem.{col}"),
+            params: json!({"pattern": pat}),
+        });
+    }
+
+    let schema = OntologySchema {
+        entity_types: vec![EntityTypeDef {
+            name: "CodeItem".to_string(),
+            description: Some("Unicode pattern test item".to_string()),
+            properties: props,
+            keys: vec!["upper_code".to_string()],
+            synonyms: vec![],
+            iri: None,
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: None,
+            disjoint_with: vec![],
+        }],
+        relation_types: vec![],
+        constraints,
+    };
+    schema.validate().unwrap();
+
+    let mut ent_props = BTreeMap::new();
+    ent_props.insert("upper_code".into(), json!("ABC"));
+    ent_props.insert("non_digit_tag".into(), json!("alpha"));
+    ent_props.insert("decimal_id".into(), json!("12345"));
+    ent_props.insert("han_label".into(), json!("漢字"));
+
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema,
+        entities: vec![Entity {
+            lineage: None,
+            id: "code_1".into(),
+            entity_type: "CodeItem".into(),
+            properties: ent_props,
+            aliases: vec![],
+            provenance: vec![],
+            confidence: Some(1.0),
+        }],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Unicode patterns".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    check_contract(&out, "rust unicode pattern constraints");
+
+    let def = out["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "CodeItem")
+        .unwrap();
+    let cols = def["columns"].as_array().unwrap();
+    for (col, pat) in patterns {
+        let c = cols
+            .iter()
+            .find(|c| c["name"] == col)
+            .unwrap_or_else(|| panic!("missing column {col}"));
+        let cs = c["constraints"].as_array().unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0]["kind"], "pattern");
+        assert_eq!(cs[0]["pattern"], pat);
+        assert_eq!(cs[0]["params"]["pattern"], pat);
+    }
+
+    let (roundtrip, ws) = schema_from_aom_with_warnings(&out).unwrap();
+    assert!(ws.is_empty(), "unexpected roundtrip warnings: {ws:?}");
+    roundtrip.validate().unwrap();
+    for (col, pat) in patterns {
+        let target = format!("CodeItem.{col}");
+        assert!(
+            roundtrip.constraints.iter().any(|c| {
+                c.kind == "pattern"
+                    && c.target == target
+                    && c.params.get("pattern").and_then(Value::as_str) == Some(pat)
+            }),
+            "pattern `{pat}` for {target} lost on roundtrip: {:?}",
+            roundtrip.constraints
+        );
+    }
 }

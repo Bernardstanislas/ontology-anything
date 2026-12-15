@@ -2234,6 +2234,7 @@ impl GroundedV5Strategy {
                     .clone()
                     .unwrap_or_else(|| ctx.filename.clone()),
                 kind: input.modality.as_str().to_string(),
+                uri: options.source_uri.clone(),
                 author: options.source_author.clone(),
                 published_on: None,
                 summary: None,

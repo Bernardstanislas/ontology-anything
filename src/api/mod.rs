@@ -287,6 +287,10 @@ impl OntologyEngine {
             model_key.push_str("+author=");
             model_key.push_str(&ContentCache::hash_bytes(author.as_bytes()));
         }
+        if let Some(ref uri) = options.source_uri {
+            model_key.push_str("+uri=");
+            model_key.push_str(&ContentCache::hash_bytes(uri.as_bytes()));
+        }
 
         let cache_key = ContentCache::compute_key(
             &content_hash,
@@ -767,6 +771,15 @@ fn finish(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
     if !options.source_tags.is_empty() {
         ir.meta.source_tags = options.source_tags.clone();
         ir.source.tags = options.source_tags.clone();
+    }
+    if let Some(uri) = options
+        .source_uri
+        .as_deref()
+        .or_else(|| options.source_tags.get("uri").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ir.source.uri = Some(uri.to_string());
     }
     Bytes::from(serialize_ir_bytes_consuming_with(
         ir,

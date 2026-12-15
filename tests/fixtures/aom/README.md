@@ -1,12 +1,12 @@
 # auto-ontology-mcp contract fixtures
 
-Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at v0.8.0
-(commit `1c3c946369ef7b90c915d802c6f2e04b17b1681b`). `tests/aom_contract.rs` checks the
+Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at main
+(commit `c28e01b89eebfbc89f68d12a41b56e27f789b53d`). `tests/aom_contract.rs` checks the
 `auto_ontology_mcp` output against them.
 
 - `tool_schemas.json`: the JSON Schema of the arguments of `define_entity`, `add_records`,
-  `save_concept`, `save_passages` and `save_glossary`, as the FastMCP server lists them
-  (`build_server().list_tools()`, each tool's `parameters`).
+  `save_concept`, `save_passages`, `save_glossary` and `ingest_ontology_anything`, as the
+  FastMCP server lists them (`build_server().list_tools()`, each tool's `parameters`).
 - `export_ontology.json`: an `export_ontology(format="json")` document from a knowledge
   store holding `Organization`, `Project` (with `owner: ref:Organization`) and `Person`
   (with `employer: ref:Organization` and `leads: ref:Project`) plus one concept. The
@@ -37,7 +37,14 @@ a scratch folder) and copy the results here with the new commit hash:
 import asyncio, json
 from auto_ontology_mcp.server import build_server
 tools = asyncio.run(build_server().list_tools())
-names = {"define_entity", "add_records", "save_concept", "save_passages", "save_glossary"}
+names = {
+    "define_entity",
+    "add_records",
+    "save_concept",
+    "save_passages",
+    "save_glossary",
+    "ingest_ontology_anything",
+}
 print(json.dumps({t.name: t.parameters for t in tools if t.name in names}, indent=2, sort_keys=True))
 ```
 

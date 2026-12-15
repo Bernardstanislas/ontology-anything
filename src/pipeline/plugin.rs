@@ -696,6 +696,7 @@ pub fn finish_response(
         tags: Default::default(),
         title: options.source_title.clone().unwrap_or_default(),
         kind: input.modality.as_str().to_string(),
+        uri: options.source_uri.clone(),
         author: options.source_author.clone(),
         published_on: None,
         summary: None,

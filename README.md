@@ -634,7 +634,7 @@ meeting.txt · diagram.png · standup.wav · demo.mp4
 | `glossary` | `save_glossary` | Abbreviations and jargon |
 | `source` | `source` of `add_records`, `save_concept`, `save_passages` | Where every fact came from |
 
-**A versioned contract.** Every `auto_ontology_mcp` response carries `meta.contract: "auto-ontology-mcp"` and `meta.contract_version: "1.3"` (1.1 adds lineage notes and `source.tags`; 1.2 adds the schema on the entity Terms and lists in `meta.warnings` what the store cannot keep; 1.3 adds `define_entity.ontology` for type-level rules, column `key` and `constraints`, `source.authority` when `source.tags` contains `authority`, record `_valid_from` / `_valid_until` metadata, and narrows `meta.warnings` to rules the store still drops such as non-ref relation cardinality and relation-level constraints; every older field is unchanged). [`tests/aom_contract.rs`](tests/aom_contract.rs) checks each emitted object against the real argument schemas of `define_entity`, `add_records`, `save_concept`, `save_passages` and `save_glossary`, copied from the auto-ontology-mcp repository into `tests/fixtures/aom/`, and checks that the same company named in two different documents gets the same key and the same id.
+**A versioned contract.** Every `auto_ontology_mcp` response carries `meta.contract: "auto-ontology-mcp"` and `meta.contract_version: "1.3"` (1.1 adds lineage notes and `source.tags`; 1.2 adds the schema on the entity Terms and lists in `meta.warnings` what the store cannot keep; 1.3 adds `define_entity.ontology` for type-level rules, column `key` and `constraints`, `source.authority` when `source.tags` contains `authority`, `source.uri` from `--source-uri` / `options.source_uri` / URL inputs / `source.tags.uri`, record `_valid_from` / `_valid_until` metadata, and narrows `meta.warnings` to rules the store still drops such as non-ref relation cardinality and relation-level constraints; every older field is unchanged). [`tests/aom_contract.rs`](tests/aom_contract.rs) checks each emitted object against the real argument schemas of `define_entity`, `add_records`, `save_concept`, `save_passages`, `save_glossary` and `ingest_ontology_anything`, copied from the auto-ontology-mcp repository into `tests/fixtures/aom/`, verifies the `trilogy.parse_payload` ingestion invariants, and checks that the same company named in two different documents gets the same key and the same id.
 
 **Keys it already knows.** Pass the entities your store already holds and the same thing comes back under the same name and key, whatever the document called it:
 
@@ -652,13 +652,27 @@ ontology-anything extract minutes.pdf --known-entities known.yaml -f auto_ontolo
 
 Over HTTP and gRPC the same list goes in `"known_entities"` of the options. Both `--known-entities` and API `"known_entities"` also unwrap `export_ontology(known_entities=true)` tool replies (`{"format": "json"|"yaml", "document": "..."}`). `--schema` also takes a schema exported from auto-ontology-mcp (`export_ontology`, a list of `define_entity` objects, or a whole `auto_ontology_mcp` response): columns become properties, `keys` stay keys, `enum_values` stay enum values, and each `ref:<Entity>` column becomes a relation. Links between entity Terms come back too: `is_a` as `subclass_of`, `same_as` as `same_as` (the mappings Meta Ontology Lean writes), and any other verb as a relation type. So a store that took this tool's output gives back the same relation types, and extracting again yields the same relations. Rules come along too: a Term, its `spec`, or its `ontology` block may write `subclass_of`, `disjoint_with`, `same_as`, `iri`, `key`, `enum`, `unit`, `cardinality` and `constraints`, a column `key`, `enum`, `unit`, `unique`, `pattern`, `min`, `max`, `constraints`, `iri`, `same_as`, `subclass_of` and, on a ref column, `cardinality` (string or `{min, max}`), and a join between two entity tables gives its ref column's cardinality. Whatever the export holds that the reader skips, such as an unknown rule key, a free-text constraint the schema cannot check or links between concepts, is printed on stderr and listed in `meta.warnings` by kind and count.
 
+**Single-call ingestion, revision tracking and selective revalidation.** Pass `--source-uri` (or `"source_uri"` in HTTP/gRPC options; URL inputs set it automatically) so `auto-ontology-mcp` deduplicates sources by `source.uri` first and tracks document revisions when a file is re-extracted. Load the entire `auto_ontology_mcp` JSON in one step with the `ingest_ontology_anything` MCP tool or the CLI:
+
+```bash
+ontology-anything extract datasets/sample/files/architecture_meeting.txt \
+  -f auto_ontology_mcp \
+  --title "Architecture Review" \
+  --source-uri https://docs.example.com/architecture-review \
+  -o review.json
+
+auto-ontology-mcp trilogy ingest review.json
+```
+
+Or over HTTP:
+
 ```bash
 curl -X POST localhost:8080/v1/ontology/extract \
   -F "file=@datasets/sample/files/architecture_meeting.txt;type=text/plain" \
-  -F 'options={"output_format":"auto_ontology_mcp","source_title":"Architecture Review"}' > review.json
+  -F 'options={"output_format":"auto_ontology_mcp","source_title":"Architecture Review","source_uri":"https://docs.example.com/architecture-review"}' > review.json
 ```
 
-Hand `review.json` to your assistant with auto-ontology-mcp connected and say *"Remember this."* Every row keeps the locator and quote it came from, so later answers cite the original. [Full example](#output-formats)
+Once ingested, `auto-ontology-mcp` can run `audit_rules` against column constraints (including Rust Unicode category patterns), trace downstream changes with `analyze_impact`, and selectively refresh affected records with `revalidate_impacted`. Every row keeps the locator and quote it came from, so later answers cite the original. [Full example](#output-formats)
 
 ### Meta Ontology Lean
 

@@ -183,6 +183,9 @@ struct ExtractArgs {
     /// Source author (used by auto_ontology_mcp)
     #[arg(long)]
     author: Option<String>,
+    /// Source URI or URL (used by auto_ontology_mcp for revision deduplication)
+    #[arg(long, value_name = "URI")]
+    source_uri: Option<String>,
     /// Pin the benchmark models and tuned regimes for reproducible runs (ignores --model)
     #[arg(long)]
     pin_models: bool,
@@ -498,6 +501,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         ontology_schema: schema,
         source_title: args.title.clone(),
         source_author: args.author.clone(),
+        source_uri: args.source_uri.clone(),
         pin_models: args.pin_models,
         known_entities: args
             .known_entities
@@ -554,12 +558,22 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     if cli::is_url(&input) {
         let dl = cli::download(&input, max_download).await?;
         let content_type = args.content_type.clone().or(dl.content_type);
+        let mut url_options = options.clone();
+        if url_options
+            .source_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            url_options.source_uri = Some(input.clone());
+        }
         let json = extract_one(
             &engine,
             &dl.bytes,
             dl.filename,
             content_type,
-            options.clone(),
+            url_options,
             &args,
         )
         .await?;
@@ -875,6 +889,7 @@ async fn extract_dir_merged(
     let base_iri = options.base_iri.clone();
     let known_entities = options.known_entities.clone();
     let source_tags = options.source_tags.clone();
+    let source_uri = options.source_uri.clone();
     let schema_warnings = options.schema_warnings.clone();
     let verification_level = options.verification_level.take();
     let verification_policy = options.verification_policy;
@@ -1000,7 +1015,15 @@ async fn extract_dir_merged(
     }
     if !source_tags.is_empty() {
         merged.meta.source_tags = source_tags.clone();
-        merged.source.tags = source_tags;
+        merged.source.tags = source_tags.clone();
+    }
+    if let Some(uri) = source_uri
+        .as_deref()
+        .or_else(|| source_tags.get("uri").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        merged.source.uri = Some(uri.to_string());
     }
 
     let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with(

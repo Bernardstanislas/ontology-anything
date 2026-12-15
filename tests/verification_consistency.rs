@@ -706,7 +706,7 @@ async fn blake3_cache_key_isolates_verification_execution_prompt_and_source_meta
         .unwrap();
     assert_eq!(r_a1_hit["meta"]["cache_hit"], true);
 
-    let mut opts_a2 = opts_t1;
+    let mut opts_a2 = opts_t1.clone();
     opts_a2.source_author = Some("Bob".into());
     let r_a2 = engine
         .extract_sync(csv, "team.csv".into(), Some("text/csv".into()), opts_a2)
@@ -714,6 +714,36 @@ async fn blake3_cache_key_isolates_verification_execution_prompt_and_source_meta
         .unwrap();
     assert_eq!(r_a2["meta"]["cache_hit"], false);
     assert_eq!(r_a2["source"]["author"], "Bob");
+
+    // 7) source_uri differs
+    let mut opts_u1 = opts_t1.clone();
+    opts_u1.source_uri = Some("https://example.com/report/v1".into());
+    let r_u1 = engine
+        .extract_sync(
+            csv,
+            "team.csv".into(),
+            Some("text/csv".into()),
+            opts_u1.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_u1["meta"]["cache_hit"], false);
+    assert_eq!(r_u1["source"]["uri"], "https://example.com/report/v1");
+
+    let r_u1_hit = engine
+        .extract_sync(csv, "team.csv".into(), Some("text/csv".into()), opts_u1)
+        .await
+        .unwrap();
+    assert_eq!(r_u1_hit["meta"]["cache_hit"], true);
+
+    let mut opts_u2 = opts_t1;
+    opts_u2.source_uri = Some("https://example.com/report/v2".into());
+    let r_u2 = engine
+        .extract_sync(csv, "team.csv".into(), Some("text/csv".into()), opts_u2)
+        .await
+        .unwrap();
+    assert_eq!(r_u2["meta"]["cache_hit"], false);
+    assert_eq!(r_u2["source"]["uri"], "https://example.com/report/v2");
 }
 
 // ===========================================================================

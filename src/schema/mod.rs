@@ -303,6 +303,9 @@ pub struct ExtractionOptions {
     pub ontology_schema: Option<OntologySchema>,
     pub source_title: Option<String>,
     pub source_author: Option<String>,
+    /// Canonical URI or URL of the source (used by auto_ontology_mcp for revision deduplication).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<String>,
     /// Pins the benchmark backbone (`google/gemini-3-flash-preview` + `typesafe/jev-1.14`)
     /// and the benchmark-tuned regimes for reproducible runs. Off by default, so the
     /// requested `provider.model` and the configured models are used.
@@ -364,6 +367,7 @@ impl Default for ExtractionOptions {
             ontology_schema: None,
             source_title: None,
             source_author: None,
+            source_uri: None,
             pin_models: false,
             base_iri: None,
             known_entities: Vec::new(),
