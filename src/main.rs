@@ -52,6 +52,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// List the evidence verifiers you can pass to `extract --verifier`
+    Verifiers {
+        /// Print the list as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Install or print the agent skill (SKILL.md) for coding agents
     #[command(subcommand)]
     Skill(SkillCmd),
@@ -360,6 +366,10 @@ fn main() -> ExitCode {
         Cmd::Strategies { json } => {
             init_logs("warn", false);
             strategies(json)
+        }
+        Cmd::Verifiers { json } => {
+            init_logs("warn", false);
+            verifiers(json)
         }
         Cmd::Ossie {
             lake,
@@ -673,6 +683,31 @@ fn strategies(json: bool) -> AnyResult<ExitCode> {
     writeln!(
         out,
         "\nAdd your own: `extract --strategy ./my_algo.py`, or `[[strategies]]` in the config (see examples/plugins/)."
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn verifiers(json: bool) -> AnyResult<ExitCode> {
+    let engine = OntologyEngine::new(EngineConfig::from_env_or_file()?)?;
+    let rows = engine.list_verifiers();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
+    let mut out = std::io::stdout().lock();
+    for r in &rows {
+        let mark = if r.default { "  (default)" } else { "" };
+        let desc = r
+            .description
+            .as_deref()
+            .map(|d| format!("  {d}"))
+            .unwrap_or_default();
+        writeln!(out, "{:<width$}{desc}{mark}", r.name)?;
+    }
+    writeln!(
+        out,
+        "\nAdd your own: `extract --verifier ./my_verifier.py`, or `[[verifiers]]` in the config (see examples/plugins/)."
     )?;
     Ok(ExitCode::SUCCESS)
 }

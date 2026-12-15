@@ -49,6 +49,7 @@ impl OntologyEngine {
         let metrics = Arc::new(EngineMetrics::default());
         let jobs = Arc::new(JobManager::new(
             config.limits.max_concurrent_jobs,
+            config.limits.max_queued_jobs,
             config.limits.job_ttl_secs,
             None,
         )?);
@@ -154,6 +155,24 @@ impl OntologyEngine {
         content_type: Option<String>,
         options: ExtractionOptions,
     ) -> Result<Bytes> {
+        self.extract_sync_json_bytes(
+            Bytes::copy_from_slice(data),
+            filename,
+            content_type,
+            options,
+        )
+        .await
+    }
+
+    /// Zero-copy variant of [`Self::extract_sync_json`] for callers that already own
+    /// the uploaded payload buffer.
+    pub async fn extract_sync_json_bytes(
+        self: &Arc<Self>,
+        data: Bytes,
+        filename: String,
+        content_type: Option<String>,
+        options: ExtractionOptions,
+    ) -> Result<Bytes> {
         let started = Instant::now();
 
         // Concurrency backpressure (fail fast with 429 when saturated)
@@ -184,7 +203,7 @@ impl OntologyEngine {
 
     async fn extract_internal(
         self: &Arc<Self>,
-        data: &[u8],
+        data: Bytes,
         filename: String,
         content_type: Option<String>,
         options: ExtractionOptions,
@@ -206,10 +225,10 @@ impl OntologyEngine {
         // Fast magic-byte modality detection before heavy CPU/ffmpeg preprocessing
         // so BLAKE3 cache hits skip image resizing and video decoding entirely.
         let (detected_modality, detected_mime) =
-            crate::preprocess::detect_modality(data, content_type.as_deref())?;
+            crate::preprocess::detect_modality(&data, content_type.as_deref())?;
 
         // Compute BLAKE3 cache key
-        let content_hash = ContentCache::hash_bytes(data);
+        let content_hash = ContentCache::hash_bytes(&data);
         let schema_hash = options
             .ontology_schema
             .as_ref()
@@ -316,18 +335,20 @@ impl OntologyEngine {
         self.metrics.record_cache_miss();
 
         // Preprocess on blocking pool (CPU bound: image resize, ffmpeg, WAV split, UTF-8
-        // check, document conversion). A document may come back as several parts.
+        // check, document conversion). Move `data` in without copying and drop it right
+        // after preprocessing so the raw upload buffer is freed before model calls.
         let cfg_pre = self.config.preprocessing.clone();
-        let data_owned = data.to_vec();
         let ct_owned = content_type.clone();
         let name_owned = filename.clone();
         let parts = tokio::task::spawn_blocking(move || {
-            preprocess_parts_named(
-                &data_owned,
+            let res = preprocess_parts_named(
+                &data,
                 ct_owned.as_deref(),
                 Some(name_owned.as_str()).filter(|n| !n.is_empty()),
                 &cfg_pre,
-            )
+            );
+            drop(data);
+            res
         })
         .await
         .map_err(|e| EngineError::Internal(format!("preprocess task panicked: {e}")))??;
@@ -576,16 +597,39 @@ impl OntologyEngine {
         content_type: Option<String>,
         options: ExtractionOptions,
     ) -> Result<JobStatus> {
-        if let Err(e) = options.validate() {
+        let precheck = (|| -> Result<()> {
+            options.validate()?;
+            let provider_name = options.provider.as_ref().and_then(|p| p.name.as_deref());
+            self.providers.read().unwrap().get(provider_name)?;
+            self.strategies
+                .read()
+                .unwrap()
+                .get(&options.extraction_strategy)?;
+            self.verifiers.read().unwrap().get(&options.verifier)?;
+            Ok(())
+        })();
+        if let Err(e) = precheck {
             crate::jobs::remove_spool_file(Some(spool_path));
             return Err(e);
         }
 
         let job_id = Uuid::new_v4().to_string();
-        let (status, mut cancel_rx) = self
+        let (status, mut cancel_rx) = match self
             .jobs
-            .create_job(job_id.clone(), spool_path.clone())
-            .await;
+            .create_job(job_id.clone(), spool_path.clone(), options.output_format)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                if matches!(e, EngineError::TooManyRequests(_)) {
+                    self.metrics
+                        .jobs_rejected
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::jobs::remove_spool_file(Some(spool_path));
+                return Err(e);
+            }
+        };
         self.metrics
             .jobs_submitted
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -621,7 +665,7 @@ impl OntologyEngine {
                 .await;
 
             let data = match tokio::fs::read(&spool_path).await {
-                Ok(b) => b,
+                Ok(b) => Bytes::from(b),
                 Err(e) => {
                     engine
                         .metrics
@@ -654,13 +698,7 @@ impl OntologyEngine {
                 )
                 .await;
 
-            let work = async {
-                let bytes = engine
-                    .extract_internal(&data, filename, content_type, options, false)
-                    .await?;
-                serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| EngineError::Internal(format!("result is not valid JSON: {e}")))
-            };
+            let work = engine.extract_internal(data, filename, content_type, options, false);
             let outcome = tokio::select! {
                 _ = &mut cancel_rx => {
                     engine.metrics.jobs_cancelled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -671,7 +709,7 @@ impl OntologyEngine {
             };
 
             match outcome {
-                Ok(val) => {
+                Ok(bytes) => {
                     engine
                         .jobs
                         .update_progress(
@@ -685,7 +723,7 @@ impl OntologyEngine {
                         .metrics
                         .jobs_completed
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    engine.jobs.complete_job(&jid, val).await;
+                    engine.jobs.complete_job_bytes(&jid, bytes).await;
                 }
                 Err(e) => {
                     engine
