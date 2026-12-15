@@ -1,0 +1,13 @@
+{
+  "key": "e877e306c3dfa5dae5f44df672bed343d197f57f4add5297bade1a2bb161ef6f",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "6b0c54f788e81face3cfdcfd638962a793fc078be078adeaedbae158d8acf321",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"PELICAN DAIRY\",\"properties\":{},\"aliases\":[],\"evidence\":\"PELICAN DAIRY\"},{\"id\":\"e2\",\"type\":\"Organization\",\"name\":\"ORBITAL FOODS\",\"properties\":{},\"aliases\":[],\"evidence\":\"ORBITAL FOODS\"},{\"id\":\"e3\",\"type\":\"Organization\",\"name\":\"GREENFIELD MILLS\",\"properties\":{},\"aliases\":[],\"evidence\":\"GREENFIELD MILLS\"}],\"relations\":[]}",
+  "prompt_tokens": 2130,
+  "cached_tokens": 0,
+  "completion_tokens": 97,
+  "latency_ms": 2185,
+  "reported_cost_usd": 0.001356,
+  "recorded_at": "2026-12-15T10:32:49.586240+00:00"
+}

@@ -783,11 +783,11 @@ ontology_bench --figures          # the figure set alone
 | Five domains (recorded model replies) | `exact` (default) | 0.908 | 0.740 | 0.94% |
 | Five domains (recorded model replies) | `fuzzy` | 0.906 | 0.751 | 3.36% |
 | Five domains (recorded model replies) | `off` | 0.906 | 0.750 | 3.46% |
-| Charts on text pages (scripted replies) | `exact` (default) | 0.970 | 0.824 | 4.17% |
-| Charts on text pages (scripted replies) | `fuzzy` | 0.970 | 1.000 | 3.70% |
-| Charts on text pages (scripted replies) | `off` | 0.970 | 1.000 | 3.70% |
+| Charts on text pages (recorded model replies) | `exact` (default) | 0.941 | 0.857 | 0.00% |
+| Charts on text pages (recorded model replies) | `fuzzy` | 0.941 | 0.909 | 0.00% |
+| Charts on text pages (recorded model replies) | `off` | 0.941 | 0.909 | 0.00% |
 
-The `exact` row on the five domains is the published table above, number for number. `fuzzy` and `off` bring back relations whose quote the model reworded, and pay for them in unsupported facts. The figure set has no recorded model replies yet, so its rows run on hand-written stand-in answers (`datasets/figures/fixtures.json`, two with a planted mistake) that test the plumbing: picture routing, locators, merging, lineage and the verifier swap. Record real replies with `ontology_bench --figures --live` to measure a model. [`tests/figure_bench.rs`](tests/figure_bench.rs) replays both sets and checks the table above against `docs/verifier-bench.json`.
+The `exact` row on the five domains is the published table above, number for number. `fuzzy` and `off` bring back relations whose quote the model reworded; on the five domains they pay for that recall in unsupported facts, while on the four PDFs with charts they recover a reworded quote with 0.00% unsupported facts. Real OpenRouter responses (`google/gemini-3-flash-preview` with the TypeSafe `Jev` check) are recorded in `datasets/figures/cassettes` (re-record with `ontology_bench --figures --live`). [`tests/figure_bench.rs`](tests/figure_bench.rs) replays both sets offline, checks chart-only fact recall, and verifies the table above against `docs/verifier-bench.json`.
 
 ### Seven Ways to Write the Schema (same documents, same gold)
 

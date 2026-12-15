@@ -1,0 +1,13 @@
+{
+  "key": "31ae7c5a1c5af8a8275503693ab2ab9da0002c3016c80f419cf0645995fe2fdb",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "46e360f9bb4017dec3d19cadad2a19b5ef5d9bcc08f0fd601a36ac61faf54d62",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"BRIGHTWELL ENERGY\",\"properties\":{},\"aliases\":[],\"evidence\":\"BRIGHTWELL ENERGY\"},{\"id\":\"e2\",\"type\":\"Organization\",\"name\":\"SOLENNE GRID\",\"properties\":{},\"aliases\":[],\"evidence\":\"SOLENNE GRID\"}],\"relations\":[{\"type\":\"PARTNERS_WITH\",\"source_id\":\"e1\",\"target_id\":\"e2\",\"properties\":{}}]}",
+  "prompt_tokens": 2121,
+  "cached_tokens": 0,
+  "completion_tokens": 92,
+  "latency_ms": 2123,
+  "reported_cost_usd": 0.0013365,
+  "recorded_at": "2026-12-15T10:32:49.638680+00:00"
+}

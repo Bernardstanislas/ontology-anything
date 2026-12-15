@@ -1,0 +1,13 @@
+{
+  "key": "2c27194875e0b17b3f5cfbaec5c4be45a10f61771128883f85d8bec98f0dadd1",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "7ba3b86f2969bde80d60914f3205ddbcec8a73336cff9c1815d5eef6dcee9fe4",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"Quillon Systems\",\"properties\":{},\"aliases\":[],\"evidence\":\"QUILLON SYSTEMS UNITS SOLD 2025\"},{\"id\":\"e2\",\"type\":\"Product\",\"name\":\"Aurora X2\",\"properties\":{},\"aliases\":[],\"evidence\":\"AURORA X2\"},{\"id\":\"e3\",\"type\":\"Product\",\"name\":\"Nimbus 7\",\"properties\":{},\"aliases\":[],\"evidence\":\"NIMBUS 7\"},{\"id\":\"e4\",\"type\":\"Product\",\"name\":\"Vega Lite\",\"properties\":{},\"aliases\":[],\"evidence\":\"VEGA LITE\"}],\"relations\":[{\"type\":\"MAKES\",\"source_id\":\"e1\",\"target_id\":\"e2\",\"properties\":{}},{\"type\":\"MAKES\",\"source_id\":\"e1\",\"target_id\":\"e3\",\"properties\":{}},{\"type\":\"MAKES\",\"source_id\":\"e1\",\"target_id\":\"e4\",\"properties\":{}}]}",
+  "prompt_tokens": 2119,
+  "cached_tokens": 0,
+  "completion_tokens": 201,
+  "latency_ms": 3565,
+  "reported_cost_usd": 0.0016625,
+  "recorded_at": "2026-12-15T10:32:50.865522+00:00"
+}

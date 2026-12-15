@@ -1,0 +1,13 @@
+{
+  "key": "df5018cd2420140fa5916dd2f70712b55151ffb0586d8faaa810f342eac35cf0",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "90e51b984d7c90be6f6b95792cf7124028f80883d7bf86fbe1bebdab2bd309d7",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"Brightwell Energy\",\"properties\":{},\"aliases\":[],\"evidence\":\"Brightwell Energy builds solar farms in northern Spain.\"},{\"id\":\"e2\",\"type\":\"Person\",\"name\":\"Tomas Okafor\",\"properties\":{},\"aliases\":[],\"evidence\":\"Its chief executive is Tomas Okafor.\"},{\"id\":\"e3\",\"type\":\"Product\",\"name\":\"solar farms\",\"properties\":{},\"aliases\":[],\"evidence\":\"Brightwell Energy builds solar farms in northern Spain.\"}],\"relations\":[{\"type\":\"CEO_OF\",\"source_id\":\"e2\",\"target_id\":\"e1\",\"properties\":{}} ,{\"type\":\"MAKES\",\"source_id\":\"e1\",\"target_id\":\"e3\",\"properties\":{}}]}",
+  "prompt_tokens": 1069,
+  "cached_tokens": 0,
+  "completion_tokens": 158,
+  "latency_ms": 2990,
+  "reported_cost_usd": 0.0010085,
+  "recorded_at": "2026-12-15T10:32:45.848903+00:00"
+}

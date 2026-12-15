@@ -3,23 +3,23 @@
     {
       "suite": "figure-bench",
       "verifier": "exact",
-      "mean_entity_f1": 0.969697,
-      "mean_relation_f1": 0.823529,
-      "ufr": 0.041667
+      "mean_entity_f1": 0.941176,
+      "mean_relation_f1": 0.857143,
+      "ufr": 0.0
     },
     {
       "suite": "figure-bench",
       "verifier": "fuzzy",
-      "mean_entity_f1": 0.969697,
-      "mean_relation_f1": 1.0,
-      "ufr": 0.037037
+      "mean_entity_f1": 0.941176,
+      "mean_relation_f1": 0.909091,
+      "ufr": 0.0
     },
     {
       "suite": "figure-bench",
       "verifier": "off",
-      "mean_entity_f1": 0.969697,
-      "mean_relation_f1": 1.0,
-      "ufr": 0.037037
+      "mean_entity_f1": 0.941176,
+      "mean_relation_f1": 0.909091,
+      "ufr": 0.0
     },
     {
       "suite": "domain-bench",

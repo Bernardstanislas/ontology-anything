@@ -1,0 +1,13 @@
+{
+  "key": "cd402e2d4927fe5126759d80ab7cc7eabbc459bed058e7ea3f9b90ad908fb565",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "90b27a24b6a6c877ee9580655afe9079e2c7b3104a31f786a22d52d90e424a88",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Organization\",\"name\":\"Harborline Group\",\"properties\":{},\"aliases\":[],\"evidence\":\"Harborline Group is a logistics company based in Rotterdam.\"},{\"id\":\"e2\",\"type\":\"Person\",\"name\":\"Mara Lindqvist\",\"properties\":{},\"aliases\":[],\"evidence\":\"Its chief executive, Mara Lindqvist, led the group through a record year.\"}],\"relations\":[{\"type\":\"CEO_OF\",\"source_id\":\"e2\",\"target_id\":\"e1\",\"properties\":{}}]}",
+  "prompt_tokens": 1090,
+  "cached_tokens": 0,
+  "completion_tokens": 110,
+  "latency_ms": 2939,
+  "reported_cost_usd": 0.000875,
+  "recorded_at": "2026-12-15T10:32:45.798454+00:00"
+}
