@@ -304,7 +304,8 @@ pub fn prebuilt_ir(
     // Enforce schema constraints via `validate_graph` in Strict and Hybrid modes when a
     // user schema is supplied. Hybrid's `proposed_extensions` facts are not flagged by
     // `validate_graph` for being outside the schema.
-    if user_schema.is_some() && matches!(options.schema_mode, SchemaMode::Strict | SchemaMode::Hybrid)
+    if user_schema.is_some()
+        && matches!(options.schema_mode, SchemaMode::Strict | SchemaMode::Hybrid)
     {
         let violations = validate_graph(&schema, options.schema_mode, &entities, &relations);
         let mut bad_entities: HashMap<String, (HeldReason, String, String)> = HashMap::new();
@@ -507,9 +508,24 @@ mod tests {
         let schema = sample_schema();
         let prebuilt = Prebuilt {
             entities: vec![
-                ent("e1", "Employee", json!({"name": "Alice", "email": "a@co.io", "score": 80}), "row 1"),
-                ent("e2", "Employee", json!({"name": "Bob", "email": "a@co.io", "score": 50}), "row 2"),
-                ent("e3", "Employee", json!({"name": "Carol", "score": 150}), "row 3"),
+                ent(
+                    "e1",
+                    "Employee",
+                    json!({"name": "Alice", "email": "a@co.io", "score": 80}),
+                    "row 1",
+                ),
+                ent(
+                    "e2",
+                    "Employee",
+                    json!({"name": "Bob", "email": "a@co.io", "score": 50}),
+                    "row 2",
+                ),
+                ent(
+                    "e3",
+                    "Employee",
+                    json!({"name": "Carol", "score": 150}),
+                    "row 3",
+                ),
                 ent("o1", "Organization", json!({"name": "Acme"}), "row 4"),
                 ent("o2", "Organization", json!({"name": "Alice"}), "row 5"),
                 ent("n1", "Note", json!({"name": "Q4"}), "row 6"),
@@ -526,7 +542,14 @@ mod tests {
             schema_mode: SchemaMode::Strict,
             ..Default::default()
         };
-        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+        let ir = prebuilt_ir(
+            prebuilt,
+            &opts,
+            Some(&schema),
+            "schema_driven",
+            "offline",
+            "data.json",
+        );
 
         // Kept entities: e1 (Employee Alice), o1 (Organization Acme), n1 (Note Q4).
         let kept_ids: Vec<&str> = ir.entities.iter().map(|e| e.id.as_str()).collect();
@@ -549,7 +572,10 @@ mod tests {
         assert_eq!(held_uses.ends.source_type.as_deref(), Some("Employee"));
         assert_eq!(held_uses.ends.target_type.as_deref(), Some("Widget"));
         assert_eq!(
-            held_uses.provenance.as_ref().and_then(|p| p.evidence.as_deref()),
+            held_uses
+                .provenance
+                .as_ref()
+                .and_then(|p| p.evidence.as_deref()),
             Some("rel 4")
         );
 
@@ -583,8 +609,18 @@ mod tests {
         let schema = sample_schema();
         let prebuilt = Prebuilt {
             entities: vec![
-                ent("e1", "Staff", json!({"name": "Alice", "email": "a@co.io", "score": 90}), "row 1"),
-                ent("e2", "Staff", json!({"name": "BadScore", "score": -5}), "row 2"),
+                ent(
+                    "e1",
+                    "Staff",
+                    json!({"name": "Alice", "email": "a@co.io", "score": 90}),
+                    "row 1",
+                ),
+                ent(
+                    "e2",
+                    "Staff",
+                    json!({"name": "BadScore", "score": -5}),
+                    "row 2",
+                ),
                 ent("x1", "Widget", json!({"name": "Bolt"}), "row 3"),
             ],
             relations: vec![rel("r1", "USES", "e1", "x1", json!({}), "rel 1")],
@@ -593,15 +629,28 @@ mod tests {
             schema_mode: SchemaMode::Hybrid,
             ..Default::default()
         };
-        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+        let ir = prebuilt_ir(
+            prebuilt,
+            &opts,
+            Some(&schema),
+            "schema_driven",
+            "offline",
+            "data.json",
+        );
 
         // Synonym "Staff" normalized to canonical "Employee".
         let alice = ir.entities.iter().find(|e| e.id == "e1").expect("e1 kept");
         assert_eq!(alice.entity_type, "Employee");
 
         // Proposed extension type "Widget" and relation "USES" stay in output, not held.
-        assert!(ir.entities.iter().any(|e| e.id == "x1" && e.entity_type == "Widget"));
-        assert!(ir.relations.iter().any(|r| r.id == "r1" && r.relation_type == "USES"));
+        assert!(ir
+            .entities
+            .iter()
+            .any(|e| e.id == "x1" && e.entity_type == "Widget"));
+        assert!(ir
+            .relations
+            .iter()
+            .any(|r| r.id == "r1" && r.relation_type == "USES"));
         assert!(ir
             .proposed_extensions
             .entity_types
@@ -651,10 +700,20 @@ mod tests {
             schema_mode: SchemaMode::Strict,
             ..Default::default()
         };
-        let ir = prebuilt_ir(prebuilt, &opts, Some(&schema), "schema_driven", "offline", "data.json");
+        let ir = prebuilt_ir(
+            prebuilt,
+            &opts,
+            Some(&schema),
+            "schema_driven",
+            "offline",
+            "data.json",
+        );
 
         assert_eq!(
-            ir.relations.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ir.relations
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["r1"]
         );
         assert!(ir.held.iter().any(|h| {

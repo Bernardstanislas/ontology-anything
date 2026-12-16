@@ -293,29 +293,41 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
     // One declaration per property name. Several `rdfs:domain` values would mean their
     // intersection, so a property more than one type has gets a union domain, and a range
     // only when every type declares the same one.
-    let mut props: Vec<(
-        &String,
-        Vec<String>,
-        Vec<&'static str>,
-        Vec<Option<&Vec<String>>>,
-    )> = Vec::new();
+    struct DatatypePropDecl<'a> {
+        name: &'a String,
+        domains: Vec<String>,
+        ranges: Vec<&'static str>,
+        enums: Vec<Option<&'a Vec<String>>>,
+    }
+    let mut props: Vec<DatatypePropDecl<'_>> = Vec::new();
     for et in &ir.schema.entity_types {
         for (pn, pd) in &et.properties {
             let range = xsd_range(&pd.prop_type);
             let ev = pd.enum_values.as_ref().filter(|v| !v.is_empty());
-            match props.iter_mut().find(|(n, ..)| *n == pn) {
-                Some((_, doms, ranges, enums)) => {
-                    doms.push(own_class(&et.name));
-                    if !ranges.contains(&range) {
-                        ranges.push(range);
+            match props.iter_mut().find(|p| p.name == pn) {
+                Some(prop) => {
+                    prop.domains.push(own_class(&et.name));
+                    if !prop.ranges.contains(&range) {
+                        prop.ranges.push(range);
                     }
-                    enums.push(ev);
+                    prop.enums.push(ev);
                 }
-                None => props.push((pn, vec![own_class(&et.name)], vec![range], vec![ev])),
+                None => props.push(DatatypePropDecl {
+                    name: pn,
+                    domains: vec![own_class(&et.name)],
+                    ranges: vec![range],
+                    enums: vec![ev],
+                }),
             }
         }
     }
-    for (pn, doms, ranges, enums) in props {
+    for DatatypePropDecl {
+        name: pn,
+        domains: doms,
+        ranges,
+        enums,
+    } in props
+    {
         let mut p = Map::new();
         p.insert("@id".into(), json!(format!("{}{pn}", ns.vocab)));
         p.insert(
@@ -512,7 +524,10 @@ mod tests {
                     "rdfs:domain",
                     "rdfs:range",
                 ] {
-                    assert!(n.get(rule).is_none(), "public IRI {id} polluted with {rule}: {n}");
+                    assert!(
+                        n.get(rule).is_none(),
+                        "public IRI {id} polluted with {rule}: {n}"
+                    );
                 }
             }
         }

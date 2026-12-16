@@ -17,8 +17,15 @@ Tests never touch the network: they use mock providers and recorded model respon
 
 ```bash
 cargo fmt --all                 # CI fails on any rustfmt difference
+scripts/check_ci.sh             # runs fmt --check and both CI clippy commands
 cargo test --locked
 cargo run --release --bin ontology_bench -- --accuracy --efficiency --check   # if you touched src/pipeline
+```
+
+To run `scripts/check_ci.sh` automatically before every push:
+
+```bash
+git config core.hooksPath .githooks
 ```
 
 The benchmark replays real model answers, so it costs nothing. If your change moves a

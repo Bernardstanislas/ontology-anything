@@ -231,7 +231,9 @@ impl ExecutionMode {
 
 /// Evidence & logic verification depth from unchecked (`L0`) through logical/schema
 /// consistency (`L4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum VerificationLevel {
     /// Unchecked pass-through.
@@ -1717,7 +1719,10 @@ mod tests {
         assert!(ok.is_sub_relation("HAS_ONLY_MOTHER", "HAS_PARENT"));
         assert!(ok.is_sub_relation("HAS_MOTHER", "HAS_PARENT"));
         assert!(!ok.is_sub_relation("HAS_PARENT", "HAS_MOTHER"));
-        assert_eq!(ok.cardinality_of("HAS_MOTHER"), Some(Cardinality::ManyToOne));
+        assert_eq!(
+            ok.cardinality_of("HAS_MOTHER"),
+            Some(Cardinality::ManyToOne)
+        );
         assert_eq!(
             ok.cardinality_of("HAS_ONLY_MOTHER"),
             Some(Cardinality::OneToOne)
@@ -1791,7 +1796,14 @@ mod tests {
 
     #[test]
     fn cardinality_parses_functional_aliases() {
-        for alias in ["functional", "Functional", "single", "single_valued", "single-valued", "single valued"] {
+        for alias in [
+            "functional",
+            "Functional",
+            "single",
+            "single_valued",
+            "single-valued",
+            "single valued",
+        ] {
             assert_eq!(
                 Cardinality::parse(alias),
                 Some(Cardinality::ManyToOne),
@@ -1866,8 +1878,14 @@ mod tests {
         assert!(child.properties.contains_key("cadence"));
 
         // Ancestor endpoint checks enforce parent's Person -> Manager.
-        assert_eq!(s.relation_source_types("DIRECTLY_REPORTS_TO"), vec!["Person"]);
-        assert_eq!(s.relation_target_types("DIRECTLY_REPORTS_TO"), vec!["Manager"]);
+        assert_eq!(
+            s.relation_source_types("DIRECTLY_REPORTS_TO"),
+            vec!["Person"]
+        );
+        assert_eq!(
+            s.relation_target_types("DIRECTLY_REPORTS_TO"),
+            vec!["Manager"]
+        );
         assert!(s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Person", "Manager"));
         assert!(s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Manager", "Manager"));
         assert!(!s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Person", "Company"));

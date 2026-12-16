@@ -987,8 +987,9 @@ fn skill_install_detects_antigravity_grok_muse() {
     assert_eq!(checks[3]["name"], "agent_skill");
     assert_eq!(checks[3]["ok"], true);
     let detail = checks[3]["detail"].as_str().unwrap();
+    let detail_norm = detail.replace('\\', "/");
     for dir in [".gemini/config/skills", ".grok/skills", ".muse/skills"] {
-        assert!(detail.contains(dir), "doctor misses {dir}: {detail}");
+        assert!(detail_norm.contains(dir), "doctor misses {dir}: {detail}");
     }
 
     // Project installs for every agent write the shared `.agents/skills` folder once.
@@ -1001,7 +1002,12 @@ fn skill_install_detects_antigravity_grok_muse() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout.matches(".agents/skills/").count(), 1, "{stdout}");
+    let stdout_norm = stdout.replace('\\', "/");
+    assert_eq!(
+        stdout_norm.matches(".agents/skills/").count(),
+        1,
+        "{stdout}"
+    );
     for rel in [".grok/skills", ".muse/skills"] {
         assert!(project
             .path()

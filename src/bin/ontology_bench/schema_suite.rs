@@ -789,7 +789,9 @@ pub async fn run(raw: &[String]) {
                         .to_string(),
                 );
             } else {
-                println!("reproducibility check passed: two consecutive offline replays matched exactly");
+                println!(
+                    "reproducibility check passed: two consecutive offline replays matched exactly"
+                );
             }
         }
         if !a.write {

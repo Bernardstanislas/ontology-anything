@@ -287,7 +287,9 @@ pub fn is_meta_ontology_schema(v: &Value) -> bool {
     let Some(m) = v.as_object() else {
         return false;
     };
-    if m.get("ontology_anything_schema").is_some_and(Value::is_object) {
+    if m.get("ontology_anything_schema")
+        .is_some_and(Value::is_object)
+    {
         return true;
     }
     let Some(ets) = m.get("entity_types").and_then(Value::as_array) else {
@@ -440,7 +442,9 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
     let mut entity_types = Vec::with_capacity(raw_ets.len());
     for (idx, item) in raw_ets.iter().enumerate() {
         let Some(et) = item.as_object() else {
-            return Err(format!("meta-ontology entity_types[{idx}] must be an object"));
+            return Err(format!(
+                "meta-ontology entity_types[{idx}] must be an object"
+            ));
         };
         let name = et
             .get("name")
@@ -499,10 +503,7 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
                     .and_then(Value::as_str)
                     .unwrap_or("string")
                     .to_string();
-                let required = am
-                    .get("required")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let required = am.get("required").and_then(Value::as_bool).unwrap_or(false);
                 let attr_desc = am
                     .get("description")
                     .and_then(Value::as_str)

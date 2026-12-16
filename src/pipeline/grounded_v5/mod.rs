@@ -2285,6 +2285,24 @@ impl ExtractionStrategy for GroundedV5Strategy {
         Ok(None)
     }
 
+    async fn extract_ir_direct(
+        &self,
+        input: &PreprocessedInput,
+        options: &ExtractionOptions,
+        ctx: &PipelineContext,
+    ) -> Result<Option<OntologyIR>> {
+        if options.output_format != OutputFormat::PropertyGraph {
+            return Ok(None);
+        }
+        if self.can_delegate_to_v3(input, options) {
+            if let Some(mut ir) = self.v3.extract_ir_direct(input, options, ctx).await? {
+                ir.meta.extraction_strategy = "grounded_v5".to_string();
+                return Ok(Some(ir));
+            }
+        }
+        Ok(None)
+    }
+
     async fn extract(
         &self,
         input: &PreprocessedInput,

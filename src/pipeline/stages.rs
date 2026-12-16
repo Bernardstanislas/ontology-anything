@@ -52,7 +52,11 @@ pub trait RelationExtractStage: Send + Sync {
 
 /// Stage 4: merges duplicate entities and remaps/deduplicates relations.
 pub trait MergeStage: Send + Sync {
-    fn merge(&self, entities: Vec<Entity>, relations: Vec<Relation>) -> (Vec<Entity>, Vec<Relation>);
+    fn merge(
+        &self,
+        entities: Vec<Entity>,
+        relations: Vec<Relation>,
+    ) -> (Vec<Entity>, Vec<Relation>);
 }
 
 /// Stage 5: verifies grounded evidence and logical/schema consistency.
@@ -83,7 +87,11 @@ impl ChunkStage for PassthroughChunkStage {
 /// Default entity/relation merger using the engine's deterministic Union-Find resolver.
 pub struct DefaultMergeStage;
 impl MergeStage for DefaultMergeStage {
-    fn merge(&self, entities: Vec<Entity>, relations: Vec<Relation>) -> (Vec<Entity>, Vec<Relation>) {
+    fn merge(
+        &self,
+        entities: Vec<Entity>,
+        relations: Vec<Relation>,
+    ) -> (Vec<Entity>, Vec<Relation>) {
         resolve_entities_and_relations(entities, relations)
     }
 }
@@ -228,8 +236,11 @@ impl ExtractionStrategy for ComposableStrategy {
         };
 
         let level = options.verification_level.unwrap_or(VerificationLevel::L2);
-        let policy = options.verification_policy.unwrap_or(VerificationPolicy::Hold);
-        self.verifier.verify(&mut ir, &schema, &source, level, policy);
+        let policy = options
+            .verification_policy
+            .unwrap_or(VerificationPolicy::Hold);
+        self.verifier
+            .verify(&mut ir, &schema, &source, level, policy);
         self.repairer.repair(&mut ir, &schema, options.schema_mode);
         let _ = Modality::Text;
         Ok(ir)

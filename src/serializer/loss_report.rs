@@ -54,8 +54,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         .iter()
         .filter(|r| temporal_keys.iter().any(|k| r.properties.contains_key(*k)))
         .count()
-        + ir
-            .entities
+        + ir.entities
             .iter()
             .filter(|e| temporal_keys.iter().any(|k| e.properties.contains_key(*k)))
             .count();
@@ -66,8 +65,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         .iter()
         .filter(|e| e.subclass_of.is_some())
         .count()
-        + ir
-            .schema
+        + ir.schema
             .relation_types
             .iter()
             .filter(|r| r.subclass_of.is_some())
@@ -78,8 +76,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         .iter()
         .filter(|e| e.provenance.iter().any(|p| p.evidence.is_some()))
         .count()
-        + ir
-            .relations
+        + ir.relations
             .iter()
             .filter(|r| r.provenance.iter().any(|p| p.evidence.is_some()))
             .count();
@@ -92,8 +89,8 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         .count();
 
     let held_count = ir.held.len();
-    let ext_count = ir.proposed_extensions.entity_types.len()
-        + ir.proposed_extensions.relation_types.len();
+    let ext_count =
+        ir.proposed_extensions.entity_types.len() + ir.proposed_extensions.relation_types.len();
 
     let mut preserved = Vec::new();
     let mut losses = Vec::new();
@@ -128,9 +125,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
     let preserves_inheritance = if inheritance_count == 0 {
         true
     } else {
-        raw.contains("subclass_of")
-            || raw.contains("subClassOf")
-            || raw.contains("subPropertyOf")
+        raw.contains("subclass_of") || raw.contains("subClassOf") || raw.contains("subPropertyOf")
     };
     if preserves_inheritance {
         if inheritance_count > 0 {

@@ -264,7 +264,10 @@ pub fn render_schema_guide(schema: &OntologySchema, mode: SchemaMode) -> String 
             g.push_str(&format!(" (subtype of {parent})"));
         }
         if !et.disjoint_with.is_empty() {
-            g.push_str(&format!(" (disjoint with: {})", et.disjoint_with.join(", ")));
+            g.push_str(&format!(
+                " (disjoint with: {})",
+                et.disjoint_with.join(", ")
+            ));
         }
         if let Some(ref d) = et.description {
             g.push_str(&format!(": {d}"));
@@ -3153,8 +3156,7 @@ pub async fn extract(
             || matches!(
                 options.execution_mode,
                 Some(
-                    crate::schema::ExecutionMode::Balanced
-                        | crate::schema::ExecutionMode::Verified
+                    crate::schema::ExecutionMode::Balanced | crate::schema::ExecutionMode::Verified
                 )
             ))
     {
@@ -3227,10 +3229,8 @@ pub async fn extract(
         // Hold entities that clash on `disjoint_with` (direct or inherited via `subclass_of`).
         let disjoint = find_disjoint_conflicts(&schema_for_run, &run.entities);
         if !disjoint.is_empty() {
-            let by_id: HashMap<&str, &DisjointConflict> = disjoint
-                .iter()
-                .map(|c| (c.entity_id.as_str(), c))
-                .collect();
+            let by_id: HashMap<&str, &DisjointConflict> =
+                disjoint.iter().map(|c| (c.entity_id.as_str(), c)).collect();
             let prev_ents = std::mem::take(&mut run.entities);
             let mut kept = Vec::with_capacity(prev_ents.len());
             for e in &prev_ents {

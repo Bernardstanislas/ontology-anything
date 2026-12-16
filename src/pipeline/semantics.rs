@@ -227,7 +227,8 @@ fn make_stmt(
 
 fn detect_uncertainty(text: &str) -> (UncertaintyModality, f32) {
     let l = text.to_lowercase();
-    if l.contains("might") || l.contains("may ") || l.contains("possibly") || l.contains("suggests") {
+    if l.contains("might") || l.contains("may ") || l.contains("possibly") || l.contains("suggests")
+    {
         (UncertaintyModality::Possible, 0.55)
     } else if l.contains("likely") || l.contains("probably") || l.contains("expected") {
         (UncertaintyModality::Probable, 0.75)
@@ -262,7 +263,10 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
 
     match domain {
         DomainKind::SourceCode => {
-            let fn_re = Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:fn|def|function)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+            let fn_re = Regex::new(
+                r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:fn|def|function)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            )
+            .unwrap();
             let if_re = Regex::new(r"(?m)if\s+(.+?)\s*(?:\{|:)\s*(.+)").unwrap();
             let err_re = Regex::new(r"(?m)(?:return\s+Err|throw|raise)\s*\(([^)]+)\)").unwrap();
             for cap in fn_re.captures_iter(input) {
@@ -325,14 +329,18 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                     } else {
                         SemanticKind::Condition
                     };
-                    let mut st = make_stmt(&mut idx, domain, kind, key, "configured_to", Some(val), t);
+                    let mut st =
+                        make_stmt(&mut idx, domain, kind, key, "configured_to", Some(val), t);
                     st.polarity = pol;
                     statements.push(st);
                 }
             }
         }
         DomainKind::EventLog => {
-            let log_re = Regex::new(r"(?m)^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}Z?)\s+(\w+)\s+(\S+)\s+(.+)$").unwrap();
+            let log_re = Regex::new(
+                r"(?m)^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}Z?)\s+(\w+)\s+(\S+)\s+(.+)$",
+            )
+            .unwrap();
             let trans_re = Regex::new(r"([A-Za-z_]+)\s*->\s*([A-Za-z_]+)").unwrap();
             for cap in log_re.captures_iter(input) {
                 let ts = cap[1].to_string();
@@ -408,7 +416,10 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                         metric.clone(),
                         "time_series_trend",
                         Some(trend.into()),
-                        format!("{metric}: {} ({}) -> {} ({})", first.0, first.1, last.0, last.1),
+                        format!(
+                            "{metric}: {} ({}) -> {} ({})",
+                            first.0, first.1, last.0, last.1
+                        ),
                     );
                     st.temporal = Some(TemporalSpan {
                         valid_from: Some(first.0.clone()),
@@ -641,8 +652,10 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                     );
                     st.attributes.insert("lat".into(), json!(&cap[1]));
                     st.attributes.insert("lon".into(), json!(&cap[2]));
-                    if t.to_lowercase().contains("within") || t.to_lowercase().contains("contains") {
-                        st.attributes.insert("spatial_relation".into(), json!("containment"));
+                    if t.to_lowercase().contains("within") || t.to_lowercase().contains("contains")
+                    {
+                        st.attributes
+                            .insert("spatial_relation".into(), json!("containment"));
                     }
                     statements.push(st);
                 }
@@ -723,7 +736,9 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
             }
         }
         DomainKind::Cad => {
-            let tol_re = Regex::new(r"([A-Za-z0-9_-]+)\s*:\s*([0-9.]+)\s*(mm|cm|in)\s*\+/-\s*([0-9.]+)").unwrap();
+            let tol_re =
+                Regex::new(r"([A-Za-z0-9_-]+)\s*:\s*([0-9.]+)\s*(mm|cm|in)\s*\+/-\s*([0-9.]+)")
+                    .unwrap();
             for cap in tol_re.captures_iter(input) {
                 let mut st = make_stmt(
                     &mut idx,
@@ -753,13 +768,17 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                     cap[0].trim(),
                 );
                 if cap[2].to_lowercase().contains("fire") {
-                    st.attributes.insert("compliance".into(), json!("fire_rating"));
+                    st.attributes
+                        .insert("compliance".into(), json!("fire_rating"));
                 }
                 statements.push(st);
             }
         }
         DomainKind::UiScreen => {
-            let ui_re = Regex::new(r"(?m)on\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*->\s*([A-Za-z0-9_]+)").unwrap();
+            let ui_re = Regex::new(
+                r"(?m)on\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*->\s*([A-Za-z0-9_]+)",
+            )
+            .unwrap();
             for cap in ui_re.captures_iter(input) {
                 let mut st = make_stmt(
                     &mut idx,

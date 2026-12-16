@@ -80,7 +80,12 @@ pub(crate) fn parse_terms(text: &str) -> Result<Vec<Triple>, String> {
     Ok(cx.triples)
 }
 
-fn node(cx: &mut Ctx, el: &Element, base: &str, inherited_lang: Option<&str>) -> Result<Term, String> {
+fn node(
+    cx: &mut Ctx,
+    el: &Element,
+    base: &str,
+    inherited_lang: Option<&str>,
+) -> Result<Term, String> {
     let base = base_of(el, base);
     let lang = lang_of(el, inherited_lang);
     let subject = if let Some(a) = el.attr(RDF, "about") {
@@ -174,11 +179,7 @@ fn property(
                     .collect();
                 if extra.is_empty() {
                     if let Some(dt) = el.attr(RDF, "datatype") {
-                        Term::literal(
-                            el.text.trim().to_string(),
-                            Some(resolve(&base, dt)),
-                            None,
-                        )
+                        Term::literal(el.text.trim().to_string(), Some(resolve(&base, dt)), None)
                     } else {
                         Term::literal(el.text.trim().to_string(), None, lang.map(str::to_string))
                     }
@@ -256,7 +257,11 @@ mod tests {
   </rdf:Description>
 </rdf:RDF>"##;
         let t = parse_terms(x).unwrap();
-        let int_lit = Term::literal("1", Some("http://www.w3.org/2001/XMLSchema#integer".into()), None);
+        let int_lit = Term::literal(
+            "1",
+            Some("http://www.w3.org/2001/XMLSchema#integer".into()),
+            None,
+        );
         let str_lit = Term::plain_literal("1");
         let fr_lit = Term::literal("Sucre", None, Some("fr".into()));
         assert!(t.iter().any(|(_, _, o)| *o == int_lit));
@@ -265,7 +270,11 @@ mod tests {
         assert_ne!(int_lit, str_lit);
 
         let (schema, _) = super::super::turtle::schema_from_triples(t, "RDF/XML").unwrap();
-        let sugar = schema.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        let sugar = schema
+            .entity_types
+            .iter()
+            .find(|e| e.name == "Sugar")
+            .unwrap();
         assert_eq!(sugar.description.as_deref(), Some("Sugar level"));
         assert_eq!(
             sugar.properties["name"].enum_values,

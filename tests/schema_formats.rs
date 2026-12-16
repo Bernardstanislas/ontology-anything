@@ -574,7 +574,10 @@ fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
     });
 
     // Direct schema_from_value + API options for both schema.json and concepts.json.
-    for (label, doc) in [("schema.json", &schema_json), ("concepts.json", &concepts_json)] {
+    for (label, doc) in [
+        ("schema.json", &schema_json),
+        ("concepts.json", &concepts_json),
+    ] {
         let (schema, warnings, _) =
             ontology_engine::schema::load::schema_from_value(doc, false).unwrap();
         assert!(warnings.is_empty(), "{label}: {warnings:?}");
@@ -582,7 +585,10 @@ fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
         assert_eq!(schema.entity_types.len(), 1);
         let sc = &schema.entity_types[0];
         assert_eq!(sc.name, "SharedCustomer");
-        assert_eq!(sc.iri.as_deref(), Some("urn:meta-ontology:shared:SharedCustomer"));
+        assert_eq!(
+            sc.iri.as_deref(),
+            Some("urn:meta-ontology:shared:SharedCustomer")
+        );
         assert_eq!(sc.keys, ["key"]);
         assert_eq!(sc.properties["key"].prop_type, "string");
         assert!(sc.properties["key"].required);
@@ -602,7 +608,10 @@ fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
 
     // CLI `--schema` with both schema.json and concepts.json files.
     let dir = tempfile::tempdir().unwrap();
-    for (fname, doc) in [("schema.json", &schema_json), ("concepts.json", &concepts_json)] {
+    for (fname, doc) in [
+        ("schema.json", &schema_json),
+        ("concepts.json", &concepts_json),
+    ] {
         let f = dir.path().join(fname);
         std::fs::write(&f, serde_json::to_string_pretty(doc).unwrap()).unwrap();
         let (out, _) = extract(&f);
@@ -624,7 +633,10 @@ fn meta_ontology_schema_and_concepts_json_load_via_cli_and_api() {
         "relation_types": [{"name": "R", "source": "Company", "target": "Company", "cardinalty": "many_to_one"}]
     });
     let err = ontology_engine::schema::load::schema_from_value(&typo, false).unwrap_err();
-    assert!(err.contains("enum_value") && err.contains("cardinalty"), "{err}");
+    assert!(
+        err.contains("enum_value") && err.contains("cardinalty"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -721,7 +733,11 @@ fn meta_ontology_relation_types_merge_via_lca_or_widen_with_warning() {
         });
         let parsed = ExtractionOptions::parse(&opts.to_string())
             .unwrap_or_else(|e| panic!("{label} API parse: {e}"));
-        assert!(parsed.schema_warnings.is_empty(), "{label}: {:?}", parsed.schema_warnings);
+        assert!(
+            parsed.schema_warnings.is_empty(),
+            "{label}: {:?}",
+            parsed.schema_warnings
+        );
         let api_schema = parsed.ontology_schema.unwrap();
         api_schema.validate().unwrap();
         assert_eq!(api_schema.relation_types.len(), 1);
@@ -764,9 +780,9 @@ fn meta_ontology_relation_types_merge_via_lca_or_widen_with_warning() {
     assert!(schema.relation_endpoints_match("basedIn", "Staff", "Office"));
     assert!(schema.relation_endpoints_match("basedIn", "Worker", "Office"));
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("basedIn") && w.contains("widened source to '*'") && w.contains("[Staff, Worker]")),
+        warnings.iter().any(|w| w.contains("basedIn")
+            && w.contains("widened source to '*'")
+            && w.contains("[Staff, Worker]")),
         "expected widening warning, got {warnings:?}"
     );
 

@@ -285,13 +285,7 @@ fn check_contract(out: &Value, ctx: &str) {
         Value::Object(m) => !m.is_empty(),
     };
     let has_any_section = [
-        "source",
-        "entities",
-        "records",
-        "concepts",
-        "passages",
-        "glossary",
-        "held",
+        "source", "entities", "records", "concepts", "passages", "glossary", "held",
     ]
     .iter()
     .any(|k| top.get(*k).is_some_and(is_nonempty_val));
@@ -1341,9 +1335,7 @@ fn temporal_test_meta() -> ontology_engine::ir::ExtractionMeta {
 
 #[test]
 fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
-    use ontology_engine::ir::{
-        Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata,
-    };
+    use ontology_engine::ir::{Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata};
     use std::collections::BTreeMap;
 
     // The updated RelationInput fixture accepts integer and string temporal values.
@@ -1402,7 +1394,12 @@ fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
         entities: vec![
             make_person("p1", "Alice", json!(2020), json!("2024-6")),
             make_person("p2", "Bob", json!("2020"), json!("2024/3/5")),
-            make_person("p3", "Cara", json!("2024.3.5"), json!("2024-03-05T14:30:00Z")),
+            make_person(
+                "p3",
+                "Cara",
+                json!("2024.3.5"),
+                json!("2024-03-05T14:30:00Z"),
+            ),
             Entity {
                 lineage: None,
                 id: "company_1".into(),
@@ -1479,9 +1476,7 @@ fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
 
 #[test]
 fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
-    use ontology_engine::ir::{
-        Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata,
-    };
+    use ontology_engine::ir::{Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata};
     use std::collections::BTreeMap;
 
     let make_person = |id: &str, name: &str, vf: Value, vu: Value| {
@@ -1576,10 +1571,22 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
         ("BadCal", json!("2024-02-30"), json!(2020.5)),
     ] {
         let row = row_by_name(name);
-        assert!(row.get("_valid_from").is_none(), "{name} should omit _valid_from: {row}");
-        assert!(row.get("_valid_until").is_none(), "{name} should omit _valid_until: {row}");
-        assert_eq!(row["valid_from"], raw_vf, "{name} should keep raw valid_from");
-        assert_eq!(row["valid_until"], raw_vu, "{name} should keep raw valid_until");
+        assert!(
+            row.get("_valid_from").is_none(),
+            "{name} should omit _valid_from: {row}"
+        );
+        assert!(
+            row.get("_valid_until").is_none(),
+            "{name} should omit _valid_until: {row}"
+        );
+        assert_eq!(
+            row["valid_from"], raw_vf,
+            "{name} should keep raw valid_from"
+        );
+        assert_eq!(
+            row["valid_until"], raw_vu,
+            "{name} should keep raw valid_until"
+        );
     }
 
     let rel_by_concept = |name: &str| {
@@ -1596,8 +1603,14 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
         ("BadEmpty", json!(""), json!("not-a-date")),
     ] {
         let rel = rel_by_concept(name);
-        assert!(rel.get("valid_from").is_none(), "{name} relation should omit valid_from: {rel}");
-        assert!(rel.get("valid_until").is_none(), "{name} relation should omit valid_until: {rel}");
+        assert!(
+            rel.get("valid_from").is_none(),
+            "{name} relation should omit valid_from: {rel}"
+        );
+        assert!(
+            rel.get("valid_until").is_none(),
+            "{name} relation should omit valid_until: {rel}"
+        );
         assert_eq!(
             rel["properties"]["valid_from"], raw_vf,
             "{name} relation should preserve raw properties.valid_from"
@@ -1722,9 +1735,7 @@ fn v0_8_0_tool_schemas_enforce_real_constraints() {
 
 #[test]
 fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
-    use ontology_engine::ir::{
-        Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata,
-    };
+    use ontology_engine::ir::{Entity, OntologyIR, ProposedExtensions, Relation, SourceMetadata};
     use std::collections::BTreeMap;
 
     let make_person = |id: &str, name: &str, vf: Value, vu: Value| {
@@ -1766,8 +1777,18 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
         schema: temporal_test_schema(),
         entities: vec![
             make_person("p1", "Alice", json!("２０２０"), json!("２０２４-０６")),
-            make_person("p2", "Bob", json!("２０２４/３/５"), json!("２０２４－１２－３１")),
-            make_person("p3", "InvalidFw", json!("２０２４-１３"), json!("２０２４-０２-３０")),
+            make_person(
+                "p2",
+                "Bob",
+                json!("２０２４/３/５"),
+                json!("２０２４－１２－３１"),
+            ),
+            make_person(
+                "p3",
+                "InvalidFw",
+                json!("２０２４-１３"),
+                json!("２０２４-０２-３０"),
+            ),
             Entity {
                 lineage: None,
                 id: "company_1".into(),
@@ -1780,8 +1801,18 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
         ],
         relations: vec![
             make_rel("r1", "p1", json!("２０２０"), json!("２０２４-０６")),
-            make_rel("r2", "p2", json!("２０２４/３/５"), json!("２０２４－１２－３１")),
-            make_rel("r3", "p3", json!("２０２４-１３"), json!("２０２４-０２-３０")),
+            make_rel(
+                "r2",
+                "p2",
+                json!("２０２４/３/５"),
+                json!("２０２４－１２－３１"),
+            ),
+            make_rel(
+                "r3",
+                "p3",
+                json!("２０２４-１３"),
+                json!("２０２４-０２-３０"),
+            ),
         ],
         proposed_extensions: ProposedExtensions::default(),
         source: SourceMetadata {
@@ -1917,13 +1948,7 @@ fn trilogy_audit_rules_pattern() {
 
     // 1. Top-level keys consumed by auto-ontology-mcp trilogy.py::ingest_ontology_anything.
     for key in [
-        "source",
-        "entities",
-        "records",
-        "concepts",
-        "passages",
-        "glossary",
-        "held",
+        "source", "entities", "records", "concepts", "passages", "glossary", "held",
     ] {
         assert!(
             out.get(key).is_some(),
@@ -1956,7 +1981,10 @@ fn trilogy_audit_rules_pattern() {
 
     // 4. Round-trip through schema_from_aom_with_warnings preserves the pattern constraint losslessly.
     let (roundtrip, warnings) = schema_from_aom_with_warnings(&out).unwrap();
-    assert!(warnings.is_empty(), "unexpected roundtrip warnings: {warnings:?}");
+    assert!(
+        warnings.is_empty(),
+        "unexpected roundtrip warnings: {warnings:?}"
+    );
     roundtrip.validate().unwrap();
     assert!(
         roundtrip.constraints.iter().any(|c| {
@@ -2019,10 +2047,7 @@ fn source_uri_propagates_and_validates_against_schema() {
         "-f",
         "auto_ontology_mcp",
     ]);
-    assert_eq!(
-        tag_uri["source"]["uri"],
-        "https://example.com/from-tag.csv"
-    );
+    assert_eq!(tag_uri["source"]["uri"], "https://example.com/from-tag.csv");
     check_contract(&tag_uri, "CLI --source-tag uri");
 
     // 4. Without uri or tag, source.uri is omitted.
@@ -2340,7 +2365,10 @@ fn lean_apply_mappings_overlaps_in_export_warns_without_creating_relation_type()
     )
     .unwrap();
     let api_schema = opts.ontology_schema.unwrap();
-    assert!(!api_schema.relation_types.iter().any(|r| r.name == "OVERLAPS"));
+    assert!(!api_schema
+        .relation_types
+        .iter()
+        .any(|r| r.name == "OVERLAPS"));
     assert!(
         opts.schema_warnings
             .iter()

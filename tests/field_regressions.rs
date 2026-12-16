@@ -1853,17 +1853,41 @@ async fn schema_subtype_relation_count_disjoint_and_unique_are_held_with_orphans
                     ent("t2", "Team", "Ops", json!({}), "Ops"),
                 ],
                 vec![
-                    rel("MEMBER_OF", "e1", "t1", "Alice (alice@co.io) is an Employee in Core", json!({})),
+                    rel(
+                        "MEMBER_OF",
+                        "e1",
+                        "t1",
+                        "Alice (alice@co.io) is an Employee in Core",
+                        json!({}),
+                    ),
                     rel("MEMBER_OF", "e1", "t2", "in Core and in Ops", json!({})),
-                    rel("MEMBER_OF", "e2", "t2", "Bob (alice@co.io) is a Contractor in Ops", json!({})),
-                    rel("PARTNERS_WITH", "o1", "t1", "Alice as Organization partners with Core", json!({})),
+                    rel(
+                        "MEMBER_OF",
+                        "e2",
+                        "t2",
+                        "Bob (alice@co.io) is a Contractor in Ops",
+                        json!({}),
+                    ),
+                    rel(
+                        "PARTNERS_WITH",
+                        "o1",
+                        "t1",
+                        "Alice as Organization partners with Core",
+                        json!({}),
+                    ),
                 ],
             )
         },
         None,
     );
 
-    let out = run(&engine, "hr.txt", text.as_bytes(), opts(s, SchemaMode::Strict)).await;
+    let out = run(
+        &engine,
+        "hr.txt",
+        text.as_bytes(),
+        opts(s, SchemaMode::Strict),
+    )
+    .await;
 
     // Kept entities: Employee Alice, Team Core, Team Ops (Contractor Bob held for unique, Org Alice held for disjoint).
     let kept_names: Vec<(String, String)> = entities(&out)
@@ -1875,9 +1899,18 @@ async fn schema_subtype_relation_count_disjoint_and_unique_are_held_with_orphans
             )
         })
         .collect();
-    assert!(kept_names.contains(&("Employee".into(), "Alice".into())), "{kept_names:?}");
-    assert!(!kept_names.iter().any(|(t, _)| t == "Organization"), "{kept_names:?}");
-    assert!(!kept_names.iter().any(|(t, _)| t == "Contractor"), "{kept_names:?}");
+    assert!(
+        kept_names.contains(&("Employee".into(), "Alice".into())),
+        "{kept_names:?}"
+    );
+    assert!(
+        !kept_names.iter().any(|(t, _)| t == "Organization"),
+        "{kept_names:?}"
+    );
+    assert!(
+        !kept_names.iter().any(|(t, _)| t == "Contractor"),
+        "{kept_names:?}"
+    );
 
     // Employee Alice had 2 MEMBER_OF edges; inherited Agent relation_count.max=1 keeps only 1.
     let kept_rels = relations(&out);
@@ -1890,7 +1923,9 @@ async fn schema_subtype_relation_count_disjoint_and_unique_are_held_with_orphans
     let disjoint_ent = tc
         .iter()
         .find(|h| h["kind"] == "entity" && h["type"] == "Organization" && h["name"] == "Alice")
-        .unwrap_or_else(|| panic!("expected disjoint Organization Alice in type_conflict: {tc:#?}"));
+        .unwrap_or_else(|| {
+            panic!("expected disjoint Organization Alice in type_conflict: {tc:#?}")
+        });
     assert_eq!(disjoint_ent["detail"]["disjoint_with"], "Employee");
     assert_eq!(disjoint_ent["detail"]["conflicts_with"], "Alice");
     let orphan_partner = tc
@@ -1919,7 +1954,8 @@ async fn schema_subtype_relation_count_disjoint_and_unique_are_held_with_orphans
     // 3) Excess subtype relation_count.max edge held as schema_violation.
     let sv = held(&out, "schema_violation");
     assert!(
-        sv.iter().any(|h| h["kind"] == "relation" && h["type"] == "MEMBER_OF"),
+        sv.iter()
+            .any(|h| h["kind"] == "relation" && h["type"] == "MEMBER_OF"),
         "expected excess MEMBER_OF in schema_violation: {sv:#?}"
     );
 }

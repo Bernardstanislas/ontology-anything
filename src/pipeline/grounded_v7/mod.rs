@@ -303,6 +303,22 @@ impl ExtractionStrategy for GroundedV7Strategy {
             .map(rename_strategy))
     }
 
+    async fn extract_ir_direct(
+        &self,
+        input: &PreprocessedInput,
+        options: &ExtractionOptions,
+        ctx: &PipelineContext,
+    ) -> Result<Option<OntologyIR>> {
+        Ok(self
+            .v6
+            .extract_ir_direct(input, options, ctx)
+            .await?
+            .map(|mut ir| {
+                ir.meta.extraction_strategy = NAME.to_string();
+                ir
+            }))
+    }
+
     async fn extract(
         &self,
         input: &PreprocessedInput,

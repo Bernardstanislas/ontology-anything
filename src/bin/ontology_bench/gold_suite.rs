@@ -449,7 +449,7 @@ async fn run_doc(
         known_entities: Vec::new(),
         schema_warnings: Vec::new(),
         check_direction: false,
-            ..Default::default()
+        ..Default::default()
     };
     // Built before the memory window, so adding a strategy leaves the allocation counts
     // (and so the virtual-clock latency) of the strategies recorded before it unchanged.
@@ -1727,7 +1727,8 @@ fn verdict(a: &Args) {
         quality_index_vs_v1: q_vs_v1,
         passed: failures.is_empty(),
     };
-    let results_path = PathBuf::from(RESULTS_DIR).join(format!("{}.json", a.strategy));
+    let results_dir = if a.check { OUT_DIR } else { RESULTS_DIR };
+    let results_path = PathBuf::from(results_dir).join(format!("{}.json", a.strategy));
     write_json(&results_path, &results);
     println!(
         "{} cold latency (virtual clock): p50 {:.0} ms p95 {:.0} ms | results: {}",

@@ -403,39 +403,43 @@ impl OntologyEngine {
             let part = parts.into_iter().next().unwrap();
             let diagram = crate::pipeline::diagram::context_for(&ctx, &part.input);
             let ctx = diagram.as_ref().unwrap_or(&ctx);
-            let direct = strategy
-                .extract_json_direct(&part.input, &options, ctx)
-                .await?;
-            // A strategy's own JSON is a property graph; lineage, the verifier and the
-            // output formats need it back as an IR.
-            let ir = match direct {
-                Some(direct_json) => {
-                    match serde_json::from_slice::<crate::ir::OntologyIR>(&direct_json) {
-                        Ok(ir) => {
-                            info!(
-                                strategy = strategy.name(),
-                                format = options.output_format.as_str(),
-                                "direct JSON read back into the IR"
-                            );
-                            Some(ir)
-                        }
-                        Err(e) if options.output_format.is_text() => {
-                            return Err(EngineError::Internal(format!(
-                                "strategy {} returned JSON that is not a property graph, so it cannot be written as {}: {e}",
-                                strategy.name(),
-                                options.output_format.as_str()
-                            )));
-                        }
-                        Err(e) => {
-                            warn!(strategy = strategy.name(), error = %e, "direct JSON is not a property graph; known entities not applied");
-                            return Ok(self.store(
-                                cache_key,
-                                Bytes::from(mark_cut_off_json(direct_json, watch.cut_off())),
-                            ));
+            let ir = match strategy
+                .extract_ir_direct(&part.input, &options, ctx)
+                .await?
+            {
+                Some(ir) => Some(ir),
+                None => match strategy
+                    .extract_json_direct(&part.input, &options, ctx)
+                    .await?
+                {
+                    Some(direct_json) => {
+                        match serde_json::from_slice::<crate::ir::OntologyIR>(&direct_json) {
+                            Ok(ir) => {
+                                info!(
+                                    strategy = strategy.name(),
+                                    format = options.output_format.as_str(),
+                                    "direct JSON read back into the IR"
+                                );
+                                Some(ir)
+                            }
+                            Err(e) if options.output_format.is_text() => {
+                                return Err(EngineError::Internal(format!(
+                                    "strategy {} returned JSON that is not a property graph, so it cannot be written as {}: {e}",
+                                    strategy.name(),
+                                    options.output_format.as_str()
+                                )));
+                            }
+                            Err(e) => {
+                                warn!(strategy = strategy.name(), error = %e, "direct JSON is not a property graph; known entities not applied");
+                                return Ok(self.store(
+                                    cache_key,
+                                    Bytes::from(mark_cut_off_json(direct_json, watch.cut_off())),
+                                ));
+                            }
                         }
                     }
-                }
-                None => None,
+                    None => None,
+                },
             };
             let mut ir = match ir {
                 Some(ir) => ir,
@@ -450,16 +454,31 @@ impl OntologyEngine {
             )
             .await?;
             drop(part);
-            crate::pipeline::lineage::stamp(
-                &mut ir,
-                &content_hash,
-                strategy.name(),
-                watch.take_models(),
-                false,
-            );
+            let lazy_lineage = options.output_format == crate::schema::OutputFormat::PropertyGraph
+                && options.known_entities.is_empty()
+                && verifier.keeps_strategy_verdicts()
+                && options.verification_level.is_none();
+            let stamp = if lazy_lineage {
+                Some(crate::pipeline::lineage::LineageStamp::for_ir(
+                    &ir,
+                    &content_hash,
+                    strategy.name(),
+                    watch.take_models(),
+                    false,
+                ))
+            } else {
+                crate::pipeline::lineage::stamp(
+                    &mut ir,
+                    &content_hash,
+                    strategy.name(),
+                    watch.take_models(),
+                    false,
+                );
+                None
+            };
             mark_cut_off(&mut ir, watch.cut_off());
             post.run(&mut ir).await?;
-            return Ok(self.store(cache_key, finish(ir, &options)));
+            return Ok(self.store(cache_key, finish_with_lineage(ir, &options, stamp.as_ref())));
         }
         let mut archive_failures: Vec<String> = Vec::new();
         let has_prebuilt = parts.iter().any(|p| p.prebuilt.is_some());
@@ -794,7 +813,15 @@ impl Post<'_> {
 /// Steps every strategy's result goes through, then serialization: known entities,
 /// schema.org IRIs for common types and the caller's source tags, applied once here so
 /// they work the same for every strategy.
-fn finish(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
+fn finish(ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
+    finish_with_lineage(ir, options, None)
+}
+
+fn finish_with_lineage(
+    mut ir: crate::ir::OntologyIR,
+    options: &ExtractionOptions,
+    lineage: Option<&crate::pipeline::lineage::LineageStamp>,
+) -> Bytes {
     if !options.known_entities.is_empty() {
         crate::ir::known::apply_known_entities(&mut ir, &options.known_entities);
     }
@@ -818,6 +845,13 @@ fn finish(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
         .filter(|s| !s.is_empty())
     {
         ir.source.uri = Some(uri.to_string());
+    }
+    if let Some(stamp) = lineage {
+        if options.output_format == crate::schema::OutputFormat::PropertyGraph {
+            return Bytes::from(
+                crate::serializer::property_graph::to_vec_consuming_with_lineage(ir, Some(stamp)),
+            );
+        }
     }
     Bytes::from(serialize_ir_bytes_consuming_with(
         ir,

@@ -171,35 +171,99 @@ fn roadmap_evidence_levels_and_policies_exclude_held_from_storage() {
             ],
             vec![
                 // Negated relation
-                mk_rel("r_neg", "WORKS_FOR", "e1", "e2", "Alice does not work for Acme Corp.", true, json!({})),
+                mk_rel(
+                    "r_neg",
+                    "WORKS_FOR",
+                    "e1",
+                    "e2",
+                    "Alice does not work for Acme Corp.",
+                    true,
+                    json!({}),
+                ),
                 // Direction-reversed relation (evidence says Bob works for Acme Corp, but rel has Acme -> Bob? test WORKS_FOR with reversed evidence)
-                mk_rel("r_rev", "WORKS_FOR", "e2", "e3", "Bob works for Acme Corp.", true, json!({})),
+                mk_rel(
+                    "r_rev",
+                    "WORKS_FOR",
+                    "e2",
+                    "e3",
+                    "Bob works for Acme Corp.",
+                    true,
+                    json!({}),
+                ),
                 // Conflicting same-type bidirectional relations
-                mk_rel("r_same1", "MANAGES", "e4", "e5", "Carol manages Dave.", true, json!({})),
-                mk_rel("r_same2", "MANAGES", "e5", "e4", "Dave manages Carol.", true, json!({})),
+                mk_rel(
+                    "r_same1",
+                    "MANAGES",
+                    "e4",
+                    "e5",
+                    "Carol manages Dave.",
+                    true,
+                    json!({}),
+                ),
+                mk_rel(
+                    "r_same2",
+                    "MANAGES",
+                    "e5",
+                    "e4",
+                    "Dave manages Carol.",
+                    true,
+                    json!({}),
+                ),
                 // Unverified citation failure
-                mk_rel("r_fail", "WORKS_FOR", "e3", "e2", "Fabricated quote not in text", false, json!({})),
+                mk_rel(
+                    "r_fail",
+                    "WORKS_FOR",
+                    "e3",
+                    "e2",
+                    "Fabricated quote not in text",
+                    false,
+                    json!({}),
+                ),
                 // Clean valid relation
-                mk_rel("r_ok", "WORKS_FOR", "e3", "e2", "Bob works for Acme Corp.", true, json!({})),
+                mk_rel(
+                    "r_ok",
+                    "WORKS_FOR",
+                    "e3",
+                    "e2",
+                    "Bob works for Acme Corp.",
+                    true,
+                    json!({}),
+                ),
             ],
         )
     };
 
     // L0: unchecked pass-through keeps all 6 relations
     let mut ir_l0 = base_ir();
-    let rep_l0 = apply_verification(&mut ir_l0, Some(&schema), source, VerificationLevel::L0, VerificationPolicy::Hold);
+    let rep_l0 = apply_verification(
+        &mut ir_l0,
+        Some(&schema),
+        source,
+        VerificationLevel::L0,
+        VerificationPolicy::Hold,
+    );
     assert_eq!(ir_l0.relations.len(), 6);
     assert!(rep_l0.findings.is_empty());
 
     // L2 + Hold: removes negation, direction_reversal, same_type_relation, verification_failure
     let mut ir_hold = base_ir();
-    let rep_hold = apply_verification(&mut ir_hold, Some(&schema), source, VerificationLevel::L2, VerificationPolicy::Hold);
+    let rep_hold = apply_verification(
+        &mut ir_hold,
+        Some(&schema),
+        source,
+        VerificationLevel::L2,
+        VerificationPolicy::Hold,
+    );
     let kinds: HashSet<ConflictKind> = rep_hold.findings.iter().map(|f| f.conflict_kind).collect();
     assert!(kinds.contains(&ConflictKind::Negation));
     assert!(kinds.contains(&ConflictKind::DirectionReversal));
     assert!(kinds.contains(&ConflictKind::SameTypeRelation));
     assert!(kinds.contains(&ConflictKind::VerificationFailure));
-    assert_eq!(ir_hold.relations.len(), 1, "only r_ok should remain in storage output");
+    assert_eq!(
+        ir_hold.relations.len(),
+        1,
+        "only r_ok should remain in storage output"
+    );
     assert_eq!(ir_hold.relations[0].id, "r_ok");
     assert_eq!(ir_hold.held.len(), 5);
 
@@ -208,21 +272,37 @@ fn roadmap_evidence_levels_and_policies_exclude_held_from_storage() {
     assert_eq!(pg["relations"].as_array().unwrap().len(), 1);
     let mcp = serialize_ir(&ir_hold, OutputFormat::AutoOntologyMcp);
     assert!(
-        !mcp["records"].to_string().contains("Alice does not work for Acme Corp.")
-            && !mcp["concepts"].to_string().contains("Alice does not work for Acme Corp."),
+        !mcp["records"]
+            .to_string()
+            .contains("Alice does not work for Acme Corp.")
+            && !mcp["concepts"]
+                .to_string()
+                .contains("Alice does not work for Acme Corp."),
         "held negated relation must not mix into emitted MCP records/concepts"
     );
 
     // L2 + Warn: keeps relations and adds warnings
     let mut ir_warn = base_ir();
-    let rep_warn = apply_verification(&mut ir_warn, Some(&schema), source, VerificationLevel::L2, VerificationPolicy::Warn);
+    let rep_warn = apply_verification(
+        &mut ir_warn,
+        Some(&schema),
+        source,
+        VerificationLevel::L2,
+        VerificationPolicy::Warn,
+    );
     assert_eq!(ir_warn.relations.len(), 6);
     assert_eq!(rep_warn.warned, 5);
     assert!(!ir_warn.meta.warnings.is_empty());
 
     // L2 + Reject: removes failing relations and does not even keep them in held
     let mut ir_rej = base_ir();
-    let rep_rej = apply_verification(&mut ir_rej, Some(&schema), source, VerificationLevel::L2, VerificationPolicy::Reject);
+    let rep_rej = apply_verification(
+        &mut ir_rej,
+        Some(&schema),
+        source,
+        VerificationLevel::L2,
+        VerificationPolicy::Reject,
+    );
     assert_eq!(ir_rej.relations.len(), 1);
     assert_eq!(rep_rej.rejected, 5);
     assert!(ir_rej.held.is_empty());
@@ -234,10 +314,27 @@ fn roadmap_evidence_levels_and_policies_exclude_held_from_storage() {
             mk_ent("e3", "Person", "Bob", json!({}), "Bob"),
             mk_ent("e2", "Company", "Acme Corp", json!({}), "Acme Corp"),
         ],
-        vec![mk_rel("r_ok", "WORKS_FOR", "e3", "e2", "Bob works for Acme Corp.", true, json!({}))],
+        vec![mk_rel(
+            "r_ok",
+            "WORKS_FOR",
+            "e3",
+            "e2",
+            "Bob works for Acme Corp.",
+            true,
+            json!({}),
+        )],
     );
-    let rep_l3 = apply_verification(&mut ir_l3, Some(&schema), source, VerificationLevel::L3, VerificationPolicy::Hold);
-    assert!(rep_l3.findings.iter().any(|f| f.conflict_kind == ConflictKind::SingleSourceOnly));
+    let rep_l3 = apply_verification(
+        &mut ir_l3,
+        Some(&schema),
+        source,
+        VerificationLevel::L3,
+        VerificationPolicy::Hold,
+    );
+    assert!(rep_l3
+        .findings
+        .iter()
+        .any(|f| f.conflict_kind == ConflictKind::SingleSourceOnly));
     assert!(ir_l3.relations.is_empty());
 }
 
@@ -257,7 +354,15 @@ fn roadmap_evidence_direction_check_excludes_mirrored_relation_under_hold_policy
             mk_ent("m1", "Medication", "Ticagrelor", json!({}), "Ticagrelor"),
             mk_ent("p1", "Patient", "Elliot Marsh", json!({}), "Elliot Marsh"),
         ],
-        vec![mk_rel("r_bent", "TAKES", "m1", "p1", "Elliot Marsh takes Ticagrelor.", true, json!({}))],
+        vec![mk_rel(
+            "r_bent",
+            "TAKES",
+            "m1",
+            "p1",
+            "Elliot Marsh takes Ticagrelor.",
+            true,
+            json!({}),
+        )],
     );
     // Blind read stated the real direction: Patient -> Medication
     let blind = mk_ir(
@@ -266,7 +371,15 @@ fn roadmap_evidence_direction_check_excludes_mirrored_relation_under_hold_policy
             mk_ent("b1", "Patient", "Elliot Marsh", json!({}), "Elliot Marsh"),
             mk_ent("b2", "Medication", "Ticagrelor", json!({}), "Ticagrelor"),
         ],
-        vec![mk_rel("rb1", "TAKES", "b1", "b2", "Elliot Marsh takes Ticagrelor.", true, json!({}))],
+        vec![mk_rel(
+            "rb1",
+            "TAKES",
+            "b1",
+            "b2",
+            "Elliot Marsh takes Ticagrelor.",
+            true,
+            json!({}),
+        )],
     );
 
     let added = held_reversed_with_policy(&schema, &blind, &mut first, VerificationPolicy::Hold);
@@ -276,7 +389,10 @@ fn roadmap_evidence_direction_check_excludes_mirrored_relation_under_hold_policy
         "mirrored bent relation must be excluded from emitted storage output under Hold policy"
     );
     assert_eq!(first.held.len(), 1);
-    assert_eq!(first.held[0].detail.as_ref().unwrap()["conflict_kind"], "direction_reversal");
+    assert_eq!(
+        first.held[0].detail.as_ref().unwrap()["conflict_kind"],
+        "direction_reversal"
+    );
 }
 
 // ===========================================================================
@@ -285,9 +401,14 @@ fn roadmap_evidence_direction_check_excludes_mirrored_relation_under_hold_policy
 
 #[test]
 fn roadmap_schema_normalization_inverse_multilingual_and_cross_sentence_recovery() {
-    assert_eq!(normalize_schema_label("worksForCompany"), "works for company");
+    assert_eq!(
+        normalize_schema_label("worksForCompany"),
+        "works for company"
+    );
     assert_eq!(normalize_schema_label("출신_학교"), "출신 학교");
-    assert!(contains_multilingual_pronoun("그녀는 서울대학교를 졸업했다."));
+    assert!(contains_multilingual_pronoun(
+        "그녀는 서울대학교를 졸업했다."
+    ));
     assert!(contains_multilingual_pronoun("Er arbeitete für Siemens."));
     assert!(has_negation("He did not work for Acme."));
 
@@ -301,7 +422,8 @@ fn roadmap_schema_normalization_inverse_multilingual_and_cross_sentence_recovery
     }))
     .unwrap();
 
-    let text = "Ada Lovelace founded Analytical Labs. She later worked for Analytical Labs in London.";
+    let text =
+        "Ada Lovelace founded Analytical Labs. She later worked for Analytical Labs in London.";
     let chunk = MultimodalChunk {
         chunk_id: 0,
         modality: Modality::Text,
@@ -312,7 +434,13 @@ fn roadmap_schema_normalization_inverse_multilingual_and_cross_sentence_recovery
     };
     let entities = vec![
         mk_ent("e1", "Person", "Ada Lovelace", json!({}), "Ada Lovelace"),
-        mk_ent("e2", "Organization", "Analytical Labs", json!({}), "Analytical Labs"),
+        mk_ent(
+            "e2",
+            "Organization",
+            "Analytical Labs",
+            json!({}),
+            "Analytical Labs",
+        ),
     ];
     // Simulate a model reply that emitted EMPLOYS in swapped (Person -> Organization) direction
     // with a cross-sentence pronoun quote.
@@ -333,23 +461,31 @@ fn roadmap_schema_normalization_inverse_multilingual_and_cross_sentence_recovery
     let mut relations = Vec::new();
     let mut held = Vec::new();
     let mut next_id = 1;
+    let replies = [(chunk, reply)];
     let added = recover_relations(
         &schema,
         text,
-        &[chunk.clone()],
-        &[(chunk, reply)],
+        std::slice::from_ref(&replies[0].0),
+        &replies,
         &entities,
         &mut relations,
         &mut held,
         &mut next_id,
     );
-    assert!(added >= 2, "expected both swapped EMPLOYS and candidate FOUNDED to be recovered");
     assert!(
-        relations.iter().any(|r| r.relation_type == "EMPLOYS" && r.source_id == "e2" && r.target_id == "e1"),
+        added >= 2,
+        "expected both swapped EMPLOYS and candidate FOUNDED to be recovered"
+    );
+    assert!(
+        relations
+            .iter()
+            .any(|r| r.relation_type == "EMPLOYS" && r.source_id == "e2" && r.target_id == "e1"),
         "swapped EMPLOYS should be aligned to Organization -> Person"
     );
     assert!(
-        relations.iter().any(|r| r.relation_type == "FOUNDED" && r.source_id == "e1" && r.target_id == "e2"),
+        relations
+            .iter()
+            .any(|r| r.relation_type == "FOUNDED" && r.source_id == "e1" && r.target_id == "e2"),
         "missing candidate FOUNDED should be recovered from text"
     );
 }
@@ -392,8 +528,19 @@ fn roadmap_routing_four_modes_and_legacy_comparison() {
     assert_eq!(ver_p.verification_level, VerificationLevel::L4);
 
     let table = build_comparison_table();
-    for expected in ["fast", "economical", "balanced", "verified", "grounded_v14", "grounded_v16", "grounded_v17"] {
-        assert!(table.iter().any(|r| r.name == expected), "missing comparison row {expected}");
+    for expected in [
+        "fast",
+        "economical",
+        "balanced",
+        "verified",
+        "grounded_v14",
+        "grounded_v16",
+        "grounded_v17",
+    ] {
+        assert!(
+            table.iter().any(|r| r.name == expected),
+            "missing comparison row {expected}"
+        );
     }
     let fast = table.iter().find(|r| r.name == "fast").unwrap();
     let v17 = table.iter().find(|r| r.name == "grounded_v17").unwrap();
@@ -410,7 +557,7 @@ fn roadmap_routing_four_modes_and_legacy_comparison() {
 fn roadmap_constraints_distinguishes_observed_patterns_and_allows_refunds() {
     let table = RawTable {
         rel_path: "orders.csv".into(),
-        source_kind: "csv".into(),
+        source_kind: "csv",
         columns: vec!["order_id".into(), "order_date".into(), "amount".into()],
         rows: 5,
         truncated: false,
@@ -444,7 +591,10 @@ fn roadmap_constraints_distinguishes_observed_patterns_and_allows_refunds() {
     let rules = extract_observed_rules(&table, &prof, "Orders", &HashSet::new());
 
     // `amount >= 0` MUST be an unapproved observed_pattern, NOT a confirmed_constraint.
-    let amt_rule = rules.iter().find(|r| r.column == "amount").expect("amount pattern");
+    let amt_rule = rules
+        .iter()
+        .find(|r| r.column == "amount")
+        .expect("amount pattern");
     assert_eq!(amt_rule.status, RuleStatus::ObservedPattern);
     assert!(!amt_rule.approved);
     assert_eq!(amt_rule.sample_size, 5);
@@ -457,7 +607,10 @@ fn roadmap_constraints_distinguishes_observed_patterns_and_allows_refunds() {
     );
 
     // `order_id` regex IS a confirmed constraint on the primary key.
-    let id_rule = rules.iter().find(|r| r.column == "order_id").expect("order_id rule");
+    let id_rule = rules
+        .iter()
+        .find(|r| r.column == "order_id")
+        .expect("order_id rule");
     assert_eq!(id_rule.status, RuleStatus::ConfirmedConstraint);
     assert!(id_rule.approved);
 
@@ -498,7 +651,15 @@ fn roadmap_bundle_reconciles_five_domains_guards_homonyms_and_splits() {
                     "Contract MSA-2026 total 50000 USD through 2026-12-31",
                 ),
             ],
-            relations: vec![mk_rel("cr1", "SIGNED", "c_p1", "c_deal", "Alex Chen signed MSA-2026", true, json!({}))],
+            relations: vec![mk_rel(
+                "cr1",
+                "SIGNED",
+                "c_p1",
+                "c_deal",
+                "Alex Chen signed MSA-2026",
+                true,
+                json!({}),
+            )],
         },
         BundleFile {
             file_name: "transactions.csv".into(),
@@ -559,11 +720,16 @@ fn roadmap_bundle_reconciles_five_domains_guards_homonyms_and_splits() {
         .iter()
         .filter(|e| e.properties.get("name").and_then(|v| v.as_str()) == Some("Alex Chen"))
         .collect();
-    assert_eq!(alexes.len(), 2, "homonyms with distinct employee_id/department must stay separate");
+    assert_eq!(
+        alexes.len(),
+        2,
+        "homonyms with distinct employee_id/department must stay separate"
+    );
     assert!(!rec.homonym_separations.is_empty());
 
     // Cross-file conflicts on MSA-2026: amount, currency (unit), and end_date (period)
-    let conflict_kinds: HashSet<CrossFileConflictKind> = rec.conflicts.iter().map(|c| c.kind).collect();
+    let conflict_kinds: HashSet<CrossFileConflictKind> =
+        rec.conflicts.iter().map(|c| c.kind).collect();
     assert!(conflict_kinds.contains(&CrossFileConflictKind::AmountMismatch));
     assert!(conflict_kinds.contains(&CrossFileConflictKind::UnitMismatch));
     assert!(conflict_kinds.contains(&CrossFileConflictKind::PeriodMismatch));
@@ -596,8 +762,12 @@ fn roadmap_bundle_reconciles_five_domains_guards_homonyms_and_splits() {
         .clone();
     let restored = split_merged_entity(&mut rec, &merged_alex_id).expect("split succeeds");
     assert_eq!(restored.len(), 2);
-    assert!(restored.iter().any(|e| e.pre_merge_members[0].original_id == "c_p1"));
-    assert!(restored.iter().any(|e| e.pre_merge_members[0].original_id == "o_p1"));
+    assert!(restored
+        .iter()
+        .any(|e| e.pre_merge_members[0].original_id == "c_p1"));
+    assert!(restored
+        .iter()
+        .any(|e| e.pre_merge_members[0].original_id == "o_p1"));
 }
 
 // ===========================================================================
@@ -633,13 +803,20 @@ fn roadmap_semantics_all_16_domains_and_event_condition_claim_fact_distinction()
 
     for (kind, sample) in samples {
         let ex = extract_domain_semantics(kind, sample);
-        assert!(!ex.statements.is_empty(), "domain {:?} produced no statements", kind);
+        assert!(
+            !ex.statements.is_empty(),
+            "domain {:?} produced no statements",
+            kind
+        );
         for st in &ex.statements {
             seen_kinds.insert(st.kind);
             if st.epistemic_status == EpistemicStatus::Fact {
                 saw_fact = true;
             }
-            if matches!(st.epistemic_status, EpistemicStatus::Claim | EpistemicStatus::Hypothesis) {
+            if matches!(
+                st.epistemic_status,
+                EpistemicStatus::Claim | EpistemicStatus::Hypothesis
+            ) {
                 saw_claim = true;
             }
             if st.polarity == Polarity::Negated {
@@ -666,7 +843,7 @@ fn roadmap_semantics_all_16_domains_and_event_condition_claim_fact_distinction()
 fn roadmap_inference_deterministic_keys_deps_hierarchies_units_temporal_conditional() {
     let orders = RawTable {
         rel_path: "orders.csv".into(),
-        source_kind: "csv".into(),
+        source_kind: "csv",
         columns: vec![
             "tenant_id".into(),
             "seq_no".into(),
@@ -683,30 +860,111 @@ fn roadmap_inference_deterministic_keys_deps_hierarchies_units_temporal_conditio
         rows: 6,
         truncated: false,
         values: vec![
-            vec![Some("T1".into()), Some("T1".into()), Some("T1".into()), Some("T2".into()), Some("T2".into()), Some("T2".into())],
-            vec![Some("1".into()), Some("2".into()), Some("3".into()), Some("1".into()), Some("2".into()), Some("3".into())],
-            vec![Some("C1".into()), Some("C2".into()), Some("C3".into()), Some("C1".into()), Some("C2".into()), Some("C99".into())],
-            vec![Some("Austin".into()), Some("Dallas".into()), Some("Miami".into()), Some("Toronto".into()), Some("Ottawa".into()), Some("Austin".into())],
-            vec![Some("TX".into()), Some("TX".into()), Some("FL".into()), Some("ON".into()), Some("ON".into()), Some("TX".into())],
-            vec![Some("US".into()), Some("US".into()), Some("US".into()), Some("CA".into()), Some("CA".into()), Some("US".into())],
-            vec![Some("100".into()), Some("200".into()), Some("-50".into()), Some("150".into()), Some("-25".into()), Some("300".into())],
-            vec![Some("2026-01-01".into()), Some("2026-01-05".into()), Some("2026-02-01".into()), Some("2026-02-10".into()), Some("2026-03-01".into()), Some("2026-03-10".into())],
-            vec![Some("2026-01-10".into()), Some("2026-01-20".into()), Some("2026-02-15".into()), Some("2026-02-20".into()), Some("2026-03-15".into()), Some("2026-03-20".into())],
-            vec![Some("paid".into()), Some("paid".into()), Some("refund".into()), Some("paid".into()), Some("refund".into()), Some("paid".into())],
-            vec![Some("USD".into()), Some("USD".into()), Some("USD".into()), Some("CAD".into()), Some("CAD".into()), Some("USD".into())],
+            vec![
+                Some("T1".into()),
+                Some("T1".into()),
+                Some("T1".into()),
+                Some("T2".into()),
+                Some("T2".into()),
+                Some("T2".into()),
+            ],
+            vec![
+                Some("1".into()),
+                Some("2".into()),
+                Some("3".into()),
+                Some("1".into()),
+                Some("2".into()),
+                Some("3".into()),
+            ],
+            vec![
+                Some("C1".into()),
+                Some("C2".into()),
+                Some("C3".into()),
+                Some("C1".into()),
+                Some("C2".into()),
+                Some("C99".into()),
+            ],
+            vec![
+                Some("Austin".into()),
+                Some("Dallas".into()),
+                Some("Miami".into()),
+                Some("Toronto".into()),
+                Some("Ottawa".into()),
+                Some("Austin".into()),
+            ],
+            vec![
+                Some("TX".into()),
+                Some("TX".into()),
+                Some("FL".into()),
+                Some("ON".into()),
+                Some("ON".into()),
+                Some("TX".into()),
+            ],
+            vec![
+                Some("US".into()),
+                Some("US".into()),
+                Some("US".into()),
+                Some("CA".into()),
+                Some("CA".into()),
+                Some("US".into()),
+            ],
+            vec![
+                Some("100".into()),
+                Some("200".into()),
+                Some("-50".into()),
+                Some("150".into()),
+                Some("-25".into()),
+                Some("300".into()),
+            ],
+            vec![
+                Some("2026-01-01".into()),
+                Some("2026-01-05".into()),
+                Some("2026-02-01".into()),
+                Some("2026-02-10".into()),
+                Some("2026-03-01".into()),
+                Some("2026-03-10".into()),
+            ],
+            vec![
+                Some("2026-01-10".into()),
+                Some("2026-01-20".into()),
+                Some("2026-02-15".into()),
+                Some("2026-02-20".into()),
+                Some("2026-03-15".into()),
+                Some("2026-03-20".into()),
+            ],
+            vec![
+                Some("paid".into()),
+                Some("paid".into()),
+                Some("refund".into()),
+                Some("paid".into()),
+                Some("refund".into()),
+                Some("paid".into()),
+            ],
+            vec![
+                Some("USD".into()),
+                Some("USD".into()),
+                Some("USD".into()),
+                Some("CAD".into()),
+                Some("CAD".into()),
+                Some("USD".into()),
+            ],
         ],
         type_hints: vec![None; 11],
         parse: Default::default(),
     };
     let customers = RawTable {
         rel_path: "customers.csv".into(),
-        source_kind: "csv".into(),
+        source_kind: "csv",
         columns: vec!["customer_id".into(), "name".into()],
         rows: 3,
         truncated: false,
         values: vec![
             vec![Some("C1".into()), Some("C2".into()), Some("C3".into())],
-            vec![Some("Acme".into()), Some("Globex".into()), Some("Initech".into())],
+            vec![
+                Some("Acme".into()),
+                Some("Globex".into()),
+                Some("Initech".into()),
+            ],
         ],
         type_hints: vec![None; 2],
         parse: Default::default(),
@@ -716,9 +974,14 @@ fn roadmap_inference_deterministic_keys_deps_hierarchies_units_temporal_conditio
     let profiles: Vec<_> = tables.iter().map(profile_table).collect();
     let rep = infer_structure(&tables, &profiles);
 
-    assert_eq!(rep.ai_calls, 0, "deterministic inference must make 0 AI calls");
+    assert_eq!(
+        rep.ai_calls, 0,
+        "deterministic inference must make 0 AI calls"
+    );
     assert!(
-        rep.composite_keys.iter().any(|k| k.columns == vec!["tenant_id", "seq_no"]),
+        rep.composite_keys
+            .iter()
+            .any(|k| k.columns == vec!["tenant_id", "seq_no"]),
         "composite key (tenant_id, seq_no) should be inferred"
     );
     assert!(
@@ -726,23 +989,36 @@ fn roadmap_inference_deterministic_keys_deps_hierarchies_units_temporal_conditio
         "partial reference orders.customer_id -> customers.customer_id (3/4 = 0.75) should be inferred"
     );
     assert!(
-        rep.functional_dependencies.iter().any(|fd| fd.determinant == "city" && fd.dependent == "state"),
+        rep.functional_dependencies
+            .iter()
+            .any(|fd| fd.determinant == "city" && fd.dependent == "state"),
         "functional dependency city -> state should be inferred"
     );
     assert!(
-        rep.hierarchies.iter().any(|h| h.levels == vec!["city", "state", "country"]),
+        rep.hierarchies
+            .iter()
+            .any(|h| h.levels == vec!["city", "state", "country"]),
         "hierarchy city -> state -> country should be inferred"
     );
     assert!(
-        rep.units.iter().any(|u| u.column == "amount_usd" && u.unit == "USD"),
+        rep.units
+            .iter()
+            .any(|u| u.column == "amount_usd" && u.unit == "USD"),
         "unit USD from amount_usd should be inferred"
     );
     assert!(
-        rep.temporal_rules.iter().any(|tr| tr.earlier_column == "start_date" && tr.later_column == "end_date"),
+        rep.temporal_rules
+            .iter()
+            .any(|tr| tr.earlier_column == "start_date" && tr.later_column == "end_date"),
         "temporal rule start_date <= end_date should be inferred"
     );
     assert!(
-        rep.conditional_rules.iter().any(|cr| cr.condition_column == "status" && cr.condition_value == "refund" && cr.target_column == "amount_usd" && cr.target_predicate == "< 0"),
+        rep.conditional_rules
+            .iter()
+            .any(|cr| cr.condition_column == "status"
+                && cr.condition_value == "refund"
+                && cr.target_column == "amount_usd"
+                && cr.target_predicate == "< 0"),
         "conditional rule IF status == refund THEN amount_usd < 0 should be inferred"
     );
 }
@@ -769,8 +1045,20 @@ fn roadmap_formats_verify_preservation_and_loss_report() {
     let mut ir = mk_ir(
         schema,
         vec![
-            mk_ent("e1", "Person", "Alice", json!({}), "Alice was CEO of Acme from 2024-01-01 to 2025-12-31."),
-            mk_ent("e2", "Company", "Acme", json!({}), "Alice was CEO of Acme from 2024-01-01 to 2025-12-31."),
+            mk_ent(
+                "e1",
+                "Person",
+                "Alice",
+                json!({}),
+                "Alice was CEO of Acme from 2024-01-01 to 2025-12-31.",
+            ),
+            mk_ent(
+                "e2",
+                "Company",
+                "Acme",
+                json!({}),
+                "Alice was CEO of Acme from 2024-01-01 to 2025-12-31.",
+            ),
         ],
         vec![mk_rel(
             "r1",
@@ -797,7 +1085,10 @@ fn roadmap_formats_verify_preservation_and_loss_report() {
     assert!(pg_loss.preserves_temporal);
     assert!(pg_loss.preserves_inheritance);
     assert!(pg_loss.preserves_provenance);
-    assert!(pg_loss.lossless, "PropertyGraph should be lossless: {pg_loss:#?}");
+    assert!(
+        pg_loss.lossless,
+        "PropertyGraph should be lossless: {pg_loss:#?}"
+    );
 
     let (_, jld_loss) = serialize_with_loss_report(&ir, OutputFormat::JsonLd, None);
     assert!(jld_loss.preserves_temporal);
@@ -817,7 +1108,10 @@ fn roadmap_formats_verify_preservation_and_loss_report() {
     let (_, mmd_loss) = serialize_with_loss_report(&ir, OutputFormat::Mermaid, None);
     assert!(!mmd_loss.lossless);
     assert!(mmd_loss.losses.iter().any(|l| l.feature == "inheritance"));
-    assert!(mmd_loss.losses.iter().any(|l| l.feature == "temporal_intervals"));
+    assert!(mmd_loss
+        .losses
+        .iter()
+        .any(|l| l.feature == "temporal_intervals"));
 }
 
 // ===========================================================================
@@ -851,8 +1145,24 @@ impl RelationExtractStage for StubRelationStage {
         _ctx: &PipelineContext,
     ) -> Result<Vec<Relation>> {
         Ok(vec![
-            mk_rel("r1", "WORKS_FOR", "e1", "e2", "Alice works for Acme.", true, json!({})),
-            mk_rel("r2", "WORKS_FOR", "e1", "e2", "Alice does not work for Acme.", true, json!({})),
+            mk_rel(
+                "r1",
+                "WORKS_FOR",
+                "e1",
+                "e2",
+                "Alice works for Acme.",
+                true,
+                json!({}),
+            ),
+            mk_rel(
+                "r2",
+                "WORKS_FOR",
+                "e1",
+                "e2",
+                "Alice does not work for Acme.",
+                true,
+                json!({}),
+            ),
         ])
     }
 }
@@ -911,5 +1221,8 @@ async fn roadmap_strategies_composable_pipeline_and_ten_x_scorecard() {
     assert!(card.ufr_actual_holdout < card.ufr_baseline / 10.0);
     assert!(card.relation_precision_holdout > 0.0);
     assert!(card.metrics.iter().any(|m| m.achieved));
-    assert!(card.metrics.iter().any(|m| !m.achieved), "unmet items must be explicitly distinguished");
+    assert!(
+        card.metrics.iter().any(|m| !m.achieved),
+        "unmet items must be explicitly distinguished"
+    );
 }

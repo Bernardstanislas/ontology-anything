@@ -1082,7 +1082,7 @@ async fn run_sample_bench() {
         known_entities: Vec::new(),
         schema_warnings: Vec::new(),
         check_direction: false,
-            ..Default::default()
+        ..Default::default()
     };
     let inc_pre_cfg = PreprocessingConfig {
         text_chunk_chars: 4000,
@@ -1400,7 +1400,7 @@ async fn run_sample_bench() {
         known_entities: Vec::new(),
         schema_warnings: Vec::new(),
         check_direction: false,
-            ..Default::default()
+        ..Default::default()
     };
     let mut mem_opts_v3 = mem_opts_v2.clone();
     mem_opts_v3.extraction_strategy = "grounded_v3".to_string();

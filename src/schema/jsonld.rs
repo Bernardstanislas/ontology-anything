@@ -220,13 +220,7 @@ impl Reader {
         rest
     }
 
-    fn object(
-        &mut self,
-        v: &Value,
-        ctx: &Ctx,
-        iri_valued: bool,
-        default_dt: Option<&str>,
-    ) -> Term {
+    fn object(&mut self, v: &Value, ctx: &Ctx, iri_valued: bool, default_dt: Option<&str>) -> Term {
         match v {
             Value::String(s) if iri_valued => {
                 Term::Iri(ctx.vocab_iri(s).unwrap_or_else(|| ctx.id_iri(s)))
@@ -364,8 +358,12 @@ mod tests {
             ]
         });
         let triples = parse_terms(&doc).unwrap();
-        assert!(triples.iter().any(|(_, _, o)| *o == Term::literal("Sucre", None, Some("fr".into()))));
-        assert!(triples.iter().any(|(_, _, o)| *o == Term::literal("1", Some(format!("{XSD}integer")), None)));
+        assert!(triples
+            .iter()
+            .any(|(_, _, o)| *o == Term::literal("Sucre", None, Some("fr".into()))));
+        assert!(triples
+            .iter()
+            .any(|(_, _, o)| *o == Term::literal("1", Some(format!("{XSD}integer")), None)));
         assert_ne!(
             Term::literal("1", Some(format!("{XSD}integer")), None),
             Term::plain_literal("1")
@@ -373,7 +371,11 @@ mod tests {
 
         let (schema, w) = super::super::turtle::schema_from_triples(triples, "JSON-LD").unwrap();
         assert!(w.is_empty(), "{w:?}");
-        let sugar = schema.entity_types.iter().find(|e| e.name == "Sugar").unwrap();
+        let sugar = schema
+            .entity_types
+            .iter()
+            .find(|e| e.name == "Sugar")
+            .unwrap();
         assert_eq!(sugar.description.as_deref(), Some("Sugar"));
         assert_eq!(
             sugar.properties["name"].enum_values,

@@ -140,12 +140,9 @@ pub(crate) fn temporal_end_bound(value: &Value) -> Option<String> {
 }
 
 fn has_nonempty_prop(props: &BTreeMap<String, Value>, key: &str) -> bool {
-    props.get(key).is_some_and(|v| {
-        !v.is_null()
-            && v.as_str()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(true)
-    })
+    props
+        .get(key)
+        .is_some_and(|v| !v.is_null() && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true))
 }
 
 /// True when two relations competing for the same cardinality slot have overlapping
@@ -249,9 +246,7 @@ fn normalize_temporal_str(raw: &str) -> Option<String> {
     // 4-digit year: "2020"
     if s.len() == 4 {
         let year = parse_ascii_u32(s)?;
-        return (1000..=9999)
-            .contains(&year)
-            .then(|| format!("{year:04}"));
+        return (1000..=9999).contains(&year).then(|| format!("{year:04}"));
     }
 
     // Year-month: "2024-6", "2024/06", "2024.6"
@@ -278,8 +273,9 @@ fn normalize_temporal_str(raw: &str) -> Option<String> {
     }
     let date = parse_calendar_date(date_part)?;
 
-    let (time_part, tz_norm) = if let Some(stripped) =
-        time_tz.strip_suffix('Z').or_else(|| time_tz.strip_suffix('z'))
+    let (time_part, tz_norm) = if let Some(stripped) = time_tz
+        .strip_suffix('Z')
+        .or_else(|| time_tz.strip_suffix('z'))
     {
         (stripped, Some("Z".to_string()))
     } else if let Some(tz_pos) = time_tz.bytes().position(|b| matches!(b, b'+' | b'-')) {
@@ -301,7 +297,10 @@ fn normalize_temporal_str(raw: &str) -> Option<String> {
         if tz_h > 23 || tz_m > 59 {
             return None;
         }
-        (&time_tz[..tz_pos], Some(format!("{sign}{tz_h:02}:{tz_m:02}")))
+        (
+            &time_tz[..tz_pos],
+            Some(format!("{sign}{tz_h:02}:{tz_m:02}")),
+        )
     } else {
         (time_tz, None)
     };

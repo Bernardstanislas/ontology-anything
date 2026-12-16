@@ -104,7 +104,10 @@ pub struct StructuralInferenceReport {
 }
 
 /// Runs all deterministic structural inferences over `tables` and `profiles` with 0 AI calls.
-pub fn infer_structure(tables: &[RawTable], profiles: &[TableProfile]) -> StructuralInferenceReport {
+pub fn infer_structure(
+    tables: &[RawTable],
+    profiles: &[TableProfile],
+) -> StructuralInferenceReport {
     let mut rep = StructuralInferenceReport::default();
 
     for (ti, t) in tables.iter().enumerate() {
@@ -218,7 +221,11 @@ pub fn infer_structure(tables: &[RawTable], profiles: &[TableProfile]) -> Struct
                         t.columns[b].clone(),
                         t.columns[c].clone(),
                     ];
-                    if !rep.hierarchies.iter().any(|h| h.table == tname && h.levels == chain) {
+                    if !rep
+                        .hierarchies
+                        .iter()
+                        .any(|h| h.table == tname && h.levels == chain)
+                    {
                         rep.hierarchies.push(HierarchyChain {
                             table: tname.clone(),
                             levels: chain,
@@ -380,7 +387,11 @@ pub fn infer_structure(tables: &[RawTable], profiles: &[TableProfile]) -> Struct
                     if !pprof.unique || pprof.keys.len() < 2 {
                         continue;
                     }
-                    let matched = cprof.keys.iter().filter(|k| pprof.keys.contains(*k)).count();
+                    let matched = cprof
+                        .keys
+                        .iter()
+                        .filter(|k| pprof.keys.contains(*k))
+                        .count();
                     let containment = matched as f64 / cprof.keys.len() as f64;
                     let unmatched = cprof.keys.len() - matched;
                     if containment >= 0.75 {

@@ -37,7 +37,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Extract an ontology from a file, folder or URL and print it as JSON
-    Extract(ExtractArgs),
+    Extract(Box<ExtractArgs>),
     /// Run the HTTP (:8080) and gRPC (:50051) server
     Serve,
     /// Check the config, API key, ffmpeg and agent skill
@@ -353,7 +353,7 @@ fn main() -> ExitCode {
         }
         Cmd::Extract(args) => {
             init_logs(if args.verbose { "info" } else { "warn" }, false);
-            rt.block_on(extract(args))
+            rt.block_on(extract(*args))
         }
         Cmd::Doctor { json } => {
             init_logs("warn", false);

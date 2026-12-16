@@ -89,7 +89,7 @@ fn opts(format: OutputFormat) -> ExtractionOptions {
         known_entities: Vec::new(),
         schema_warnings: Vec::new(),
         check_direction: false,
-            ..Default::default()
+        ..Default::default()
     }
 }
 

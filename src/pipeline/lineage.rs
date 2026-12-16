@@ -29,6 +29,43 @@ fn accepted_by(prov: &[Provenance], deterministic: bool, decision: bool) -> &'st
     }
 }
 
+/// Resolved per-part lineage inputs so callers can either stamp an `OntologyIR` in
+/// place or stamp each fact lazily during streaming serialization.
+pub struct LineageStamp {
+    base: FactLineage,
+    deterministic: bool,
+    decision: bool,
+}
+
+impl LineageStamp {
+    pub fn for_ir(
+        ir: &OntologyIR,
+        source_blake3: &str,
+        strategy: &str,
+        used: (Vec<String>, bool),
+        deterministic: bool,
+    ) -> Self {
+        let (mut models, decision) = used;
+        if deterministic {
+            models = vec![crate::pipeline::deterministic::DETERMINISTIC_MODEL.to_string()];
+        } else if models.is_empty() && !ir.meta.model_used.is_empty() {
+            models = vec![ir.meta.model_used.clone()];
+        }
+        let deterministic = deterministic || ir.meta.route.as_deref() == Some("deterministic");
+        Self {
+            base: base(source_blake3, strategy, models),
+            deterministic,
+            decision,
+        }
+    }
+
+    pub fn build(&self, prov: &[Provenance]) -> FactLineage {
+        let mut l = self.base.clone();
+        l.accepted_by = accepted_by(prov, self.deterministic, self.decision).into();
+        l
+    }
+}
+
 /// Sets `lineage` on every fact of one part that has none. `used` holds the models that
 /// answered while the part was extracted and whether a decision model was among them;
 /// `deterministic` is true for parts read without a model (tables, code, calendars).
@@ -39,26 +76,15 @@ pub fn stamp(
     used: (Vec<String>, bool),
     deterministic: bool,
 ) {
-    let (mut models, decision) = used;
-    if deterministic {
-        models = vec![crate::pipeline::deterministic::DETERMINISTIC_MODEL.to_string()];
-    } else if models.is_empty() && !ir.meta.model_used.is_empty() {
-        models = vec![ir.meta.model_used.clone()];
-    }
-    let deterministic = deterministic || ir.meta.route.as_deref() == Some("deterministic");
-    let b = base(source_blake3, strategy, models);
+    let s = LineageStamp::for_ir(ir, source_blake3, strategy, used, deterministic);
     for e in &mut ir.entities {
         if e.lineage.is_none() {
-            let mut l = b.clone();
-            l.accepted_by = accepted_by(&e.provenance, deterministic, decision).into();
-            e.lineage = Some(l);
+            e.lineage = Some(s.build(&e.provenance));
         }
     }
     for r in &mut ir.relations {
         if r.lineage.is_none() {
-            let mut l = b.clone();
-            l.accepted_by = accepted_by(&r.provenance, deterministic, decision).into();
-            r.lineage = Some(l);
+            r.lineage = Some(s.build(&r.provenance));
         }
     }
 }
