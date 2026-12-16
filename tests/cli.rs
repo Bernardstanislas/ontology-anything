@@ -1172,3 +1172,52 @@ fn source_uri_flag_and_url_input_populate_source_uri() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn on_conflict_and_create_missing_refs_cli_flags_populate_aom_records() {
+    let doc = json(&run(&[
+        "extract",
+        "examples/team.csv",
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+        "--on-conflict",
+        "flag",
+        "--create-missing-refs",
+        "false",
+    ]));
+    let records = doc["records"].as_array().expect("records array");
+    assert!(!records.is_empty(), "expected non-empty records batches");
+    for batch in records {
+        assert_eq!(batch["on_conflict"], "flag");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+
+    // `--no-create-missing-refs` shorthand and `--merge` folder path also forward both options.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("examples/team.csv", dir.path().join("team.csv")).unwrap();
+    let merged = json(&run(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--merge",
+        "--offline",
+        "--schema",
+        "examples/team.schema.yaml",
+        "-f",
+        "auto_ontology_mcp",
+        "--on-conflict",
+        "skip",
+        "--no-create-missing-refs",
+    ]));
+    let merged_records = merged["records"].as_array().expect("merged records array");
+    assert!(
+        !merged_records.is_empty(),
+        "expected non-empty merged records batches"
+    );
+    for batch in merged_records {
+        assert_eq!(batch["on_conflict"], "skip");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+}

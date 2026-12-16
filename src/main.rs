@@ -17,8 +17,8 @@ use ontology_engine::config::EngineConfig;
 use ontology_engine::pipeline::plugin::{looks_like_path, PluginStrategyConfig};
 use ontology_engine::provider::offline::OfflineProvider;
 use ontology_engine::schema::{
-    ExecutionMode, ExtractionOptions, OutputFormat, ProviderOptions, SchemaMode, VerificationLevel,
-    VerificationPolicy,
+    AomOnConflict, ExecutionMode, ExtractionOptions, OutputFormat, ProviderOptions, SchemaMode,
+    VerificationLevel, VerificationPolicy,
 };
 
 #[derive(Parser)]
@@ -192,6 +192,15 @@ struct ExtractArgs {
     /// Source URI or URL (used by auto_ontology_mcp for revision deduplication)
     #[arg(long, value_name = "URI")]
     source_uri: Option<String>,
+    /// Conflict policy for auto_ontology_mcp `records[]` batches (`update`, `skip`, `error`, `flag`)
+    #[arg(long, value_enum, ignore_case = true)]
+    on_conflict: Option<CliOnConflict>,
+    /// Whether auto_ontology_mcp `records[]` batches auto-create missing referenced rows (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    create_missing_refs: Option<bool>,
+    /// Shorthand for `--create-missing-refs false`
+    #[arg(long, conflicts_with = "create_missing_refs")]
+    no_create_missing_refs: bool,
     /// Pin the benchmark models and tuned regimes for reproducible runs (ignores --model)
     #[arg(long)]
     pin_models: bool,
@@ -313,6 +322,25 @@ impl CliVerificationPolicy {
             CliVerificationPolicy::Warn => VerificationPolicy::Warn,
             CliVerificationPolicy::Hold => VerificationPolicy::Hold,
             CliVerificationPolicy::Reject => VerificationPolicy::Reject,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliOnConflict {
+    Update,
+    Skip,
+    Error,
+    Flag,
+}
+
+impl CliOnConflict {
+    fn into_policy(self) -> AomOnConflict {
+        match self {
+            CliOnConflict::Update => AomOnConflict::Update,
+            CliOnConflict::Skip => AomOnConflict::Skip,
+            CliOnConflict::Error => AomOnConflict::Error,
+            CliOnConflict::Flag => AomOnConflict::Flag,
         }
     }
 }
@@ -512,6 +540,12 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         source_title: args.title.clone(),
         source_author: args.author.clone(),
         source_uri: args.source_uri.clone(),
+        on_conflict: args.on_conflict.map(CliOnConflict::into_policy),
+        create_missing_refs: if args.no_create_missing_refs {
+            Some(false)
+        } else {
+            args.create_missing_refs
+        },
         pin_models: args.pin_models,
         known_entities: args
             .known_entities
@@ -922,6 +956,10 @@ async fn extract_dir_merged(
 ) -> AnyResult<ExitCode> {
     let target_format = options.output_format;
     let base_iri = options.base_iri.clone();
+    let aom_options = ontology_engine::serializer::auto_ontology_mcp::AomSerializeOptions {
+        on_conflict: options.on_conflict.unwrap_or_default(),
+        create_missing_refs: options.create_missing_refs.unwrap_or(true),
+    };
     let known_entities = options.known_entities.clone();
     let source_tags = options.source_tags.clone();
     let source_uri = options.source_uri.clone();
@@ -1061,10 +1099,11 @@ async fn extract_dir_merged(
         merged.source.uri = Some(uri.to_string());
     }
 
-    let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with(
+    let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with_options(
         merged,
         target_format,
         base_iri.as_deref(),
+        aom_options,
     );
     let json: serde_json::Value = serde_json::from_slice(&bytes)?;
     write_json(args, &json)?;

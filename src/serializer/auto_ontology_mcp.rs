@@ -683,7 +683,27 @@ fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
         .collect()
 }
 
+/// Batch-level options for `auto_ontology_mcp` `records[]` (`add_records`) serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AomSerializeOptions {
+    pub on_conflict: crate::schema::AomOnConflict,
+    pub create_missing_refs: bool,
+}
+
+impl Default for AomSerializeOptions {
+    fn default() -> Self {
+        Self {
+            on_conflict: crate::schema::AomOnConflict::Update,
+            create_missing_refs: true,
+        }
+    }
+}
+
 pub fn serialize(ir: &OntologyIR) -> Value {
+    serialize_with_options(ir, AomSerializeOptions::default())
+}
+
+pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Value {
     // Every type that has records needs a `define_entity`, and every record key a
     // column (see [`store_names`]).
     let mut seen_props: BTreeMap<&str, BTreeMap<&str, Vec<&Value>>> = BTreeMap::new();
@@ -954,8 +974,8 @@ pub fn serialize(ir: &OntologyIR) -> Value {
         .map(|(entity_name, rows)| {
             json!({
                 "entity": entity_name,
-                "on_conflict": "update",
-                "create_missing_refs": true,
+                "on_conflict": opts.on_conflict.as_str(),
+                "create_missing_refs": opts.create_missing_refs,
                 "records": rows
             })
         })
@@ -1236,7 +1256,7 @@ pub fn serialize(ir: &OntologyIR) -> Value {
                 obj.remove("uri");
             }
         }
-        if !passages.is_empty() {
+        if !obj.is_empty() {
             let has_title = obj
                 .get("title")
                 .and_then(Value::as_str)
