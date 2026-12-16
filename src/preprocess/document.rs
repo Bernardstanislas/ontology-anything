@@ -152,7 +152,7 @@ pub fn preprocess_document(
         warn!(format = ext, "{w}");
     }
 
-    // XLSX / ODS: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
+    // XLSX / XLS / ODS: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
     let mut texts: Vec<(Option<String>, TextPart)> = Vec::new();
     let mut images: Vec<(DocLocator, String, Vec<u8>)> = Vec::new();
     let mut pending_table: Vec<(String, DocLocator)> = Vec::new();
@@ -167,7 +167,10 @@ pub fn preprocess_document(
         pending.clear();
     };
 
-    let is_sheet_format = matches!(format, oa_convert::Format::Xlsx | oa_convert::Format::Ods);
+    let is_sheet_format = matches!(
+        format,
+        oa_convert::Format::Xlsx | oa_convert::Format::Xls | oa_convert::Format::Ods
+    );
     for seg in doc.segments {
         let loc = to_doc(&seg.locator);
         match seg.content {

@@ -1,4 +1,5 @@
-//! Tiny documents built in memory, so no binary fixtures are committed.
+//! Tiny documents built in memory, so binary fixtures stay rare (the only committed
+//! ones are two real Word 97 files in `legacy/`, made once with macOS `textutil`).
 //! Shared with the engine tests through `#[path]`.
 #![allow(dead_code)]
 
@@ -1004,4 +1005,624 @@ pub fn tar_gz_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(&raw).unwrap();
     enc.finish().unwrap()
+}
+
+// ---------------------------------------------------------------------------------
+// Legacy (97-2003) Office binaries: Word .doc, Excel .xls, PowerPoint .ppt, Outlook .msg
+// ---------------------------------------------------------------------------------
+
+/// Options for [`doc`].
+#[derive(Clone, Copy, Default)]
+pub struct DocOpts {
+    /// Stores the first paragraph as a "compressed" Windows-1252 piece and the rest
+    /// as UTF-16, so readers handle both piece kinds in one file.
+    pub compressed: bool,
+    /// Sets `fEncrypted` in the FIB.
+    pub encrypted: bool,
+}
+
+/// A Word 97 `.doc`: a FIB, a `1Table` stream with a piece table, and `paras` then
+/// `table` (cells closed by `\x07`, rows by a second `\x07`) as text. No paragraph
+/// properties are written, so table rows are found from the cell marks alone. Text
+/// may hold field codes (`\x13code\x14result\x15`).
+pub fn doc(paras: &[&str], table: &[&[&str]], opts: DocOpts) -> Vec<u8> {
+    let mut text = String::new();
+    for p in paras {
+        text.push_str(p);
+        text.push('\r');
+    }
+    for row in table {
+        for c in *row {
+            text.push_str(c);
+            text.push('\x07');
+        }
+        text.push('\x07');
+    }
+    text.push('\r');
+    let chars: Vec<char> = text.chars().collect();
+    let split = if opts.compressed {
+        chars.iter().position(|&c| c == '\r').map_or(0, |i| i + 1)
+    } else {
+        0
+    };
+    let mut wd = vec![0u8; 1024];
+    // FibBase.
+    wd[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+    wd[2..4].copy_from_slice(&0x00C1u16.to_le_bytes());
+    let flags: u16 = 0x0200 | if opts.encrypted { 0x0100 } else { 0 };
+    wd[0x0A..0x0C].copy_from_slice(&flags.to_le_bytes());
+    // csw = 14, cslw = 22, cbRgFcLcb = 93.
+    let mut at = 32;
+    wd[at..at + 2].copy_from_slice(&14u16.to_le_bytes());
+    at += 2 + 28;
+    wd[at..at + 2].copy_from_slice(&22u16.to_le_bytes());
+    let rglw = at + 2;
+    let ccp = chars.iter().map(|c| c.len_utf16()).sum::<usize>() as u32;
+    wd[rglw + 12..rglw + 16].copy_from_slice(&ccp.to_le_bytes());
+    at = rglw + 88;
+    wd[at..at + 2].copy_from_slice(&93u16.to_le_bytes());
+    let rg = at + 2;
+
+    // Text pieces.
+    let mut pieces: Vec<(u32, u32, u32)> = Vec::new(); // (cp, cp_end, fc raw)
+    let mut cp = 0u32;
+    if split > 0 {
+        let fc = wd.len() as u32;
+        for &c in &chars[..split] {
+            let b = match c {
+                '\u{201c}' => 0x93,
+                '\u{201d}' => 0x94,
+                '\u{2013}' => 0x96,
+                c if (c as u32) < 0x100 => c as u8,
+                c => panic!("{c:?} does not fit a compressed piece"),
+            };
+            wd.push(b);
+        }
+        pieces.push((0, split as u32, (fc * 2) | 0x4000_0000));
+        cp = split as u32;
+    }
+    let fc = wd.len() as u32;
+    let rest: String = chars[split..].iter().collect();
+    let units: Vec<u16> = rest.encode_utf16().collect();
+    for u in &units {
+        wd.extend_from_slice(&u.to_le_bytes());
+    }
+    pieces.push((cp, cp + units.len() as u32, fc));
+
+    let mut plc = Vec::new();
+    for (cp, _, _) in &pieces {
+        plc.extend_from_slice(&cp.to_le_bytes());
+    }
+    plc.extend_from_slice(&pieces.last().unwrap().1.to_le_bytes());
+    for (_, _, fc) in &pieces {
+        plc.extend_from_slice(&0u16.to_le_bytes());
+        plc.extend_from_slice(&fc.to_le_bytes());
+        plc.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let mut table_stream = vec![0x02];
+    table_stream.extend_from_slice(&(plc.len() as u32).to_le_bytes());
+    table_stream.extend_from_slice(&plc);
+    // fcClx = 0, lcbClx = whole table stream (pair 33).
+    let clx = rg + 33 * 8;
+    wd[clx..clx + 4].copy_from_slice(&0u32.to_le_bytes());
+    wd[clx + 4..clx + 8].copy_from_slice(&(table_stream.len() as u32).to_le_bytes());
+    cfb(&[("WordDocument", wd), ("1Table", table_stream)])
+}
+
+/// One BIFF record.
+pub fn biff(ty: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = ty.to_le_bytes().to_vec();
+    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn biff_cell_head(rw: u16, col: u16, xf: u16) -> Vec<u8> {
+    [rw, col, xf].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// BIFF8 `XLUnicodeString` with a 2-byte count (UTF-16 when any char is past Latin-1).
+fn biff8_str(s: &str, count_bytes: usize) -> Vec<u8> {
+    let wide = s.chars().any(|c| c as u32 > 0xFF);
+    let n = if wide {
+        s.encode_utf16().count()
+    } else {
+        s.chars().count()
+    };
+    let mut out = if count_bytes == 1 {
+        vec![n as u8]
+    } else {
+        (n as u16).to_le_bytes().to_vec()
+    };
+    out.push(wide as u8);
+    if wide {
+        out.extend(utf16(s));
+    } else {
+        out.extend(s.chars().map(|c| c as u8));
+    }
+    out
+}
+
+pub fn xls_labelsst(rw: u16, col: u16, xf: u16, isst: u32) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, xf);
+    d.extend_from_slice(&isst.to_le_bytes());
+    biff(0x00FD, &d)
+}
+
+/// LABEL: a BIFF8 string, or (with `raw`) BIFF5 code page bytes.
+pub fn xls_label(rw: u16, col: u16, s: &str, raw: Option<&[u8]>) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, 0);
+    match raw {
+        Some(b) => {
+            d.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            d.extend_from_slice(b);
+        }
+        None => d.extend(biff8_str(s, 2)),
+    }
+    biff(0x0204, &d)
+}
+
+pub fn xls_number(rw: u16, col: u16, xf: u16, v: f64) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, xf);
+    d.extend_from_slice(&v.to_le_bytes());
+    biff(0x0203, &d)
+}
+
+pub fn xls_rk(rw: u16, col: u16, xf: u16, rk: u32) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, xf);
+    d.extend_from_slice(&rk.to_le_bytes());
+    biff(0x027E, &d)
+}
+
+pub fn xls_mulrk(rw: u16, first: u16, cells: &[(u16, u32)]) -> Vec<u8> {
+    let mut d = [rw, first]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    for (xf, rk) in cells {
+        d.extend_from_slice(&xf.to_le_bytes());
+        d.extend_from_slice(&rk.to_le_bytes());
+    }
+    d.extend_from_slice(&(first + cells.len() as u16 - 1).to_le_bytes());
+    biff(0x00BD, &d)
+}
+
+pub fn xls_boolerr(rw: u16, col: u16, v: u8, is_error: bool) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, 0);
+    d.push(v);
+    d.push(is_error as u8);
+    biff(0x0205, &d)
+}
+
+/// FORMULA with a cached number, or (with `text`) a cached string in a STRING record.
+pub fn xls_formula(rw: u16, col: u16, xf: u16, v: f64, text: Option<&str>) -> Vec<u8> {
+    let mut d = biff_cell_head(rw, col, xf);
+    match text {
+        Some(_) => d.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xFF, 0xFF]),
+        None => d.extend_from_slice(&v.to_le_bytes()),
+    }
+    d.extend_from_slice(&[0u8; 6]); // grbit, chn
+    d.extend_from_slice(&3u16.to_le_bytes()); // formula: ptgInt 1
+    d.extend_from_slice(&[0x1E, 1, 0]);
+    let mut out = biff(0x0006, &d);
+    if let Some(t) = text {
+        out.extend(biff(0x0207, &biff8_str(t, 2)));
+    }
+    out
+}
+
+/// A BIFF8 or BIFF5 workbook, built record by record.
+#[derive(Default)]
+pub struct XlsBook {
+    /// Writes Excel 5/95 (BIFF5) records in a `Book` stream instead of BIFF8 `Workbook`.
+    pub biff5: bool,
+    pub codepage: Option<u16>,
+    pub date1904: bool,
+    pub filepass: bool,
+    /// Shared strings; empty writes no SST.
+    pub sst: Vec<String>,
+    /// Largest SST or CONTINUE payload, so strings split across CONTINUE records.
+    pub sst_limit: usize,
+    /// Custom number formats `(id, code)`.
+    pub formats: Vec<(u16, String)>,
+    /// Number format of each XF (cell style), by index.
+    pub xf_fmts: Vec<u16>,
+    /// `(name, raw BIFF5 name bytes, cell records)`.
+    pub sheets: Vec<(String, Option<Vec<u8>>, Vec<u8>)>,
+    /// Indexes of `sheets` written as chart sheets (BOUNDSHEET type 2).
+    pub chart_sheets: Vec<usize>,
+}
+
+/// SST and CONTINUE records, splitting payloads at `limit` bytes the way Excel does:
+/// a string's characters may break across records (the next one restarts with a
+/// flags byte), its count and flags never do.
+fn sst_records(strings: &[String], limit: usize) -> Vec<u8> {
+    let mut chunks: Vec<Vec<u8>> = vec![Vec::new()];
+    let n = strings.len() as u32;
+    chunks[0].extend_from_slice(&n.to_le_bytes());
+    chunks[0].extend_from_slice(&n.to_le_bytes());
+    for s in strings {
+        let wide = s.chars().any(|c| c as u32 > 0xFF);
+        let units: Vec<u16> = s.encode_utf16().collect();
+        if chunks.last().unwrap().len() + 3 > limit {
+            chunks.push(Vec::new());
+        }
+        let c = chunks.last_mut().unwrap();
+        c.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        c.push(wide as u8);
+        let w = if wide { 2 } else { 1 };
+        for u in units {
+            if chunks.last().unwrap().len() + w > limit {
+                chunks.push(vec![wide as u8]);
+            }
+            let c = chunks.last_mut().unwrap();
+            if wide {
+                c.extend_from_slice(&u.to_le_bytes());
+            } else {
+                c.push(u as u8);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        out.extend(biff(if i == 0 { 0x00FC } else { 0x003C }, c));
+    }
+    out
+}
+
+pub fn xls_book(b: &XlsBook) -> Vec<u8> {
+    let vers: u16 = if b.biff5 { 0x0500 } else { 0x0600 };
+    let bof = |dt: u16| {
+        let mut d = vers.to_le_bytes().to_vec();
+        d.extend_from_slice(&dt.to_le_bytes());
+        d.extend_from_slice(&[0u8; 12]);
+        biff(0x0809, &d)
+    };
+    let mut head = bof(0x0005);
+    if b.filepass {
+        head.extend(biff(0x002F, &[1, 0, 1, 0, 1, 0]));
+    }
+    if let Some(cp) = b.codepage {
+        head.extend(biff(0x0042, &cp.to_le_bytes()));
+    }
+    if b.date1904 {
+        head.extend(biff(0x0022, &1u16.to_le_bytes()));
+    }
+    for (id, code) in &b.formats {
+        let mut d = id.to_le_bytes().to_vec();
+        if b.biff5 {
+            d.push(code.len() as u8);
+            d.extend_from_slice(code.as_bytes());
+        } else {
+            d.extend(biff8_str(code, 2));
+        }
+        head.extend(biff(0x041E, &d));
+    }
+    for ifmt in &b.xf_fmts {
+        let mut d = vec![0u8; 20];
+        d[2..4].copy_from_slice(&ifmt.to_le_bytes());
+        head.extend(biff(0x00E0, &d));
+    }
+    let names: Vec<Vec<u8>> = b
+        .sheets
+        .iter()
+        .map(|(name, raw, _)| match raw {
+            Some(r) => {
+                let mut v = vec![r.len() as u8];
+                v.extend_from_slice(r);
+                v
+            }
+            None if b.biff5 => {
+                let mut v = vec![name.len() as u8];
+                v.extend_from_slice(name.as_bytes());
+                v
+            }
+            None => biff8_str(name, 1),
+        })
+        .collect();
+    let mut tail = Vec::new();
+    if !b.sst.is_empty() {
+        tail.extend(sst_records(&b.sst, b.sst_limit.max(16)));
+    }
+    tail.extend(biff(0x000A, &[]));
+    let bs_len: usize = names.iter().map(|n| 4 + 6 + n.len()).sum();
+    let mut pos = head.len() + bs_len + tail.len();
+    let mut globals = head;
+    let mut subs = Vec::new();
+    for (i, ((_, _, cells), name)) in b.sheets.iter().zip(&names).enumerate() {
+        let chart = b.chart_sheets.contains(&i);
+        let mut d = (pos as u32).to_le_bytes().to_vec();
+        d.extend_from_slice(&[0, if chart { 2 } else { 0 }]);
+        d.extend_from_slice(name);
+        globals.extend(biff(0x0085, &d));
+        let mut sub = bof(if chart { 0x0020 } else { 0x0010 });
+        sub.extend_from_slice(cells);
+        sub.extend(biff(0x000A, &[]));
+        pos += sub.len();
+        subs.extend(sub);
+    }
+    globals.extend(tail);
+    globals.extend(subs);
+    cfb(&[(if b.biff5 { "Book" } else { "Workbook" }, globals)])
+}
+
+/// A BIFF8 workbook of plain sheets: numbers as NUMBER cells, other text through the SST.
+pub fn xls(sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
+    let mut book = XlsBook {
+        codepage: Some(1200),
+        xf_fmts: vec![0],
+        sst_limit: 8224,
+        ..XlsBook::default()
+    };
+    for (name, rows) in sheets {
+        let mut cells = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                if v.is_empty() {
+                    continue;
+                }
+                if let Ok(n) = v.parse::<f64>() {
+                    cells.extend(xls_number(r as u16, c as u16, 0, n));
+                } else {
+                    let i = match book.sst.iter().position(|s| s == v) {
+                        Some(i) => i,
+                        None => {
+                            book.sst.push(v.to_string());
+                            book.sst.len() - 1
+                        }
+                    };
+                    cells.extend(xls_labelsst(r as u16, c as u16, 0, i as u32));
+                }
+            }
+        }
+        book.sheets.push((name.to_string(), None, cells));
+    }
+    xls_book(&book)
+}
+
+fn ppt_rec(container: bool, instance: u16, ty: u16, body: &[u8]) -> Vec<u8> {
+    let vi: u16 = (instance << 4) | if container { 0xF } else { 0 };
+    let mut out = vi.to_le_bytes().to_vec();
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// TextHeaderAtom plus a TextCharsAtom (UTF-16) or TextBytesAtom (Latin-1); lines in
+/// `text` are joined with `\r` as PowerPoint stores paragraphs.
+fn ppt_text(kind: u32, text: &str, bytes: bool) -> Vec<u8> {
+    let mut out = ppt_rec(false, 0, 0x0F9F, &kind.to_le_bytes());
+    let t = text.replace('\n', "\r");
+    if bytes {
+        out.extend(ppt_rec(
+            false,
+            0,
+            0x0FA8,
+            &t.chars().map(|c| c as u8).collect::<Vec<_>>(),
+        ));
+    } else {
+        out.extend(ppt_rec(false, 0, 0x0FA0, &utf16(&t)));
+    }
+    out
+}
+
+/// A drawing holding one text box: PPDrawing > DgContainer > SpContainer > ClientTextbox.
+fn ppt_drawing(text: Option<&str>) -> Vec<u8> {
+    let tb = text
+        .map(|t| ppt_rec(true, 0, 0xF00D, &ppt_text(4, t, false)))
+        .unwrap_or_default();
+    let sp = ppt_rec(true, 0, 0xF004, &tb);
+    let dg = ppt_rec(true, 0, 0xF002, &sp);
+    ppt_rec(true, 0, 0x040C, &dg)
+}
+
+/// Options for [`ppt`].
+#[derive(Clone, Copy, Default)]
+pub struct PptOpts {
+    /// Marks the file encrypted (header token and a CryptSession10Container).
+    pub encrypted: bool,
+    /// Stores slide text as TextBytesAtom (Latin-1) instead of TextCharsAtom.
+    pub bytes_atoms: bool,
+    /// Leaves out `Current User`, so readers fall back to scanning records.
+    pub no_current_user: bool,
+}
+
+/// A PowerPoint 97 `.ppt`. Each slide is `(placeholder texts, text box, notes)`;
+/// placeholder text goes in the SlideListWithText, the text box in the slide's own
+/// drawing, notes in a NotesContainer. Slide containers are written in reverse order,
+/// so only the persist directory puts them right.
+pub fn ppt(slides: &[(&[&str], Option<&str>, Option<&str>)], opts: PptOpts) -> Vec<u8> {
+    let n = slides.len() as u32;
+    // Persist ids: 1 document, 2..=n+1 slides, then one per notes page.
+    let slide_id = |i: u32| 256 + i;
+    let notes_id = |i: u32| 512 + i;
+    let mut notes_persist: Vec<Option<u32>> = Vec::new();
+    let mut next = n + 2;
+    for s in slides {
+        notes_persist.push(s.2.map(|_| {
+            next += 1;
+            next - 1
+        }));
+    }
+    let persist_atom = |pid: u32, sid: u32| {
+        let mut b = pid.to_le_bytes().to_vec();
+        b.extend_from_slice(&[0u8; 8]);
+        b.extend_from_slice(&sid.to_le_bytes());
+        b.extend_from_slice(&[0u8; 4]);
+        ppt_rec(false, 0, 0x03F3, &b)
+    };
+    let mut list = Vec::new();
+    for (i, (texts, _, _)) in slides.iter().enumerate() {
+        list.extend(persist_atom(i as u32 + 2, slide_id(i as u32)));
+        for (k, t) in texts.iter().enumerate() {
+            list.extend(ppt_text(if k == 0 { 0 } else { 1 }, t, opts.bytes_atoms));
+        }
+    }
+    let mut notes_list = Vec::new();
+    for (i, p) in notes_persist.iter().enumerate() {
+        if let Some(p) = p {
+            notes_list.extend(persist_atom(*p, notes_id(i as u32)));
+        }
+    }
+    let mut docbody = ppt_rec(false, 0, 0x03E9, &[0u8; 40]);
+    docbody.extend(ppt_rec(true, 0, 0x0FF0, &list));
+    if !notes_list.is_empty() {
+        docbody.extend(ppt_rec(true, 2, 0x0FF0, &notes_list));
+    }
+    let mut stream = Vec::new();
+    let mut offsets: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    if opts.encrypted {
+        stream.extend(ppt_rec(true, 0, 0x2F14, &[0u8; 16]));
+    }
+    offsets.insert(1, stream.len() as u32);
+    stream.extend(ppt_rec(true, 0, 0x03E8, &docbody));
+    for (i, (_, textbox, _)) in slides.iter().enumerate().rev() {
+        let mut atom = vec![0u8; 24];
+        if notes_persist[i].is_some() {
+            atom[16..20].copy_from_slice(&notes_id(i as u32).to_le_bytes());
+        }
+        let mut body = ppt_rec(false, 2, 0x03EF, &atom);
+        body.extend(ppt_drawing(*textbox));
+        offsets.insert(i as u32 + 2, stream.len() as u32);
+        stream.extend(ppt_rec(true, 0, 0x03EE, &body));
+    }
+    for (i, s) in slides.iter().enumerate() {
+        if let (Some(p), Some(notes)) = (notes_persist[i], s.2) {
+            let mut body = ppt_rec(false, 0, 0x03F1, &[0u8; 8]);
+            body.extend(ppt_drawing(Some(notes)));
+            offsets.insert(p, stream.len() as u32);
+            stream.extend(ppt_rec(true, 0, 0x03F0, &body));
+        }
+    }
+    let dir_at = stream.len() as u32;
+    let mut dir = (1u32 | ((offsets.len() as u32) << 20))
+        .to_le_bytes()
+        .to_vec();
+    for off in offsets.values() {
+        dir.extend_from_slice(&off.to_le_bytes());
+    }
+    stream.extend(ppt_rec(false, 0, 0x1772, &dir));
+    let edit_at = stream.len() as u32;
+    let mut ue = Vec::new();
+    ue.extend_from_slice(&0u32.to_le_bytes()); // lastSlideIdRef
+    ue.extend_from_slice(&0x0000u16.to_le_bytes());
+    ue.extend_from_slice(&[0, 3]);
+    ue.extend_from_slice(&0u32.to_le_bytes()); // offsetLastEdit
+    ue.extend_from_slice(&dir_at.to_le_bytes());
+    ue.extend_from_slice(&1u32.to_le_bytes()); // docPersistIdRef
+    ue.extend_from_slice(&next.to_le_bytes()); // persistIdSeed
+    ue.extend_from_slice(&[0u8; 4]);
+    stream.extend(ppt_rec(false, 0, 0x0FF5, &ue));
+
+    let token: u32 = if opts.encrypted {
+        0xF3D1_C4DF
+    } else {
+        0xE391_C05F
+    };
+    let mut cu = 0x14u32.to_le_bytes().to_vec();
+    cu.extend_from_slice(&token.to_le_bytes());
+    cu.extend_from_slice(&edit_at.to_le_bytes());
+    cu.extend_from_slice(&0u16.to_le_bytes());
+    cu.extend_from_slice(&0x03F4u16.to_le_bytes());
+    cu.extend_from_slice(&[3, 0, 0, 0]);
+    let current_user = ppt_rec(false, 0, 0x0FF6, &cu);
+    if opts.no_current_user {
+        cfb(&[("PowerPoint Document", stream)])
+    } else {
+        cfb(&[
+            ("Current User", current_user),
+            ("PowerPoint Document", stream),
+        ])
+    }
+}
+
+/// An Outlook `.msg` message. Strings are written as UTF-16 (`001F`) unless
+/// `string8` is set, in which case they are Windows-1252 bytes (`001E`).
+#[derive(Default)]
+pub struct MsgSpec<'a> {
+    pub subject: Option<&'a str>,
+    pub from: Option<(&'a str, &'a str)>,
+    /// `(display name, address, type)`: 1 To, 2 Cc, 3 Bcc.
+    pub recipients: &'a [(&'a str, &'a str, u32)],
+    pub body: Option<&'a str>,
+    pub html: Option<&'a str>,
+    pub attachments: &'a [&'a str],
+    /// Seconds since 1970 for the sent time (PT_SYSTIME 0x0039).
+    pub sent_unix: Option<u64>,
+    pub string8: bool,
+    pub codepage: Option<u32>,
+    /// More raw streams, such as a `001E` subject in another code page.
+    pub extra: Vec<(String, Vec<u8>)>,
+}
+
+fn msg_prop_entry(ty: u16, id: u16, value: [u8; 8]) -> Vec<u8> {
+    let mut e = ty.to_le_bytes().to_vec();
+    e.extend_from_slice(&id.to_le_bytes());
+    e.extend_from_slice(&6u32.to_le_bytes());
+    e.extend_from_slice(&value);
+    e
+}
+
+pub fn msg(spec: &MsgSpec) -> Vec<u8> {
+    let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+    let string = |streams: &mut Vec<(String, Vec<u8>)>, prefix: &str, id: u16, s: &str| {
+        if spec.string8 {
+            streams.push((
+                format!("{prefix}__substg1.0_{id:04X}001E"),
+                s.chars().map(|c| c as u8).collect(),
+            ));
+        } else {
+            streams.push((format!("{prefix}__substg1.0_{id:04X}001F"), utf16(s)));
+        }
+    };
+    let mut props = vec![0u8; 32];
+    if let Some(t) = spec.sent_unix {
+        let ft = (t + 11_644_473_600) * 10_000_000;
+        props.extend(msg_prop_entry(0x0040, 0x0039, ft.to_le_bytes()));
+    }
+    if let Some(cp) = spec.codepage {
+        let mut v = [0u8; 8];
+        v[..4].copy_from_slice(&cp.to_le_bytes());
+        props.extend(msg_prop_entry(0x0003, 0x3FFD, v));
+    }
+    streams.push(("__properties_version1.0".into(), props));
+    if let Some(s) = spec.subject {
+        string(&mut streams, "", 0x0037, s);
+    }
+    if let Some((name, addr)) = spec.from {
+        string(&mut streams, "", 0x0C1A, name);
+        string(&mut streams, "", 0x0C1F, addr);
+    }
+    if let Some(b) = spec.body {
+        string(&mut streams, "", 0x1000, b);
+    }
+    if let Some(h) = spec.html {
+        streams.push(("__substg1.0_10130102".into(), h.as_bytes().to_vec()));
+    }
+    for (i, (name, addr, kind)) in spec.recipients.iter().enumerate() {
+        let prefix = format!("__recip_version1.0_#{i:08X}/");
+        let mut p = vec![0u8; 8];
+        let mut v = [0u8; 8];
+        v[..4].copy_from_slice(&kind.to_le_bytes());
+        p.extend(msg_prop_entry(0x0003, 0x0C15, v));
+        streams.push((format!("{prefix}__properties_version1.0"), p));
+        string(&mut streams, &prefix, 0x3001, name);
+        string(&mut streams, &prefix, 0x39FE, addr);
+    }
+    for (i, name) in spec.attachments.iter().enumerate() {
+        let prefix = format!("__attach_version1.0_#{i:08X}/");
+        streams.push((format!("{prefix}__properties_version1.0"), vec![0u8; 8]));
+        string(&mut streams, &prefix, 0x3707, name);
+        streams.push((
+            format!("{prefix}__substg1.0_37010102"),
+            b"attachment bytes".to_vec(),
+        ));
+    }
+    streams.extend(spec.extra.iter().cloned());
+    let refs: Vec<(&str, Vec<u8>)> = streams
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.clone()))
+        .collect();
+    cfb(&refs)
 }

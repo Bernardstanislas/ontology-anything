@@ -1,18 +1,19 @@
 # oa-convert
 
-Turn PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB and EML files into **located segments**: text, or a page image for scanned PDF pages, plus where it came from.
+Turn PDF, DOCX, PPTX, XLSX, Office 97-2003 (DOC, PPT, XLS), HWP, HWPX, EPUB, EML and Outlook MSG files into **located segments**: text, or a page image for scanned PDF pages, plus where it came from.
 
 | Format | Locator |
 |---|---|
 | PDF | `page`, read in column order, with table rows as `cell \| cell` (a page with no text layer yields its embedded JPEG or PNG image) |
 | DOCX | `paragraph`, with the heading above it as `section`; headings keep their level |
-| PPTX | `slide`, with speaker notes as `section: "notes"` |
-| XLSX | `sheet` and `cell_range`; rows are rendered as CSV, 50 rows per segment |
+| DOC | `paragraph`; table rows as `a \| b`, with empty cells kept; fields keep only their result text |
+| PPTX, PPT | `slide`, with speaker notes as `section: "notes"` |
+| XLSX, XLS | `sheet` and `cell_range`; rows are rendered as CSV, 50 rows per segment |
 | HWP, HWPX | `paragraph`, with the outline heading (`개요 N` style or outline paragraph shape) above it as `section`; table rows as `a \| b` |
 | EPUB | `chapter` (spine order), with the chapter heading as `section` |
-| EML | `section`: `headers` (From, To, Cc, Date, Subject), `body` (plain text, else HTML stripped), `attachments` |
+| EML, MSG | `section`: `headers` (From, To, Cc, Date, Subject), `body` (plain text, else HTML stripped), `attachments` |
 
-Pure Rust with permissively licensed dependencies (`pdf-extract`, `lopdf`, `zip`, `quick-xml`, `flate2`), so it needs no system libraries and builds wherever Rust does. We wrote the HWP and HWPX readers, and the compound-file (OLE2) reader that opens HWP files, from Hancom's public format documents, with no third-party HWP code. It is part of [ontology-anything](https://github.com/gogoymh/ontology-anything), which uses it to keep page, slide and cell locators on every extracted fact.
+Pure Rust with permissively licensed dependencies (`pdf-extract`, `lopdf`, `zip`, `quick-xml`, `flate2`), so it needs no system libraries and builds wherever Rust does. We wrote the HWP and HWPX readers, and the compound-file (OLE2) reader that opens HWP files, from Hancom's public format documents, with no third-party HWP code. The DOC, XLS, PPT and MSG readers follow Microsoft's public [MS-DOC], [MS-XLS], [MS-PPT] and [MS-OXMSG] specifications and use no third-party Office code. A password-protected file fails with `Error::Protected`, and a cut or damaged one fails with `Error::Malformed` instead of a panic. It is part of [ontology-anything](https://github.com/gogoymh/ontology-anything), which uses it to keep page, slide and cell locators on every extracted fact.
 
 ## PDF layout
 
@@ -91,7 +92,7 @@ for w in &doc.warnings {
 }
 ```
 
-`oa_convert::sniff(&bytes)` tells the format from magic bytes alone: `%PDF-`, a ZIP with OOXML parts or an EPUB or HWPX `mimetype`, a compound file with an HWP 5.0 header, or an RFC 822 header block.
+`oa_convert::sniff(&bytes)` tells the format from magic bytes alone: `%PDF-`, a ZIP with OOXML parts or an EPUB or HWPX `mimetype`, a compound file with an HWP 5.0 header or a Word, Excel, PowerPoint or Outlook stream, or an RFC 822 header block.
 
 ## License
 

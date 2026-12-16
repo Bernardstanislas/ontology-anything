@@ -2,7 +2,7 @@
 name = "oa-convert"
 version = "0.1.0"
 edition = "2021"
-description = "Convert PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, ODT, ODS, ODP and RTF into located segments, and read SQLite, SQL, archives, source code, chat exports, mailboxes, feeds, BibTeX, calendars, contacts, GeoJSON, GPX and KML into located facts"
+description = "Convert PDF, DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, EPUB, EML, ODT, ODS, ODP and RTF into located segments, and read SQLite, SQL, archives, source code, chat exports, mailboxes, feeds, BibTeX, calendars, contacts, GeoJSON, GPX and KML into located facts"
 license = "Apache-2.0"
 repository = "https://github.com/gogoymh/ontology-anything"
 readme = "README.md"

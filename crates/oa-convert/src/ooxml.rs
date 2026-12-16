@@ -407,7 +407,7 @@ const SHEET_CHARS_PER_SEGMENT: usize = 4000;
 
 /// True when an Excel custom number format code represents a date/time (ignoring
 /// quoted literals and bracketed color/locale tags).
-fn is_excel_date_fmt(code: &str) -> bool {
+pub(crate) fn is_excel_date_fmt(code: &str) -> bool {
     let mut clean = String::new();
     let mut in_quote = false;
     let mut in_bracket = false;
@@ -454,13 +454,13 @@ enum NumberStyle {
 }
 
 /// Digits of a format that only pads with zeros: two or more `0` and nothing else.
-fn zero_pad_width(code: &str) -> Option<usize> {
+pub(crate) fn zero_pad_width(code: &str) -> Option<usize> {
     (code.len() >= 2 && code.bytes().all(|b| b == b'0')).then_some(code.len())
 }
 
 /// A stored non-negative integer with the zeros its format shows; `None` for any other
 /// value, which stays as stored.
-fn zero_padded(value: &str, width: usize) -> Option<String> {
+pub(crate) fn zero_padded(value: &str, width: usize) -> Option<String> {
     let v = value.trim();
     (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{v:0>width$}"))
 }
@@ -509,7 +509,7 @@ fn excel_number_styles(zip: &mut Archive) -> std::collections::HashMap<usize, Nu
 }
 
 /// Converts an Excel serial date number (1900 or 1904 date system) to ISO 8601.
-fn excel_serial_to_iso(serial: f64, date1904: bool) -> Option<String> {
+pub(crate) fn excel_serial_to_iso(serial: f64, date1904: bool) -> Option<String> {
     if !serial.is_finite() || !(1.0..=2_958_465.0).contains(&serial) {
         return None;
     }
@@ -712,65 +712,77 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
             debug!(sheet = %sname, "empty sheet");
             continue;
         }
-        let min_col = rows
-            .values()
-            .flat_map(|r| r.keys())
-            .copied()
-            .min()
-            .unwrap_or(1);
-        let max_col = rows
-            .values()
-            .flat_map(|r| r.keys())
-            .copied()
-            .max()
-            .unwrap_or(1);
-
-        let mut block: Vec<String> = Vec::new();
-        let mut block_chars = 0usize;
-        let mut first_row = 0u32;
-        let mut last_row = 0u32;
-        let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
-            if block.is_empty() {
-                return;
-            }
-            let range = format!(
-                "{}{}:{}{}",
-                col_name(min_col),
-                first,
-                col_name(max_col),
-                last
-            );
-            doc.segments.push(Segment::text(
-                Role::Table,
-                Locator {
-                    sheet: Some(sname.clone()),
-                    cell_range: Some(range),
-                    ..Locator::default()
-                },
-                block.join("\n"),
-            ));
-            block.clear();
-        };
-        for (r, cells) in &rows {
-            if block.is_empty() {
-                first_row = *r;
-                block_chars = 0;
-            }
-            let line = (min_col..=max_col)
-                .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(",");
-            block_chars += line.len() + 1;
-            block.push(line);
-            last_row = *r;
-            if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
-                emit(&mut block, first_row, last_row, &mut doc);
-            }
-        }
-        emit(&mut block, first_row, last_row, &mut doc);
-        info!(sheet = %sname, rows = rows.len(), cols = max_col - min_col + 1, "xlsx sheet read");
+        let cols = emit_sheet(&mut doc, sname, &rows);
+        info!(sheet = %sname, rows = rows.len(), cols, "xlsx sheet read");
     }
     Ok(doc)
+}
+
+/// Writes a sheet's cells (1-based `row -> col -> value`) as CSV table segments of at
+/// most [`SHEET_ROWS_PER_SEGMENT`] rows, each located by sheet name and cell range.
+/// Returns the column count. XLSX and XLS sheets both go through here.
+pub(crate) fn emit_sheet(
+    doc: &mut Document,
+    sname: &str,
+    rows: &BTreeMap<u32, BTreeMap<u32, String>>,
+) -> u32 {
+    let min_col = rows
+        .values()
+        .flat_map(|r| r.keys())
+        .copied()
+        .min()
+        .unwrap_or(1);
+    let max_col = rows
+        .values()
+        .flat_map(|r| r.keys())
+        .copied()
+        .max()
+        .unwrap_or(1);
+
+    let mut block: Vec<String> = Vec::new();
+    let mut block_chars = 0usize;
+    let mut first_row = 0u32;
+    let mut last_row = 0u32;
+    let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
+        if block.is_empty() {
+            return;
+        }
+        let range = format!(
+            "{}{}:{}{}",
+            col_name(min_col),
+            first,
+            col_name(max_col),
+            last
+        );
+        doc.segments.push(Segment::text(
+            Role::Table,
+            Locator {
+                sheet: Some(sname.to_string()),
+                cell_range: Some(range),
+                ..Locator::default()
+            },
+            block.join("\n"),
+        ));
+        block.clear();
+    };
+    for (r, cells) in rows {
+        if block.is_empty() {
+            first_row = *r;
+            block_chars = 0;
+        }
+        let line = (min_col..=max_col)
+            .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(",");
+        block_chars += line.len() + 1;
+        block.push(line);
+        last_row = *r;
+        if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
+            emit(&mut block, first_row, last_row, doc);
+        }
+    }
+    emit(&mut block, first_row, last_row, doc);
+    max_col - min_col + 1
 }
 
 #[cfg(test)]

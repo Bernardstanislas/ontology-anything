@@ -153,6 +153,15 @@ fn sample(ext: &str) -> Vec<u8> {
         "ods" => fixtures::ods("Atlas", &[("Team", &[&["name", "project"], &["Alice Park", "Atlas"]])]),
         "odp" => fixtures::odp("Atlas", &[(&["Alice Park leads Project Atlas."], &[], None)]),
         "rtf" => b("{\\rtf1\\ansi Alice Park leads Project Atlas.\\par}"),
+        "doc" => fixtures::doc(&["Alice Park leads Project Atlas."], &[], fixtures::DocOpts::default()),
+        "xls" => fixtures::xls(&[("Team", &[&["name", "project"], &["Alice Park", "Atlas"]])]),
+        "ppt" => fixtures::ppt(&[(&["Alice Park leads Project Atlas."], None, None)], fixtures::PptOpts::default()),
+        "msg" => fixtures::msg(&fixtures::MsgSpec {
+            subject: Some("Atlas"),
+            from: Some(("Alice Park", "alice@x.io")),
+            body: Some("Alice Park leads Project Atlas."),
+            ..Default::default()
+        }),
         "zip" => fixtures::zip_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
         "tar" => fixtures::tar_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
         "tgz" | "gz" => fixtures::tar_gz_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
