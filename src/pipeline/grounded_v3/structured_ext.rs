@@ -306,6 +306,12 @@ pub fn try_stream_jsonl_ordered(
         else {
             return None;
         };
+        // A nested object or array has no cell here: the full table parser reads nested
+        // objects as dotted columns and counts arrays in `meta.warnings`.
+        if map.values().any(|v| v.is_object() || v.is_array()) {
+            tracing::debug!("JSONL row holds nested values; streaming path declined");
+            return None;
+        }
         row_buf.clear();
         for h in &headers {
             let cell = map.get(h).and_then(|v| match v {

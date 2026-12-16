@@ -1538,6 +1538,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml",
+ "toml_edit",
  "tonic",
  "tonic-build",
  "tower 0.5.3",

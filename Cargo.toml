@@ -56,6 +56,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-stream = "0.1"
 toml = "0.8"
+# Spans of TOML keys and values, for nested-document provenance (same crate `toml` uses).
+toml_edit = { version = "0.22", default-features = false, features = ["parse"] }
 tonic = "0.12"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors"] }

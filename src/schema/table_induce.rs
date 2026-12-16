@@ -6,7 +6,9 @@
 //! typed properties, a key, repeated short values (`organization`) as their own entities,
 //! and foreign keys between tables (`orders.customer_id` -> `customers.csv`) as relations.
 //! Every strategy reaches it through [`induce_parts`]; the engine calls it when there is
-//! no schema and no model (offline, or the model call failed).
+//! no schema and no model (offline, or the model call failed). Nested documents (an
+//! object inside a row, a root object, XML elements inside elements) go to
+//! [`super::tree_induce`] instead, which reads them whole.
 //!
 //! Rows are streamed twice (a bounded profile sample, then emission), so no copy of the
 //! whole table is kept besides the facts themselves. Output order and ids depend on the
@@ -75,12 +77,21 @@ struct Source<'a> {
 }
 
 /// What reading a part's tables gives: its headers and rows, or `None` when the part
-/// is not table-only (prose, or prose beside a table).
+/// is not table-only (prose, prose beside a table, or a nested document the table
+/// parsers would read only in part, which [`super::tree_induce`] reads whole).
 fn read_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
     if csvp::is_declared(mime) {
         let rows = CsvRows::open(text)?;
         return Some(vec![(rows.headers, Body::Csv)]);
     }
+    let tables = read_parsed_tables(text, mime);
+    if super::tree_induce::tree_given(text, mime, || tables.is_some()) {
+        return None;
+    }
+    tables
+}
+
+fn read_parsed_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
     let parsed = structured_ext::detect_and_parse_extended(text, mime)?;
     let prose = parsed.prose.iter().any(|&(s, e)| {
         text.chars()
@@ -100,6 +111,11 @@ fn read_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
     (!tables.is_empty()).then_some(tables)
 }
 
+/// True when the table parsers read `text` as tables, nested or not.
+pub(crate) fn reads_as_tables(text: &str, mime: &str) -> bool {
+    csvp::is_declared(mime) || read_parsed_tables(text, mime).is_some()
+}
+
 /// True when `text` (of MIME type `mime`) is one or more tables and nothing else.
 pub fn is_table_text(text: &str, mime: &str) -> bool {
     read_tables(text, mime).is_some()
@@ -115,15 +131,16 @@ pub fn is_table_part(part: &LocatedInput) -> bool {
         )
 }
 
-/// True when every part is a table, facts already read, or a picture (skipped without a
-/// model), and at least one is a table: the input can be read without a model.
+/// True when every part is a table, a nested document (JSON, YAML, TOML, XML), facts
+/// already read, or a picture (skipped without a model), and at least one is a table or
+/// a nested document: the input can be read without a model.
 pub fn table_only(parts: &[LocatedInput]) -> bool {
     let mut tables = 0usize;
     for p in parts {
         if p.prebuilt.is_some() || p.input.modality == Modality::Image {
             continue;
         }
-        if !is_table_part(p) {
+        if !is_table_part(p) && !super::tree_induce::is_tree_part(p) {
             return false;
         }
         tables += 1;
@@ -138,10 +155,21 @@ fn stem(name: &str) -> &str {
 }
 
 /// Reads every table part of `parts` without a model and puts the facts, with the
-/// induced schema, on the first table part; the other table parts are removed. `upload`
-/// names the upload (its stem names a table that has no name column). `note`, when set,
-/// is added to the result's warnings. Returns false when no part is a table.
+/// induced schema, on the first table part; the other table parts are removed. A nested
+/// document (JSON, YAML, TOML, XML) keeps its own part and gets its own facts and schema
+/// ([`super::tree_induce`]). `upload` names the upload (its stem names a table that has
+/// no name column). `note`, when set, is added to the result's warnings. Returns false
+/// when no part is a table or a nested document.
 pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<String>) -> bool {
+    let tree_idx: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| super::tree_induce::is_tree_part(p))
+        .map(|(i, _)| i)
+        .collect();
+    for &i in &tree_idx {
+        super::tree_induce::induce_part(&mut parts[i], upload);
+    }
     let table_idx: Vec<usize> = parts
         .iter()
         .enumerate()
@@ -149,7 +177,12 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
         .map(|(i, _)| i)
         .collect();
     let Some(&first) = table_idx.first() else {
-        return false;
+        if let (Some(n), Some(&i)) = (note, tree_idx.first()) {
+            if let Some(p) = parts[i].prebuilt.as_mut() {
+                p.notes.insert(0, n);
+            }
+        }
+        return !tree_idx.is_empty();
     };
     let mut prebuilt = {
         let mut sources: Vec<Source<'_>> = Vec::new();
@@ -410,7 +443,7 @@ struct Plan {
     rows_sampled: usize,
 }
 
-fn type_str(dt: Datatype) -> &'static str {
+pub(crate) fn type_str(dt: Datatype) -> &'static str {
     match dt {
         Datatype::Boolean => "boolean",
         Datatype::Integer => "integer",
@@ -422,7 +455,7 @@ fn type_str(dt: Datatype) -> &'static str {
 }
 
 /// `Unit Price (USD)` -> `unit_price_usd`.
-fn prop_key(header: &str, i: usize) -> String {
+pub(crate) fn prop_key(header: &str, i: usize) -> String {
     let mut out = String::with_capacity(header.len());
     for c in header.trim().chars() {
         if c.is_alphanumeric() {
@@ -691,7 +724,7 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
 // Emission
 // ---------------------------------------------------------------------------------------
 
-fn typed(v: &str, dt: Datatype) -> Option<Value> {
+pub(crate) fn typed(v: &str, dt: Datatype) -> Option<Value> {
     match dt {
         Datatype::Integer => v.parse::<i64>().ok().map(Value::from),
         Datatype::Decimal => v
@@ -949,7 +982,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
     }
 }
 
-fn prop_def(ty: &str, required: bool) -> PropertyDef {
+pub(crate) fn prop_def(ty: &str, required: bool) -> PropertyDef {
     PropertyDef {
         prop_type: ty.to_string(),
         required,
@@ -959,7 +992,7 @@ fn prop_def(ty: &str, required: bool) -> PropertyDef {
     }
 }
 
-fn entity_def(name: &str, description: String) -> EntityTypeDef {
+pub(crate) fn entity_def(name: &str, description: String) -> EntityTypeDef {
     EntityTypeDef {
         name: name.to_string(),
         description: Some(description),
@@ -977,7 +1010,7 @@ fn entity_def(name: &str, description: String) -> EntityTypeDef {
     }
 }
 
-fn relation_def(
+pub(crate) fn relation_def(
     name: &str,
     source: &str,
     target: &str,
