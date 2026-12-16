@@ -69,7 +69,7 @@ toml = "0.8"
 toml_edit = { version = "0.22", default-features = false, features = ["parse"] }
 tonic = "0.12"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "catch-panic"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"
