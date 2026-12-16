@@ -75,8 +75,12 @@ fn offline_single_column_csv_lists_entities() {
 }
 
 #[test]
-fn offline_without_a_schema_fails_fast_and_says_what_to_add() {
-    let out = extract(std::path::Path::new("examples/team.csv"), &["--offline"]);
+fn offline_prose_without_a_schema_fails_fast_and_says_what_to_add() {
+    // Tables get a schema induced from their columns; prose has no model to read it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "Alex Chen leads the Core Platform Team.\n").unwrap();
+    let out = extract(&path, &["--offline"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--offline needs --schema"), "{err}");

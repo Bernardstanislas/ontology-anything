@@ -64,17 +64,61 @@ pub fn decode_text<'a>(data: &'a [u8], claimed: Option<&str>) -> Option<Cow<'a, 
     if let Ok(s) = std::str::from_utf8(data) {
         return Some(Cow::Borrowed(s));
     }
-    for enc in named.into_iter().chain(LEGACY) {
-        if let Some(text) = enc.decode_without_bom_handling_and_without_replacement(data) {
-            info!(
-                encoding = enc.name(),
-                bytes = data.len(),
-                "text decoded from legacy encoding"
-            );
-            return Some(Cow::Owned(text.into_owned()));
+    let decode = |enc: &'static encoding_rs::Encoding| {
+        let text = enc.decode_without_bom_handling_and_without_replacement(data)?;
+        info!(
+            encoding = enc.name(),
+            bytes = data.len(),
+            "text decoded from legacy encoding"
+        );
+        Some(Cow::Owned(text.into_owned()))
+    };
+    if let Some(text) = named.and_then(decode) {
+        return Some(text);
+    }
+    // CP949 and Shift_JIS both read most double-byte text without an error; the one
+    // that needs fewer rare characters (UHC extension syllables, half-width katakana)
+    // is the encoding the file was written in.
+    let (kr, jp) = (rare_cp949(data), rare_shift_jis(data));
+    let order: &[&'static encoding_rs::Encoding] = if jp < kr {
+        &[encoding_rs::SHIFT_JIS, encoding_rs::EUC_KR]
+    } else {
+        &[encoding_rs::EUC_KR, encoding_rs::SHIFT_JIS]
+    };
+    order.iter().chain(&LEGACY[2..]).find_map(|enc| decode(enc))
+}
+
+/// Double-byte pairs outside KS X 1001 (CP949's UHC extension, rare in real Korean text).
+fn rare_cp949(data: &[u8]) -> usize {
+    let (mut i, mut rare) = (0usize, 0usize);
+    while i < data.len() {
+        let b = data[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        let t = data.get(i + 1).copied().unwrap_or(0);
+        rare += usize::from(b < 0xA1 || t < 0xA1);
+        i += 2;
+    }
+    rare
+}
+
+/// Half-width katakana bytes of Shift_JIS, rare in real Japanese text.
+fn rare_shift_jis(data: &[u8]) -> usize {
+    let (mut i, mut rare) = (0usize, 0usize);
+    while i < data.len() {
+        let b = data[i];
+        match b {
+            0x81..=0x9F | 0xE0..=0xFC => i += 2,
+            0xA1..=0xDF => {
+                rare += 1;
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    None
+    rare
 }
 
 /// UTF-16 byte order of BOM-less input, chosen by decoding both orders. Each order must

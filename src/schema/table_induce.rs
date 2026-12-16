@@ -1,0 +1,1122 @@
+//! Deterministic schema induction for tables, with zero model calls.
+//!
+//! CSV/TSV, spreadsheet sheets (XLSX, XLS, ODS), Parquet, JSON arrays, JSONL, YAML, XML
+//! records, HTML and Markdown tables become a schema and its facts the way a SQLite
+//! database does: one entity type per table (named after its name column or the table),
+//! typed properties, a key, repeated short values (`organization`) as their own entities,
+//! and foreign keys between tables (`orders.customer_id` -> `customers.csv`) as relations.
+//! Every strategy reaches it through [`induce_parts`]; the engine calls it when there is
+//! no schema and no model (offline, or the model call failed).
+//!
+//! Rows are streamed twice (a bounded profile sample, then emission), so no copy of the
+//! whole table is kept besides the facts themselves. Output order and ids depend on the
+//! input only, so the same input gives byte-identical results.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+
+use serde_json::Value;
+use tracing::{debug, info};
+
+use crate::ir::{
+    stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance, Relation,
+};
+use crate::ontologybench::lake::RawTable;
+use crate::ontologybench::profile::{self, compact, Datatype, TableProfile};
+use crate::pipeline::grounded_v2::csv::{self as csvp, CsvRows};
+use crate::pipeline::grounded_v2::structured::{Cell, Table};
+use crate::pipeline::grounded_v3::structured_ext;
+use crate::preprocess::{LocatedInput, LocatorMap, Prebuilt};
+use crate::schema::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef};
+
+/// Most entity types one induction makes; further repeated-value columns stay properties.
+pub const MAX_ENTITY_TYPES: usize = 32;
+/// Most repeated-value columns of one table that become their own entity type.
+pub const MAX_DIMENSIONS_PER_TABLE: usize = 8;
+/// Rows profiled per table for types, keys and joins.
+const PROFILE_ROWS: usize = 10_000;
+/// A repeated-value column with more distinct values than this is not a dimension.
+const MAX_DIMENSION_VALUES: usize = 1_000;
+/// Longest value, in characters and words, of a dimension column (longer is free text).
+const MAX_DIMENSION_CHARS: usize = 60;
+const MAX_DIMENSION_WORDS: usize = 6;
+/// Longest value of a column that names its rows.
+const MAX_NAME_CHARS: usize = 120;
+/// Longest source slice quoted as a relation's evidence; longer quotes only the link cell.
+const MAX_RELATION_QUOTE: usize = 300;
+/// Characters between two checkpoints of [`TextIndex`].
+const INDEX_STEP: usize = 512;
+
+/// Headers that say "this is the row's name" without naming what the row is.
+const GENERIC_HEADERS: &[&str] = &["id", "key", "value", "item", "entry", "record", "row"];
+/// "Name" in other languages: the column names its rows, the table names their type.
+const NAME_HEADERS: &[&str] = &[
+    "이름", "성명", "名前", "氏名", "姓名", "名称", "名字", "nombre", "nom", "nome", "имя",
+];
+
+/// How a table's rows are read.
+enum Body {
+    /// A declared CSV/TSV, streamed again for each pass.
+    Csv,
+    /// Any other table, parsed once.
+    Parsed(Table),
+}
+
+/// One table of one input part.
+struct Source<'a> {
+    text: Cow<'a, str>,
+    /// Table name: sheet, file stem or the upload's name.
+    name: String,
+    file: Option<String>,
+    locator: Option<&'a LocatorMap>,
+    headers: Vec<String>,
+    body: Body,
+}
+
+/// What reading a part's tables gives: its headers and rows, or `None` when the part
+/// is not table-only (prose, or prose beside a table).
+fn read_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
+    if csvp::is_declared(mime) {
+        let rows = CsvRows::open(text)?;
+        return Some(vec![(rows.headers, Body::Csv)]);
+    }
+    let parsed = structured_ext::detect_and_parse_extended(text, mime)?;
+    let prose = parsed.prose.iter().any(|&(s, e)| {
+        text.chars()
+            .skip(s)
+            .take(e.saturating_sub(s))
+            .any(|c| !c.is_whitespace())
+    });
+    if prose {
+        return None;
+    }
+    let tables: Vec<(Vec<String>, Body)> = parsed
+        .tables
+        .into_iter()
+        .filter(|t| !t.headers.is_empty())
+        .map(|t| (t.headers.clone(), Body::Parsed(t)))
+        .collect();
+    (!tables.is_empty()).then_some(tables)
+}
+
+/// True when `text` (of MIME type `mime`) is one or more tables and nothing else.
+pub fn is_table_text(text: &str, mime: &str) -> bool {
+    read_tables(text, mime).is_some()
+}
+
+/// True when the part is a text part holding only tables.
+pub fn is_table_part(part: &LocatedInput) -> bool {
+    part.prebuilt.is_none()
+        && part.input.modality == Modality::Text
+        && is_table_text(
+            &crate::pipeline::grounded_v5::borrow_full_text(&part.input),
+            &part.input.detected_mime,
+        )
+}
+
+/// True when every part is a table, facts already read, or a picture (skipped without a
+/// model), and at least one is a table: the input can be read without a model.
+pub fn table_only(parts: &[LocatedInput]) -> bool {
+    let mut tables = 0usize;
+    for p in parts {
+        if p.prebuilt.is_some() || p.input.modality == Modality::Image {
+            continue;
+        }
+        if !is_table_part(p) {
+            return false;
+        }
+        tables += 1;
+    }
+    tables > 0
+}
+
+/// Lower-case file stem: `data/Team Members.csv` -> `Team Members`.
+fn stem(name: &str) -> &str {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
+/// Reads every table part of `parts` without a model and puts the facts, with the
+/// induced schema, on the first table part; the other table parts are removed. `upload`
+/// names the upload (its stem names a table that has no name column). `note`, when set,
+/// is added to the result's warnings. Returns false when no part is a table.
+pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<String>) -> bool {
+    let table_idx: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_table_part(p))
+        .map(|(i, _)| i)
+        .collect();
+    let Some(&first) = table_idx.first() else {
+        return false;
+    };
+    let mut prebuilt = {
+        let mut sources: Vec<Source<'_>> = Vec::new();
+        for &i in &table_idx {
+            let p = &parts[i];
+            let text = crate::pipeline::grounded_v5::borrow_full_text(&p.input);
+            let sheet = p
+                .locator
+                .as_ref()
+                .and_then(|m| m.spans.first())
+                .and_then(|(_, _, l)| l.sheet.clone());
+            let base = match (&sheet, &p.file) {
+                (Some(s), _) => s.clone(),
+                (None, Some(f)) => stem(f).to_string(),
+                (None, None) => stem(upload).to_string(),
+            };
+            let Some(tables) = read_tables(&text, &p.input.detected_mime) else {
+                continue;
+            };
+            let many = tables.len() > 1;
+            // Tables borrow the part's text; a part with several tables shares it.
+            let text_ref: &str = match &text {
+                Cow::Borrowed(s) => s,
+                Cow::Owned(_) => "",
+            };
+            for (k, (headers, body)) in tables.into_iter().enumerate() {
+                let text = if text_ref.is_empty() {
+                    Cow::Owned(text.to_string())
+                } else {
+                    Cow::Borrowed(text_ref)
+                };
+                sources.push(Source {
+                    text,
+                    name: if many && k > 0 {
+                        format!("{base} {}", k + 1)
+                    } else {
+                        base.clone()
+                    },
+                    file: p.file.clone(),
+                    locator: p.locator.as_ref(),
+                    headers,
+                    body,
+                });
+            }
+        }
+        induce(&sources)
+    };
+    if let Some(n) = note {
+        prebuilt.notes.insert(0, n);
+    }
+    // Facts carry their own locators and files now; the merged part maps nothing.
+    let mut moved_warnings: Vec<String> = Vec::new();
+    for &i in table_idx.iter().skip(1) {
+        moved_warnings.append(&mut parts[i].warnings);
+    }
+    {
+        let head = &mut parts[first];
+        head.prebuilt = Some(prebuilt);
+        head.locator = None;
+        head.file = None;
+        head.warnings.append(&mut moved_warnings);
+    }
+    let drop: HashSet<usize> = table_idx.into_iter().skip(1).collect();
+    let mut i = 0usize;
+    parts.retain(|_| {
+        let keep = !drop.contains(&i);
+        i += 1;
+        keep
+    });
+    true
+}
+
+// ---------------------------------------------------------------------------------------
+// Text positions
+// ---------------------------------------------------------------------------------------
+
+/// Byte offset and line of every [`INDEX_STEP`]th character, so a char offset maps to
+/// bytes and a line in at most `INDEX_STEP` steps without a copy of the text.
+struct TextIndex<'t> {
+    text: &'t str,
+    marks: Vec<(usize, usize)>,
+}
+
+impl<'t> TextIndex<'t> {
+    fn new(text: &'t str) -> Self {
+        let mut marks = Vec::with_capacity(text.len() / INDEX_STEP + 1);
+        let mut line = 0usize;
+        for (n, (b, c)) in text.char_indices().enumerate() {
+            if n % INDEX_STEP == 0 {
+                marks.push((b, line));
+            }
+            if c == '\n' {
+                line += 1;
+            }
+        }
+        if marks.is_empty() {
+            marks.push((0, 0));
+        }
+        TextIndex { text, marks }
+    }
+
+    /// Byte offset and 0-based line of char offset `ch`.
+    fn locate(&self, ch: usize) -> (usize, usize) {
+        let k = (ch / INDEX_STEP).min(self.marks.len() - 1);
+        let (mut b, mut line) = self.marks[k];
+        for (at, c) in (k * INDEX_STEP..).zip(self.text[b..].chars()) {
+            if at >= ch {
+                break;
+            }
+            if c == '\n' {
+                line += 1;
+            }
+            b += c.len_utf8();
+        }
+        (b, line)
+    }
+
+    /// The source text between two char offsets.
+    fn slice(&self, start: usize, end: usize) -> &'t str {
+        let (bs, _) = self.locate(start);
+        let mut be = bs;
+        for c in self.text[bs..].chars().take(end.saturating_sub(start)) {
+            be += c.len_utf8();
+        }
+        &self.text[bs..be]
+    }
+}
+
+/// `C` -> 3, `AA` -> 27.
+fn col_number(letters: &str) -> Option<u32> {
+    let mut n = 0u32;
+    for c in letters.chars() {
+        if !c.is_ascii_alphabetic() {
+            return None;
+        }
+        n = n.checked_mul(26)? + (c.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
+    }
+    (n > 0).then_some(n)
+}
+
+fn col_letters(mut n: u32) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        let r = (n - 1) % 26;
+        out.push((b'A' + r as u8) as char);
+        n = (n - 1) / 26;
+    }
+    out.iter().rev().collect()
+}
+
+/// `B7` -> (2, 7).
+fn parse_cell(s: &str) -> Option<(u32, u32)> {
+    let split = s.find(|c: char| c.is_ascii_digit())?;
+    let (l, d) = s.split_at(split);
+    Some((col_number(l)?, d.parse().ok()?))
+}
+
+impl Source<'_> {
+    /// Streams the rows; `f` returns false to stop. Returns the CSV repair warning.
+    fn each_row(&self, mut f: impl FnMut(&[Option<Cell>]) -> bool) -> Option<String> {
+        match &self.body {
+            Body::Csv => {
+                let mut rows = CsvRows::open(&self.text)?;
+                let mut row = Vec::with_capacity(rows.headers.len());
+                while rows.next_row(&mut row) {
+                    if !f(&row) {
+                        return None;
+                    }
+                }
+                rows.notes.warning()
+            }
+            Body::Parsed(t) => {
+                for r in &t.rows {
+                    if !f(r) {
+                        break;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Where the cell at char `ch`, on 0-based `line` and in column `col`, sits: the
+    /// sheet and cell for a spreadsheet, else the 1-based line, plus the file.
+    fn doc_at(&self, idx: &TextIndex<'_>, ch: usize, line: usize, col: usize) -> DocLocator {
+        let mut d = DocLocator::default();
+        if let Some(map) = self.locator {
+            let i = map.spans.partition_point(|s| s.0 <= ch);
+            if let Some((start, end, loc)) = i.checked_sub(1).and_then(|i| map.spans.get(i)) {
+                d = loc.clone();
+                if d.sheet.is_some() {
+                    if let Some(cell) =
+                        self.cell_of(idx, *start, *end, d.cell_range.as_deref(), line, col)
+                    {
+                        d.cell_range = Some(cell);
+                    }
+                }
+            }
+        }
+        if d.sheet.is_none() && d.line.is_none() && d.page.is_none() {
+            d.line = Some(line as u32 + 1);
+        }
+        if d.file.is_none() {
+            d.file = self.file.clone();
+        }
+        d
+    }
+
+    /// The single cell (`C7`) of a sheet segment `A1:E50` that holds a value, when the
+    /// segment has one text line per sheet row.
+    fn cell_of(
+        &self,
+        idx: &TextIndex<'_>,
+        start: usize,
+        end: usize,
+        range: Option<&str>,
+        line: usize,
+        col: usize,
+    ) -> Option<String> {
+        let (a, b) = range?.split_once(':')?;
+        let ((c1, r1), (_, r2)) = (parse_cell(a)?, parse_cell(b)?);
+        let first_line = idx.locate(start).1;
+        let last_line = idx.locate(end.saturating_sub(1).max(start)).1;
+        if r2.checked_sub(r1)? as usize != last_line - first_line || line < first_line {
+            return None;
+        }
+        let row = r1 + (line - first_line) as u32;
+        Some(format!("{}{row}", col_letters(c1 + col as u32)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameCol {
+    /// The cell names the row; rows with the same name are one entity.
+    Value(usize),
+    /// A key column: the row is named `<Type> <key>`.
+    Keyed(usize),
+    /// No usable column: the row is named `<Type> <row number>`.
+    Row,
+}
+
+struct Plan {
+    row_type: String,
+    name_col: NameCol,
+    /// Property key and type per column; `None` for the name column.
+    props: Vec<Option<(String, Datatype)>>,
+    /// Column, entity type, relation type.
+    dims: Vec<(usize, String, String)>,
+    /// Column, target table, target column, relation type, cardinality.
+    fks: Vec<(usize, usize, usize, String, &'static str)>,
+    /// Columns other tables point at.
+    targeted: Vec<usize>,
+    keys: Vec<String>,
+    rows_sampled: usize,
+}
+
+fn type_str(dt: Datatype) -> &'static str {
+    match dt {
+        Datatype::Boolean => "boolean",
+        Datatype::Integer => "integer",
+        Datatype::Decimal => "number",
+        Datatype::Date => "date",
+        Datatype::DateTime => "datetime",
+        Datatype::String => "string",
+    }
+}
+
+/// `Unit Price (USD)` -> `unit_price_usd`.
+fn prop_key(header: &str, i: usize) -> String {
+    let mut out = String::with_capacity(header.len());
+    for c in header.trim().chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        format!("column_{}", i + 1)
+    } else {
+        out
+    }
+}
+
+fn is_generic(header: &str) -> bool {
+    let c = compact(header);
+    c.is_empty()
+        || c.starts_with("column")
+        || GENERIC_HEADERS.iter().any(|g| *g == c)
+        || oa_convert::sqlite::ROW_NAME_COLUMNS
+            .iter()
+            .chain(NAME_HEADERS)
+            .any(|n| compact(n) == c)
+}
+
+fn is_key_like(header: &str) -> bool {
+    profile::key_name_score(header, "") >= 4
+}
+
+/// Most characters and words of any sampled value of each column.
+fn widths(raw: &RawTable) -> Vec<(usize, usize)> {
+    raw.values
+        .iter()
+        .map(|col| {
+            col.iter().flatten().fold((0, 0), |(c, w), v| {
+                (
+                    c.max(v.chars().count()),
+                    w.max(v.split_whitespace().count()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The profile sample of a table: at most [`PROFILE_ROWS`] rows, column-major.
+fn sample(src: &Source<'_>) -> RawTable {
+    let n = src.headers.len();
+    let mut values: Vec<Vec<Option<String>>> = vec![Vec::new(); n];
+    let mut rows = 0usize;
+    let mut truncated = false;
+    src.each_row(|row| {
+        if rows >= PROFILE_ROWS {
+            truncated = true;
+            return false;
+        }
+        for (i, col) in values.iter_mut().enumerate() {
+            col.push(
+                row.get(i)
+                    .and_then(Option::as_ref)
+                    .map(|c| c.value.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+            );
+        }
+        rows += 1;
+        true
+    });
+    RawTable {
+        rel_path: src.name.clone(),
+        source_kind: "csv",
+        columns: src.headers.clone(),
+        values,
+        type_hints: vec![None; n],
+        parse: Default::default(),
+        rows,
+        truncated,
+    }
+}
+
+fn pick_name(raw: &RawTable, prof: &TableProfile, wide: &[(usize, usize)]) -> NameCol {
+    let rows = prof.rows;
+    let col = |i: usize| &prof.columns[i];
+    let unique_text = |i: usize| {
+        let c = col(i);
+        c.datatype == Datatype::String
+            && c.non_null > 0
+            && c.distinct == c.non_null
+            && c.non_null * 10 >= rows * 9
+            && wide[i].0 <= MAX_NAME_CHARS
+    };
+    for wanted in oa_convert::sqlite::ROW_NAME_COLUMNS
+        .iter()
+        .chain(NAME_HEADERS)
+    {
+        let w = compact(wanted);
+        if let Some(i) = raw
+            .columns
+            .iter()
+            .position(|h| compact(h) == w)
+            .filter(|&i| unique_text(i))
+        {
+            return NameCol::Value(i);
+        }
+    }
+    if let Some(i) =
+        (0..raw.columns.len()).find(|&i| unique_text(i) && !is_key_like(&raw.columns[i]))
+    {
+        return NameCol::Value(i);
+    }
+    if let [pk] = prof.primary_key[..] {
+        return NameCol::Keyed(pk);
+    }
+    if let Some(i) = (0..raw.columns.len()).find(|&i| {
+        let c = col(i);
+        c.datatype == Datatype::String
+            && !is_key_like(&raw.columns[i])
+            && c.non_null * 2 >= rows
+            && c.non_null > 0
+            && wide[i].0 <= MAX_NAME_CHARS
+    }) {
+        return NameCol::Value(i);
+    }
+    NameCol::Row
+}
+
+fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
+    let raws: Vec<RawTable> = sources.iter().map(sample).collect();
+    let profiles: Vec<TableProfile> = raws.iter().map(profile::profile_table).collect();
+    let mut plans: Vec<Plan> = Vec::with_capacity(sources.len());
+    let mut types: Vec<String> = Vec::new();
+    for (t, (raw, prof)) in raws.iter().zip(&profiles).enumerate() {
+        let wide = widths(raw);
+        let name_col = pick_name(raw, prof, &wide);
+        let table_type = oa_convert::sqlite::table_entity_type(&sources[t].name);
+        let row_type = match name_col {
+            NameCol::Value(i) if !is_generic(&raw.columns[i]) => {
+                oa_convert::sqlite::table_entity_type(&raw.columns[i])
+            }
+            _ => table_type,
+        };
+        if !types.contains(&row_type) {
+            types.push(row_type.clone());
+        }
+        let name_idx = match name_col {
+            NameCol::Value(i) => Some(i),
+            _ => None,
+        };
+        let mut used: HashSet<String> = HashSet::from(["name".to_string()]);
+        let props: Vec<Option<(String, Datatype)>> = raw
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if Some(i) == name_idx {
+                    return None;
+                }
+                let base = prop_key(h, i);
+                let mut key = base.clone();
+                let mut n = 2;
+                while !used.insert(key.clone()) {
+                    key = format!("{base}_{n}");
+                    n += 1;
+                }
+                Some((key, prof.columns[i].datatype))
+            })
+            .collect();
+        let keys: Vec<String> = prof
+            .primary_key
+            .iter()
+            .map(|&i| match &props[i] {
+                Some((k, _)) => k.clone(),
+                None => "name".to_string(),
+            })
+            .collect();
+        plans.push(Plan {
+            row_type,
+            name_col,
+            props,
+            dims: Vec::new(),
+            fks: Vec::new(),
+            targeted: Vec::new(),
+            keys,
+            rows_sampled: prof.rows,
+        });
+    }
+
+    // Foreign keys between tables (sheets of a workbook, files of an archive or folder).
+    if sources.len() > 1 {
+        for j in profile::infer_joins(&raws, &profiles) {
+            let Some((ci, ki)) = j.single() else { continue };
+            if j.from == j.to || plans[j.from].fks.iter().any(|f| f.0 == ci) {
+                continue;
+            }
+            if matches!(plans[j.from].name_col, NameCol::Value(c) if c == ci) {
+                continue;
+            }
+            let rel = oa_convert::sqlite::fk_relation_name(
+                &raws[j.from].columns[ci],
+                &sources[j.to].name,
+            );
+            debug!(
+                from = %sources[j.from].name,
+                to = %sources[j.to].name,
+                relation = %rel,
+                cardinality = j.cardinality,
+                "foreign key between tables inferred"
+            );
+            plans[j.from].fks.push((ci, j.to, ki, rel, j.cardinality));
+            if !plans[j.to].targeted.contains(&ki) {
+                plans[j.to].targeted.push(ki);
+            }
+        }
+    }
+
+    // Repeated short values become entities of their own.
+    for (t, (raw, prof)) in raws.iter().zip(&profiles).enumerate() {
+        let wide = widths(raw);
+        let skip: Vec<usize> = match plans[t].name_col {
+            NameCol::Value(i) | NameCol::Keyed(i) => vec![i],
+            NameCol::Row => Vec::new(),
+        };
+        let mut dims = Vec::new();
+        for (i, h) in raw.columns.iter().enumerate() {
+            if dims.len() >= MAX_DIMENSIONS_PER_TABLE {
+                break;
+            }
+            let c = &prof.columns[i];
+            let repeated = c.non_null >= 2
+                && c.distinct >= 1
+                && c.distinct < c.non_null
+                && c.distinct <= MAX_DIMENSION_VALUES
+                && (c.distinct <= 64 || c.distinct * 2 <= c.non_null);
+            if skip.contains(&i)
+                || prof.primary_key.contains(&i)
+                || plans[t].fks.iter().any(|f| f.0 == i)
+                || c.datatype != Datatype::String
+                || !repeated
+                || wide[i].0 > MAX_DIMENSION_CHARS
+                || wide[i].1 > MAX_DIMENSION_WORDS
+                || is_key_like(h)
+                || is_generic(h)
+            {
+                continue;
+            }
+            let ty = oa_convert::sqlite::table_entity_type(h);
+            if ty == plans[t].row_type {
+                continue;
+            }
+            if !types.contains(&ty) {
+                if types.len() >= MAX_ENTITY_TYPES {
+                    debug!(table = %sources[t].name, column = i, "entity type cap reached; column kept as a property");
+                    continue;
+                }
+                types.push(ty.clone());
+            }
+            let rel = oa_convert::sqlite::fk_relation_name(h, h);
+            dims.push((i, ty, rel));
+        }
+        plans[t].dims = dims;
+    }
+    plans
+}
+
+// ---------------------------------------------------------------------------------------
+// Emission
+// ---------------------------------------------------------------------------------------
+
+fn typed(v: &str, dt: Datatype) -> Option<Value> {
+    match dt {
+        Datatype::Integer => v.parse::<i64>().ok().map(Value::from),
+        Datatype::Decimal => v
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        Datatype::Boolean => match v.to_ascii_lowercase().as_str() {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Datatype::Date | Datatype::DateTime | Datatype::String => {
+            Some(Value::String(v.to_string()))
+        }
+    }
+}
+
+#[derive(Default)]
+struct Facts {
+    entities: Vec<Entity>,
+    index: HashMap<String, usize>,
+    relations: Vec<Relation>,
+    seen: HashSet<String>,
+}
+
+impl Facts {
+    fn add_entity(&mut self, e: Entity) -> String {
+        let id = e.id.clone();
+        if !self.index.contains_key(&id) {
+            self.index.insert(id.clone(), self.entities.len());
+            self.entities.push(e);
+        }
+        id
+    }
+
+    fn add_relation(&mut self, ty: &str, s: &str, t: &str, prov: Provenance) {
+        let id = stable_relation_id(ty, s, t);
+        if self.seen.insert(id.clone()) {
+            self.relations.push(Relation {
+                lineage: Default::default(),
+                id,
+                relation_type: ty.to_string(),
+                source_id: s.to_string(),
+                target_id: t.to_string(),
+                properties: BTreeMap::new(),
+                provenance: vec![prov],
+                confidence: Some(1.0),
+            });
+        }
+    }
+}
+
+fn provenance(evidence: &str, start: usize, end: usize, doc: DocLocator) -> Provenance {
+    let mut p = Provenance::empty(Modality::Text);
+    p.char_start = Some(start);
+    p.char_end = Some(end);
+    p.evidence = Some(evidence.to_string());
+    p.verified = Some(true);
+    p.doc = doc;
+    p
+}
+
+/// A link's provenance: the source text from the row's name cell to the link cell when
+/// short, else the link cell alone; located at the link cell.
+fn link_provenance(
+    src: &Source<'_>,
+    idx: &TextIndex<'_>,
+    from: &Cell,
+    to: &Cell,
+    line: usize,
+    col: usize,
+) -> Provenance {
+    let doc = src.doc_at(idx, to.char_start, line, col);
+    let (s, e) = (
+        from.char_start.min(to.char_start),
+        from.char_end.max(to.char_end),
+    );
+    if e - s <= MAX_RELATION_QUOTE {
+        provenance(idx.slice(s, e), s, e, doc)
+    } else {
+        provenance(
+            idx.slice(to.char_start, to.char_end),
+            to.char_start,
+            to.char_end,
+            doc,
+        )
+    }
+}
+
+struct PendingFk {
+    source: String,
+    table: usize,
+    col: usize,
+    key: String,
+    rel: String,
+    prov: Provenance,
+}
+
+/// Plans and reads every table; the facts carry the induced schema.
+fn induce(sources: &[Source<'_>]) -> Prebuilt {
+    let started = Instant::now();
+    info!(tables = sources.len(), "table schema induction started");
+    let plans = plan_tables(sources);
+    let mut facts = Facts::default();
+    let mut notes: Vec<String> = Vec::new();
+    let mut key_maps: Vec<HashMap<(usize, String), String>> =
+        (0..sources.len()).map(|_| HashMap::new()).collect();
+    let mut pending: Vec<PendingFk> = Vec::new();
+
+    for (t, (src, plan)) in sources.iter().zip(&plans).enumerate() {
+        let idx = TextIndex::new(&src.text);
+        let mut row_no = 0usize;
+        let repair = src.each_row(|row| {
+            let Some((first_col, first)) = row
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
+                .min_by_key(|(_, c)| c.char_start)
+            else {
+                return true;
+            };
+            row_no += 1;
+            let line = idx.locate(first.char_start).1;
+            let cell = |i: usize| row.get(i).and_then(Option::as_ref);
+            let (name, name_cell, name_col) = match plan.name_col {
+                NameCol::Value(i) if cell(i).is_some() => {
+                    let c = cell(i).unwrap();
+                    (c.value.trim().to_string(), c, i)
+                }
+                NameCol::Keyed(i) if cell(i).is_some() => {
+                    let c = cell(i).unwrap();
+                    (format!("{} {}", plan.row_type, c.value.trim()), c, i)
+                }
+                _ => (format!("{} {row_no}", plan.row_type), first, first_col),
+            };
+            let mut properties = BTreeMap::new();
+            properties.insert("name".to_string(), Value::String(name.clone()));
+            for (i, p) in plan.props.iter().enumerate() {
+                let (Some((key, dt)), Some(c)) = (p, cell(i)) else {
+                    continue;
+                };
+                if let Some(v) = typed(c.value.trim(), *dt) {
+                    properties.insert(key.clone(), v);
+                }
+            }
+            let doc = src.doc_at(&idx, name_cell.char_start, line, name_col);
+            let row_id = facts.add_entity(Entity {
+                lineage: Default::default(),
+                id: stable_entity_id(&plan.row_type, &name),
+                entity_type: plan.row_type.clone(),
+                properties,
+                aliases: Vec::new(),
+                provenance: vec![provenance(
+                    idx.slice(name_cell.char_start, name_cell.char_end),
+                    name_cell.char_start,
+                    name_cell.char_end,
+                    doc,
+                )],
+                confidence: Some(1.0),
+            });
+            for &k in &plan.targeted {
+                if let Some(c) = cell(k) {
+                    key_maps[t]
+                        .entry((k, profile::norm_key(&c.value)))
+                        .or_insert_with(|| row_id.clone());
+                }
+            }
+            for (i, ty, rel) in &plan.dims {
+                let Some(c) = cell(*i) else { continue };
+                let value = c.value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let doc = src.doc_at(&idx, c.char_start, line, *i);
+                let mut props = BTreeMap::new();
+                props.insert("name".to_string(), Value::String(value.to_string()));
+                let dim_id = facts.add_entity(Entity {
+                    lineage: Default::default(),
+                    id: stable_entity_id(ty, value),
+                    entity_type: ty.clone(),
+                    properties: props,
+                    aliases: Vec::new(),
+                    provenance: vec![provenance(
+                        idx.slice(c.char_start, c.char_end),
+                        c.char_start,
+                        c.char_end,
+                        doc,
+                    )],
+                    confidence: Some(1.0),
+                });
+                let prov = link_provenance(src, &idx, name_cell, c, line, *i);
+                facts.add_relation(rel, &row_id, &dim_id, prov);
+            }
+            for (i, to, k, rel, _) in &plan.fks {
+                let Some(c) = cell(*i) else { continue };
+                pending.push(PendingFk {
+                    source: row_id.clone(),
+                    table: *to,
+                    col: *k,
+                    key: profile::norm_key(&c.value),
+                    rel: rel.clone(),
+                    prov: link_provenance(src, &idx, name_cell, c, line, *i),
+                });
+            }
+            true
+        });
+        if let Some(w) = repair {
+            notes.push(format!("table {}: {w}", src.name));
+        }
+        if row_no == 0 {
+            notes.push(format!(
+                "table {} has a header row but no data rows; only its schema was induced",
+                src.name
+            ));
+        }
+        debug!(table = %src.name, rows = row_no, sampled = plan.rows_sampled, "table read without a model");
+    }
+
+    let mut unresolved = 0usize;
+    for fk in pending {
+        match key_maps[fk.table].get(&(fk.col, fk.key)) {
+            Some(target) => facts.add_relation(&fk.rel, &fk.source, target, fk.prov),
+            None => unresolved += 1,
+        }
+    }
+    if unresolved > 0 {
+        debug!(
+            unresolved,
+            "foreign key values without a matching row skipped"
+        );
+    }
+
+    let schema = build_schema(sources, &plans);
+    info!(
+        tables = sources.len(),
+        entity_types = schema.entity_types.len(),
+        relation_types = schema.relation_types.len(),
+        entities = facts.entities.len(),
+        relations = facts.relations.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "table schema induced without a model"
+    );
+    Prebuilt {
+        entities: facts.entities,
+        relations: facts.relations,
+        schema: Some(schema),
+        notes,
+    }
+}
+
+fn prop_def(ty: &str, required: bool) -> PropertyDef {
+    PropertyDef {
+        prop_type: ty.to_string(),
+        required,
+        description: None,
+        enum_values: None,
+        unit: None,
+    }
+}
+
+fn entity_def(name: &str, description: String) -> EntityTypeDef {
+    EntityTypeDef {
+        name: name.to_string(),
+        description: Some(description),
+        properties: BTreeMap::from([("name".to_string(), prop_def("string", true))]),
+        keys: Vec::new(),
+        synonyms: Vec::new(),
+        iri: None,
+        iri_source: None,
+        same_as: Vec::new(),
+        subclass_of: None,
+        disjoint_with: Vec::new(),
+        implied_name: false,
+    }
+}
+
+fn relation_def(
+    name: &str,
+    source: &str,
+    target: &str,
+    cardinality: &str,
+    description: String,
+) -> RelationTypeDef {
+    RelationTypeDef {
+        name: name.to_string(),
+        description: Some(description),
+        source: source.to_string(),
+        target: target.to_string(),
+        properties: BTreeMap::new(),
+        cardinality: Some(cardinality.to_string()),
+        iri: None,
+        iri_source: None,
+        same_as: Vec::new(),
+        subclass_of: None,
+    }
+}
+
+fn build_schema(sources: &[Source<'_>], plans: &[Plan]) -> OntologySchema {
+    let mut schema = OntologySchema::default();
+    let mut pos: HashMap<String, usize> = HashMap::new();
+    let mut entity = |schema: &mut OntologySchema, name: &str, desc: String| -> usize {
+        *pos.entry(name.to_string()).or_insert_with(|| {
+            schema.entity_types.push(entity_def(name, desc));
+            schema.entity_types.len() - 1
+        })
+    };
+    for (src, plan) in sources.iter().zip(plans) {
+        let e = entity(
+            &mut schema,
+            &plan.row_type,
+            format!("A row of table {}, induced without a model", src.name),
+        );
+        let def = &mut schema.entity_types[e];
+        for (key, dt) in plan.props.iter().flatten() {
+            def.properties
+                .entry(key.clone())
+                .or_insert_with(|| prop_def(type_str(*dt), false));
+        }
+        if def.keys.is_empty() {
+            def.keys = plan.keys.clone();
+        }
+        for (i, ty, _) in &plan.dims {
+            let header = &src.headers[*i];
+            let d = entity(
+                &mut schema,
+                ty,
+                format!("A value of column {header} of table {}", src.name),
+            );
+            if schema.entity_types[d].keys.is_empty() {
+                schema.entity_types[d].keys = vec!["name".to_string()];
+            }
+        }
+    }
+    let mut rel_seen: HashSet<(String, String, String)> = HashSet::new();
+    for (src, plan) in sources.iter().zip(plans) {
+        for (i, ty, rel) in &plan.dims {
+            if rel_seen.insert((rel.clone(), plan.row_type.clone(), ty.clone())) {
+                schema.relation_types.push(relation_def(
+                    rel,
+                    &plan.row_type,
+                    ty,
+                    "many_to_one",
+                    format!("Column {} of table {}", src.headers[*i], src.name),
+                ));
+            }
+        }
+        for (i, to, _, rel, card) in &plan.fks {
+            let target = &plans[*to].row_type;
+            if rel_seen.insert((rel.clone(), plan.row_type.clone(), target.clone())) {
+                schema.relation_types.push(relation_def(
+                    rel,
+                    &plan.row_type,
+                    target,
+                    card,
+                    format!(
+                        "Foreign key {} of table {} into table {}",
+                        src.headers[*i], src.name, sources[*to].name
+                    ),
+                ));
+            }
+        }
+    }
+    schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn csv_source(text: &str, name: &str) -> Source<'static> {
+        let text: &'static str = Box::leak(text.to_string().into_boxed_str());
+        let (headers, body) = read_tables(text, "text/csv").unwrap().remove(0);
+        Source {
+            text: Cow::Borrowed(text),
+            name: name.to_string(),
+            file: None,
+            locator: None,
+            headers,
+            body,
+        }
+    }
+
+    #[test]
+    fn team_table_gets_dimensions_and_one_entity_per_value() {
+        let src = csv_source(include_str!("../../examples/team.csv"), "team");
+        let p = induce(&[src]);
+        let s = p.schema.unwrap();
+        assert_eq!(s.entity_types[0].name, "Person");
+        assert!(s.entity_types.iter().any(|t| t.name == "Organization"));
+        let orgs = p
+            .entities
+            .iter()
+            .filter(|e| e.entity_type == "Organization")
+            .count();
+        assert_eq!(orgs, 3);
+        assert!(p
+            .relations
+            .iter()
+            .any(|r| r.relation_type == "HAS_ORGANIZATION"));
+        for e in &p.entities {
+            let pr = &e.provenance[0];
+            assert_eq!(pr.verified, Some(true));
+            assert!(pr.doc.line.is_some());
+        }
+    }
+
+    #[test]
+    fn text_index_maps_chars_bytes_and_lines() {
+        let text = "a,é\n가,b\n".repeat(400);
+        let idx = TextIndex::new(&text);
+        let chars: Vec<char> = text.chars().collect();
+        for ch in [0usize, 3, 4, 5, 1000, 2001, chars.len() - 1] {
+            let want: String = chars[ch..ch + 1].iter().collect();
+            assert_eq!(idx.slice(ch, ch + 1), want);
+            let lines = chars[..ch].iter().filter(|c| **c == '\n').count();
+            assert_eq!(idx.locate(ch).1, lines);
+        }
+    }
+
+    #[test]
+    fn cell_names_round_trip() {
+        assert_eq!(col_letters(1), "A");
+        assert_eq!(col_letters(27), "AA");
+        assert_eq!(col_number("AA"), Some(27));
+        assert_eq!(parse_cell("C12"), Some((3, 12)));
+    }
+}

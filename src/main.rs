@@ -516,8 +516,10 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     };
     if args.offline && schema.is_none() && !cli::reads_without_model(&args.file) {
         return Err(
-            "--offline needs --schema: offline mode has no model to induce a schema \
-             with, so pass the types your table maps to (see examples/team.schema.yaml)"
+            "--offline needs --schema for prose: offline mode has no model to read it \
+             with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL), databases, code \
+             and archives work without one; for prose pass the types to extract \
+             (see examples/team.schema.yaml)"
                 .into(),
         );
     }
