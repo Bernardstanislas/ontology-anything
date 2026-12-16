@@ -22,6 +22,11 @@ pub enum EngineError {
     #[error("unprocessable entity: {0}")]
     UnprocessableEntity(String),
 
+    /// The engine panicked on this input: an engine bug, answered as a 422 so the
+    /// client can tell it from a server outage and move on to its next file.
+    #[error("engine bug: {0}")]
+    EnginePanic(String),
+
     #[error("too many requests: {0}")]
     TooManyRequests(String),
 
@@ -48,9 +53,9 @@ impl EngineError {
             | EngineError::InvalidMedia(_)
             | EngineError::InvalidSchema(_) => StatusCode::BAD_REQUEST,
             EngineError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            EngineError::UnprocessableEntity(_) | EngineError::ValidationFailed(_) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            EngineError::UnprocessableEntity(_)
+            | EngineError::ValidationFailed(_)
+            | EngineError::EnginePanic(_) => StatusCode::UNPROCESSABLE_ENTITY,
             EngineError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             EngineError::NotFound(_) => StatusCode::NOT_FOUND,
             EngineError::Provider(_) => StatusCode::BAD_GATEWAY,
@@ -65,6 +70,7 @@ impl EngineError {
             EngineError::InvalidSchema(_) => "INVALID_SCHEMA",
             EngineError::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             EngineError::UnprocessableEntity(_) => "UNPROCESSABLE_ENTITY",
+            EngineError::EnginePanic(_) => "ENGINE_PANIC",
             EngineError::TooManyRequests(_) => "TOO_MANY_REQUESTS",
             EngineError::NotFound(_) => "NOT_FOUND",
             EngineError::Provider(_) => "PROVIDER_ERROR",
@@ -106,9 +112,9 @@ impl From<EngineError> for tonic::Status {
             | EngineError::InvalidMedia(m)
             | EngineError::InvalidSchema(m) => tonic::Status::invalid_argument(m),
             EngineError::PayloadTooLarge(m) => tonic::Status::resource_exhausted(m),
-            EngineError::UnprocessableEntity(m) | EngineError::ValidationFailed(m) => {
-                tonic::Status::failed_precondition(m)
-            }
+            EngineError::UnprocessableEntity(m)
+            | EngineError::ValidationFailed(m)
+            | EngineError::EnginePanic(m) => tonic::Status::failed_precondition(m),
             EngineError::TooManyRequests(m) => tonic::Status::resource_exhausted(m),
             EngineError::NotFound(m) => tonic::Status::not_found(m),
             EngineError::Provider(m) => tonic::Status::unavailable(m),

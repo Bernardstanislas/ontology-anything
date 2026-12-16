@@ -79,11 +79,14 @@ fn split_authors(raw: &str) -> Vec<String> {
         match bytes[i] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
+            // ` and ` is five ASCII bytes, compared as bytes: `i` and `i + 5` then sit next
+            // to ASCII whitespace, so slicing there never splits a multibyte character.
             _ if depth == 0 && i + 5 <= bytes.len() => {
-                let slice = &raw[i..i + 5];
-                let ws_before = slice.as_bytes()[0].is_ascii_whitespace();
-                let ws_after = slice.as_bytes()[4].is_ascii_whitespace();
-                if ws_before && ws_after && slice[1..4].eq_ignore_ascii_case("and") {
+                let w = &bytes[i..i + 5];
+                if w[0].is_ascii_whitespace()
+                    && w[4].is_ascii_whitespace()
+                    && w[1..4].eq_ignore_ascii_case(b"and")
+                {
                     let seg = raw[start..i].trim();
                     if !seg.is_empty() {
                         parts.push(normalize_person(seg));
@@ -328,7 +331,9 @@ fn read_value(
                 }
                 *i += 1;
             }
-            let end = (*i).saturating_sub(1).max(start);
+            // Unclosed at the end of the input: take the rest (`n` is a char boundary;
+            // `n - 1` may sit inside a multibyte character).
+            let end = if depth == 0 { *i - 1 } else { *i };
             text[start..end].to_string()
         } else if bytes[*i] == b'"' {
             *i += 1;
@@ -339,30 +344,18 @@ fn read_value(
                     b'\n' => *line += 1,
                     b'{' => depth += 1,
                     b'}' => depth = depth.saturating_sub(1),
-                    b'"' if depth == 0 => {
-                        let end = *i;
-                        *i += 1;
-                        return {
-                            parts.push(text[start..end].to_string());
-                            // Check for `#` concat after closing quote.
-                            while *i < n && bytes[*i].is_ascii_whitespace() {
-                                if bytes[*i] == b'\n' {
-                                    *line += 1;
-                                }
-                                *i += 1;
-                            }
-                            if *i < n && bytes[*i] == b'#' {
-                                *i += 1;
-                                parts.push(read_value(text, i, line, strings));
-                            }
-                            parts.concat()
-                        };
-                    }
+                    b'"' if depth == 0 => break,
                     _ => {}
                 }
                 *i += 1;
             }
-            text[start..*i].to_string()
+            // `#` concatenation after the closing quote is read by the loop below, not by
+            // recursion, so a long `"a" # "b" # ...` chain cannot overflow the stack.
+            let piece = text[start..*i].to_string();
+            if *i < n {
+                *i += 1;
+            }
+            piece
         } else {
             let start = *i;
             while *i < n

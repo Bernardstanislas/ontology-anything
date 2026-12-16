@@ -1,20 +1,24 @@
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::json;
+use std::any::Any;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
+use tower_http::catch_panic::CatchPanicLayer;
 use uuid::Uuid;
 
 use crate::api::OntologyEngine;
 use crate::error::{EngineError, Result};
 use crate::jobs::remove_spool_file;
+use crate::metrics::EngineMetrics;
 use crate::schema::{ExtractionOptions, OutputFormat};
 
 pub fn router(engine: Arc<OntologyEngine>) -> Router {
+    let guard = panic_guard(engine.metrics.clone());
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -27,7 +31,28 @@ pub fn router(engine: Arc<OntologyEngine>) -> Router {
         .route("/v1/ontology/jobs/{job_id}", delete(cancel_job))
         .route("/v1/ontology/jobs/{job_id}/result", get(get_job_result))
         .layer(DefaultBodyLimit::disable())
+        .layer(guard)
         .with_state(engine)
+}
+
+/// Last safety net: a panic in any handler is answered with the API's usual JSON error
+/// body (`ENGINE_PANIC`, 422) instead of a dropped connection, and counted.
+/// Extraction panics are already caught inside the engine with more detail.
+pub fn panic_guard(
+    metrics: Arc<EngineMetrics>,
+) -> CatchPanicLayer<impl Fn(Box<dyn Any + Send + 'static>) -> Response + Clone> {
+    CatchPanicLayer::custom(move |_payload: Box<dyn Any + Send + 'static>| {
+        metrics
+            .panics_caught
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::error!("HTTP handler panicked; answered as an engine bug (422)");
+        EngineError::EnginePanic(
+            "the server crashed while handling this request; this is an engine bug, \
+             please report it"
+                .to_string(),
+        )
+        .into_response()
+    })
 }
 
 async fn healthz() -> impl IntoResponse {

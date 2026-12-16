@@ -2,12 +2,14 @@ pub mod grpc;
 pub mod http;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use serde_json::Value;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::cache::ContentCache;
@@ -234,6 +236,10 @@ impl OntologyEngine {
         res
     }
 
+    /// The one entry every caller (HTTP, gRPC, CLI, jobs) extracts through. A panic
+    /// anywhere below it (a parser, a strategy, a verifier, the serializer) is caught
+    /// here and answered as [`EngineError::EnginePanic`] (HTTP 422), so one bad input
+    /// never takes a request, a job or a folder run down with it.
     async fn extract_internal(
         self: &Arc<Self>,
         data: Bytes,
@@ -242,6 +248,54 @@ impl OntologyEngine {
         options: ExtractionOptions,
         enforce_sync_duration: bool,
         sink: Option<SharedSink>,
+    ) -> Result<Bytes> {
+        let len = data.len();
+        let kind = input_kind(&filename, content_type.as_deref());
+        let content_hash = ContentCache::hash_bytes(&data);
+        let run = self.extract_unguarded(
+            data,
+            filename,
+            content_type,
+            options,
+            enforce_sync_duration,
+            sink,
+            content_hash.clone(),
+        );
+        match AssertUnwindSafe(run).catch_unwind().await {
+            Ok(res) => res,
+            Err(_payload) => Err(self.caught_panic(&kind, len, &content_hash)),
+        }
+    }
+
+    /// Logs and counts a caught panic, and builds the error the client gets. Neither
+    /// names the file nor quotes its content: only its kind, size and BLAKE3 hash.
+    fn caught_panic(&self, kind: &str, len: usize, content_hash: &str) -> EngineError {
+        self.metrics
+            .panics_caught
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        error!(
+            kind,
+            bytes = len,
+            blake3 = content_hash,
+            "extraction panicked; answered as an engine bug (422)"
+        );
+        let short = content_hash.get(..16).unwrap_or(content_hash);
+        EngineError::EnginePanic(format!(
+            "the engine crashed while reading this {kind} input ({len} bytes, blake3 {short}); \
+             this is an engine bug, not your request: please report it with the hash"
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn extract_unguarded(
+        self: &Arc<Self>,
+        data: Bytes,
+        filename: String,
+        content_type: Option<String>,
+        options: ExtractionOptions,
+        enforce_sync_duration: bool,
+        sink: Option<SharedSink>,
+        content_hash: String,
     ) -> Result<Bytes> {
         // `meta.elapsed_ms` counts from here to serialization: preprocessing, schema
         // induction, the strategy and post-processing, not only the strategy.
@@ -264,8 +318,7 @@ impl OntologyEngine {
         let (detected_modality, detected_mime) =
             crate::preprocess::detect_modality(&data, content_type.as_deref())?;
 
-        // Compute BLAKE3 cache key
-        let content_hash = ContentCache::hash_bytes(&data);
+        // BLAKE3 cache key (the content hash comes from `extract_internal`).
         let schema_hash = options
             .ontology_schema
             .as_ref()
@@ -416,7 +469,13 @@ impl OntologyEngine {
             res
         })
         .await
-        .map_err(|e| EngineError::Internal(format!("preprocess task panicked: {e}")))??;
+        .unwrap_or_else(|e| match e.try_into_panic() {
+            // Re-raised here so `extract_internal` answers it like any other panic.
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => Err(EngineError::Internal(format!(
+                "preprocess task did not finish: {e}"
+            ))),
+        })?;
 
         if enforce_sync_duration {
             let total_ms: u64 = parts.iter().filter_map(|p| p.input.duration_ms).sum();
@@ -933,8 +992,10 @@ impl OntologyEngine {
 
         let engine = Arc::clone(self);
         let jid = job_id.clone();
+        let guard_engine = Arc::clone(self);
+        let guard_jid = job_id.clone();
 
-        tokio::spawn(async move {
+        let worker = async move {
             let sem = engine.jobs.worker_semaphore();
             let _permit = tokio::select! {
                 _ = &mut cancel_rx => {
@@ -945,6 +1006,7 @@ impl OntologyEngine {
                 p = sem.acquire_owned() => match p {
                     Ok(permit) => permit,
                     Err(_) => {
+                        engine.metrics.jobs_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         engine.jobs.fail_job(&jid, "worker pool closed".to_string()).await;
                         return;
                     }
@@ -1030,6 +1092,28 @@ impl OntologyEngine {
                     engine.jobs.fail_job(&jid, e.to_string()).await;
                 }
             }
+        };
+        // Extraction panics come back from `extract_internal` as errors; this catches one
+        // anywhere else in the worker, so the job still ends `failed`, frees its spool
+        // file and its queue slot, and is reaped by the TTL.
+        tokio::spawn(async move {
+            if AssertUnwindSafe(worker).catch_unwind().await.is_err() {
+                let metrics = &guard_engine.metrics;
+                metrics
+                    .panics_caught
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                metrics
+                    .jobs_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                error!(job = %guard_jid, "job worker panicked; job marked failed");
+                guard_engine
+                    .jobs
+                    .fail_job(
+                        &guard_jid,
+                        "engine bug: the job worker crashed; please report it".to_string(),
+                    )
+                    .await;
+            }
         });
 
         Ok(status)
@@ -1046,6 +1130,23 @@ impl OntologyEngine {
             }
         })
     }
+}
+
+/// What an input is, for a panic report: the file extension, else the declared media
+/// type, else `unknown`. Never the file name or content.
+fn input_kind(filename: &str, content_type: Option<&str>) -> String {
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if let Some(ext) = ext {
+        return format!(".{}", ext.to_ascii_lowercase());
+    }
+    content_type
+        .map(|c| c.split(';').next().unwrap_or("").trim())
+        .filter(|c| !c.is_empty() && c.len() <= 80 && c.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// What reading the part's table repaired or left out, the same for every strategy: CSV/TSV
