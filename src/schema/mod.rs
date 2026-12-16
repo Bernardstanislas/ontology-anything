@@ -12,6 +12,7 @@ pub mod load;
 pub mod owl;
 pub mod rdfxml;
 pub mod sql;
+pub mod table_induce;
 pub mod turtle;
 pub mod vocab;
 pub(crate) mod xml;

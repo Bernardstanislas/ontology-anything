@@ -68,7 +68,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 | **One endpoint for documents and media** | Upload text, PDF, Word, PowerPoint, Excel (including 97-2003 DOC, PPT and XLS), Outlook MSG, Hancom HWP and HWPX, OpenDocument (ODT, ODS, ODP), RTF, EPUB, e-mail (EML, MBOX), ZIP/TAR/TAR.GZ archives, SQLite databases, SQL schemas, source code, chat exports, calendars, contacts, notebooks, RSS/Atom feeds, BibTeX, maps, Parquet, images, audio, or video over HTTP or gRPC. Magic-byte detection routes each file to a Rust-native preprocessor. |
 | **Schema-first** | Any domain, not just people and places. Types, descriptions, typed properties, enums, cardinality and constraints all come from your schema. `strict` enforces it, `hybrid` adds model-suggested extensions on the side, `auto` induces one for you, and `open` extracts as if there were no schema, so you can set its facts beside a `strict` run and catch a rule that bent them. |
 | **Grounded provenance** | Every entity and relation keeps its source: character offsets, PDF pages, slides, sheet cells, frame indices, audio and video timestamps. |
-| **Proof before output** | Rust parsers and a schema-compiled symbolic pass handle tables and plain declarative sentences with zero AI calls. A model's fact survives only if Rust finds it in the cited source; anything else lands in `held` with a reason. |
+| **Proof before output** | Tables need no schema and no model: Rust induces one from the columns (row type, typed properties, repeated values as entities, foreign keys between sheets and files) and reads every row with zero AI calls. A schema-compiled symbolic pass handles plain declarative sentences the same way. A model's fact survives only if Rust finds it in the cited source; anything else lands in `held` with a reason. |
 | **Accurate on public data, cold** | With the cache off, on 200 human-annotated documents nobody here wrote across 7 languages: Re-DocRED entity F1 `0.889` and relation F1 `0.620` (2.4× the naive baseline), KLUE-NER entity F1 `0.880` (+2.7pp over v16), CrossRE entity F1 `0.895` and relation F1 `0.586` (+3.7pp over v16), RED-FM multilingual entity F1 `0.736` (+1.0pp over v16) and relation F1 `0.386` (**0.7131** mean F1 on strictly fixed `google/gemini-3-flash-preview` + TypeSafe `Jev` at `$0.007389/doc`), with **0.00%** combined unsupported facts (**0 / 2,757**, ∞× lower than v1). On 200 held-out documents no version was tuned on, mean F1 is `0.644` (relation precision `0.553`, 0 unsupported facts). With a schema of your own, relation F1 is `0.25`–`0.30` and `0.5`–`1.6%` of facts are unsupported ([details](#held-out-check)). |
 | **Built for bursts** | Semaphore backpressure answers `429` instead of queuing forever. Large media streams to disk through the async Job API. |
 | **Swap the algorithm** | One flag changes how facts are found: `--strategy grounded_v16`, or `--strategy ./my_algo.py` for [your own algorithm](#bring-your-own-algorithm) in Python, JS, Ruby, shell or a binary. 17 built-in pipelines (`grounded_v17` default, back to `map_reduce_v1`) stay registered side by side. Input handling, caching, evidence checks and output stay the same. [How swapping works](#swap-anything) |
@@ -83,10 +83,11 @@ cargo install --git https://github.com/gogoymh/ontology-anything   # or download
 ontology-anything doctor                                           # shows anything your machine is missing
 ```
 
-You can try it without an API key. From a clone, run it offline and Rust parses CSV, TSV, JSON, JSONL, YAML, TOML, XML, and HTML or Markdown tables with zero model calls. Headings and paragraphs around a table are skipped with a warning. A file declared as CSV or TSV keeps a short row and a long row, skips a title line and a `sep=` line, and gives a blank or repeated header its own name. `meta.warnings` counts each of those repairs and does not quote a cell:
+You can try it without an API key. From a clone, run it offline and Rust parses CSV, TSV, JSON, JSONL, YAML, TOML, XML, and HTML or Markdown tables and spreadsheets with zero model calls. Without `--schema`, the schema comes from the columns: `organization` values become `Organization` entities, and `orders.customer_id` links to `customers.csv`. Headings and paragraphs around a table are skipped with a warning. A file declared as CSV or TSV keeps a short row and a long row, skips a title line and a `sep=` line, and gives a blank or repeated header its own name. `meta.warnings` counts each of those repairs and does not quote a cell:
 
 ```bash
-ontology-anything extract examples/team.csv --schema examples/team.schema.yaml --offline
+ontology-anything extract examples/team.csv --offline                                 # schema induced from the columns
+ontology-anything extract examples/team.csv --schema examples/team.schema.yaml --offline  # or your own types
 ```
 
 Prose, images, audio, and video go through a model on OpenRouter. Video also needs **`ffmpeg`** on your `PATH`.
@@ -191,7 +192,7 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 
 | Kind | Formats | Each fact points to |
 |---|---|---|
-| Text | TXT, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, HTML, XHTML, TOML, in UTF-8, UTF-16 or a legacy encoding such as CP949 or Shift_JIS. Tables and records parse deterministically with zero model calls. | Character offsets |
+| Text | TXT, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, HTML, XHTML, TOML, in UTF-8, UTF-16 or a legacy encoding such as CP949 or Shift_JIS. Tables and records parse deterministically with zero model calls; without a schema, one is induced from the columns. | Character offsets, or line |
 | Documents | PDF | Page, in reading order across columns; table rows as `cell \| cell`. Charts, diagrams and photos on a text page go to the vision model with their page, picture number and box (`image`, `image_bbox`); icons, thin rules and a logo repeated on every page are skipped. A scanned page goes through the image path. |
 | | DOCX | Paragraph and the heading above it. Multi-row tables go through the table parser with zero model calls. |
 | | DOC (Word 97-2003) | Paragraph. Table rows come out as `cell \| cell`, including empty cells, and go through the table parser with zero model calls. A link or other field keeps only its visible text. |

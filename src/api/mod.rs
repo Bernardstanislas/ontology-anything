@@ -372,6 +372,79 @@ impl OntologyEngine {
             }
         }
 
+        // Tables read without a model when there is no schema and no model to induce one:
+        // offline at once; online when the model call fails (no key, no network).
+        let mut parts = parts;
+        let tables = options.ontology_schema.is_none()
+            && options.schema_mode == crate::schema::SchemaMode::Auto
+            && crate::schema::table_induce::table_only(&parts);
+        if tables && provider.name() == crate::provider::offline::OFFLINE_PROVIDER {
+            info!(file = %filename, "offline: table schema induced without a model");
+            crate::schema::table_induce::induce_parts(&mut parts, &filename, None);
+            return self
+                .run_parts(
+                    parts,
+                    options,
+                    provider,
+                    strategy,
+                    verifier,
+                    filename,
+                    content_hash,
+                    cache_key,
+                )
+                .await;
+        }
+        let backup = tables.then(|| parts.clone());
+        let res = self
+            .run_parts(
+                parts,
+                options.clone(),
+                provider.clone(),
+                strategy.clone(),
+                verifier.clone(),
+                filename.clone(),
+                content_hash.clone(),
+                cache_key,
+            )
+            .await;
+        match (res, backup) {
+            (Err(EngineError::Provider(e)), Some(mut parts)) => {
+                warn!(file = %filename, error = %e, "model unavailable; table schema induced without a model");
+                let note = format!(
+                    "the model could not be reached ({e}), so the table schema was induced without a model"
+                );
+                crate::schema::table_induce::induce_parts(&mut parts, &filename, Some(note));
+                // Not cached: the next run with a reachable model should use it.
+                self.run_parts(
+                    parts,
+                    options,
+                    provider,
+                    strategy,
+                    verifier,
+                    filename,
+                    content_hash,
+                    String::new(),
+                )
+                .await
+            }
+            (res, _) => res,
+        }
+    }
+
+    /// Runs the strategy over preprocessed parts and serializes the result. An empty
+    /// `cache_key` keeps the result out of the cache.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_parts(
+        self: &Arc<Self>,
+        parts: Vec<crate::preprocess::LocatedInput>,
+        options: ExtractionOptions,
+        provider: Arc<dyn ModelProvider>,
+        strategy: Arc<dyn ExtractionStrategy>,
+        verifier: Arc<dyn Verifier>,
+        filename: String,
+        content_hash: String,
+        cache_key: String,
+    ) -> Result<Bytes> {
         let watch = Arc::new(crate::provider::TruncationWatch::new(provider));
         let ctx = PipelineContext {
             provider: watch.clone(),
@@ -612,7 +685,7 @@ impl OntologyEngine {
 
     /// Caches a serialized result and hands it back.
     fn store(&self, cache_key: String, serialized: Bytes) -> Bytes {
-        if self.cache.enabled() {
+        if self.cache.enabled() && !cache_key.is_empty() {
             self.cache.insert(cache_key, serialized.clone());
         }
         serialized

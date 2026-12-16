@@ -171,8 +171,9 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 }
 
 /// True when the file at `path` is read without a model, so `--offline` needs no
-/// schema: source code, notebooks, chat exports, calendars, contacts, GeoJSON, GPX and
-/// ZIP archives (whose prose files are skipped offline).
+/// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
+/// is induced from the columns), source code, notebooks, chat exports, calendars,
+/// contacts, GeoJSON, GPX and ZIP archives (whose prose files are skipped offline).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
     {
@@ -200,6 +201,7 @@ pub fn reads_without_model(path: &Path) -> bool {
                 crate::preprocess::structured::is_archive_mime(&mime)
                     || mime == crate::preprocess::structured::SQLITE_MIME
                     || oa_convert::Kind::from_mime(&mime).is_some()
+                    || is_table_input(&data, ct, path)
             }
             Err(_) => false,
         };
@@ -211,6 +213,16 @@ pub fn reads_without_model(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// True when the file holds only tables, whose schema is induced without a model.
+#[cfg(feature = "documents")]
+fn is_table_input(data: &[u8], ct: Option<&str>, path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let cfg = crate::config::PreprocessingConfig::default();
+    crate::preprocess::preprocess_parts_named(data, ct, name.as_deref(), &cfg)
+        .map(|parts| crate::schema::table_induce::table_only(&parts))
+        .unwrap_or(false)
 }
 
 /// True for `http://` and `https://` inputs.

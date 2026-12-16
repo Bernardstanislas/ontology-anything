@@ -601,7 +601,8 @@ pub(crate) fn parse_create_table(name: &str, sql: &str) -> TableDef {
 // Naming & graph building
 // ---------------------------------------------------------------------------------------
 
-fn singularize(word: &str) -> String {
+/// Singular, lower-case form of an English plural (`categories` -> `category`).
+pub fn singularize(word: &str) -> String {
     let w = word.to_ascii_lowercase();
     match w.as_str() {
         "people" => return "person".to_string(),
@@ -629,7 +630,7 @@ fn singularize(word: &str) -> String {
 }
 
 /// `order_items` -> `OrderItem`, `customers` -> `Customer`.
-pub(crate) fn table_entity_type(table: &str) -> String {
+pub fn table_entity_type(table: &str) -> String {
     let parts: Vec<&str> = table
         .split(|c: char| !c.is_alphanumeric())
         .filter(|p| !p.is_empty())
@@ -655,7 +656,7 @@ pub(crate) fn table_entity_type(table: &str) -> String {
 }
 
 /// `customer_id` -> `HAS_CUSTOMER`, `author_id` -> `HAS_AUTHOR`, `org` -> `ORG`.
-fn fk_relation_name(fk_col: &str, target_table: &str) -> String {
+pub fn fk_relation_name(fk_col: &str, target_table: &str) -> String {
     let lower = fk_col.to_ascii_lowercase();
     let stem = lower
         .strip_suffix("_id")
@@ -684,6 +685,21 @@ fn fk_relation_name(fk_col: &str, target_table: &str) -> String {
     }
 }
 
+/// Column names that hold a row's display name, best first.
+pub const ROW_NAME_COLUMNS: &[&str] = &[
+    "name",
+    "full_name",
+    "fullname",
+    "title",
+    "label",
+    "display_name",
+    "username",
+    "email",
+    "slug",
+    "code",
+    "sku",
+];
+
 fn pick_row_name(
     cols: &[String],
     vals: &[SqlVal],
@@ -691,20 +707,7 @@ fn pick_row_name(
     ty: &str,
     rowid: i64,
 ) -> String {
-    const NAME_COLS: &[&str] = &[
-        "name",
-        "full_name",
-        "fullname",
-        "title",
-        "label",
-        "display_name",
-        "username",
-        "email",
-        "slug",
-        "code",
-        "sku",
-    ];
-    for wanted in NAME_COLS {
+    for wanted in ROW_NAME_COLUMNS {
         if let Some(i) = cols.iter().position(|c| c.eq_ignore_ascii_case(wanted)) {
             if let Some(s) = vals.get(i).and_then(SqlVal::as_str_lossy) {
                 let s = s.trim();

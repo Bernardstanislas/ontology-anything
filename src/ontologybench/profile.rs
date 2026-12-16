@@ -276,7 +276,7 @@ fn singular(s: &str) -> String {
 const KEY_SUFFIXES: &[&str] = &["id", "key", "code", "no", "nr", "number", "num", "sk", "pk"];
 
 /// How much a column name reads like an identifier of its table.
-fn key_name_score(col: &str, table: &str) -> i32 {
+pub fn key_name_score(col: &str, table: &str) -> i32 {
     let c = compact(col);
     let mut s = 0;
     if c == "id" || c == "key" {
