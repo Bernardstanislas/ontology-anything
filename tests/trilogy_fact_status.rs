@@ -8,10 +8,10 @@
 //! model is a mock (no network) that marks the old rent and the taxi fare, and also marks
 //! the groceries without any correction in the source, which the engine must not trust.
 //!
-//! The `auto_ontology_mcp` output is loaded into a small stand-in of the store's
-//! `add_records` (rows matched by key whatever their status, `null` clearing a column,
-//! `_status` kept as the row's status, changed values moved to a history), and the sum
-//! over rows whose `_status` is not `superseded` or `retracted` must be 1,500.
+//! The `auto_ontology_mcp` output (contract 1.5, AOM-231) is loaded into a small stand-in
+//! of the store's `add_records` (a record matched to the current row of its key, a
+//! superseded or retracted version kept as a row of its own that names its successor),
+//! and the sum over rows whose `_status` is not `superseded` or `retracted` must be 1,500.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -28,6 +28,10 @@ Rent 1,000 paid on 2026-11-01. Correction: the rent was 1,200, not 1,000.\n\
 Taxi fare 50 paid on 2026-11-03. The taxi fare claim was withdrawn because it was a duplicate.\n\
 Groceries 300 paid on 2026-11-05.\n\
 Rent was paid from Checking until 2026-11-15. From 2026-11-15 rent is paid from Savings.\n";
+
+/// December's rent, first written as 900 and then corrected to 1,000.
+const RENT_FIX: &str = "December expenses for the household.\n\
+Rent 900 paid on 2026-12-01. Correction: the rent was 1,000, not 900.\n";
 
 /// The same household without any correction or withdrawal.
 const PLAIN: &str = "November expenses for the household.\n\
@@ -65,6 +69,14 @@ fn reply(user: &str) -> Value {
         ents.push(json!({"id": "rent", "type": "Expense", "name": "Rent",
             "properties": {"amount": 1200, "paid_on": "2026-11-01"},
             "evidence": "the rent was 1,200"}));
+    }
+    if user.contains("Rent 900") {
+        ents.push(json!({"id": "rent_old", "type": "Expense", "name": "Rent",
+            "properties": {"amount": 900, "paid_on": "2026-12-01"},
+            "status": "superseded", "evidence": "Rent 900 paid on 2026-12-01"}));
+        ents.push(json!({"id": "rent", "type": "Expense", "name": "Rent",
+            "properties": {"amount": 1000, "paid_on": "2026-12-01"},
+            "evidence": "the rent was 1,000"}));
     }
     if user.contains("Taxi fare 50") {
         ents.push(json!({"id": "taxi", "type": "Expense", "name": "Taxi fare",
@@ -139,12 +151,20 @@ struct Row {
     status: String,
     retracted_reason: Option<String>,
     history: Vec<BTreeMap<String, Value>>,
+    /// Index of the row that replaced this one.
+    superseded_by: Option<usize>,
 }
 
-/// auto-ontology-mcp's `add_records` as far as this test needs it: a row matches by its
-/// key columns (`lower(trim())`) whatever its status; a match updates the given columns
-/// (`null` clears one) and moves the old values to the history; `_status` and
-/// `_retracted_reason` are kept when given, and a new row is `unverified` by default.
+fn is_current(status: &str) -> bool {
+    !matches!(status, "superseded" | "retracted")
+}
+
+/// auto-ontology-mcp's `add_records` since AOM-231, as far as this test needs it: a
+/// record matches the current row of its key columns (`lower(trim())`) and updates it,
+/// moving the old values to the history; a record that states `superseded` or `retracted`
+/// lands on a retired row with the same values or becomes a new row, never the current
+/// one; `_superseded_by: {"keys": {...}}` is resolved to the current row of those keys
+/// once the batch is written. A new row is `unverified` by default.
 fn load(out: &Value) -> BTreeMap<String, Vec<Row>> {
     let mut store: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     let keys_of = |entity: &str| -> Vec<String> {
@@ -157,33 +177,37 @@ fn load(out: &Value) -> BTreeMap<String, Vec<Row>> {
             .map(|k| k.iter().map(|x| x.as_str().unwrap().to_string()).collect())
             .unwrap_or_default()
     };
+    let norm = |v: &Value| v.as_str().unwrap().trim().to_lowercase();
     for batch in out["records"].as_array().unwrap() {
         let entity = batch["entity"].as_str().unwrap();
         let keys = keys_of(entity);
         assert!(!keys.is_empty(), "{entity} states its keys");
         let rows = store.entry(entity.to_string()).or_default();
+        let mut pending: Vec<(usize, Vec<String>)> = Vec::new();
         for rec in batch["records"].as_array().unwrap() {
             let rec = rec.as_object().unwrap();
-            let key: Vec<String> = keys
-                .iter()
-                .map(|k| rec[k].as_str().unwrap().trim().to_lowercase())
-                .collect();
-            let at = rows.iter().position(|r| {
-                keys.iter()
-                    .map(|k| r.values[k].as_str().unwrap().trim().to_lowercase())
-                    .collect::<Vec<_>>()
-                    == key
-            });
-            let row = match at {
-                Some(i) => &mut rows[i],
-                None => {
-                    rows.push(Row {
-                        status: "unverified".into(),
-                        ..Default::default()
-                    });
-                    rows.last_mut().unwrap()
-                }
+            let key: Vec<String> = keys.iter().map(|k| norm(&rec[k])).collect();
+            let row_key = |r: &Row| keys.iter().map(|k| norm(&r.values[k])).collect::<Vec<_>>();
+            let given = |r: &Row| {
+                rec.iter()
+                    .filter(|(k, _)| !k.starts_with('_'))
+                    .all(|(k, v)| r.values.get(k) == Some(v))
             };
+            let retired = rec
+                .get("_status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !is_current(s));
+            let at = rows.iter().position(|r| {
+                row_key(r) == key && is_current(&r.status) != retired && (!retired || given(r))
+            });
+            let i = at.unwrap_or_else(|| {
+                rows.push(Row {
+                    status: "unverified".into(),
+                    ..Default::default()
+                });
+                rows.len() - 1
+            });
+            let row = &mut rows[i];
             let mut previous = BTreeMap::new();
             for (k, v) in rec.iter().filter(|(k, _)| !k.starts_with('_')) {
                 let old = row.values.insert(k.clone(), v.clone());
@@ -200,6 +224,20 @@ fn load(out: &Value) -> BTreeMap<String, Vec<Row>> {
             if let Some(r) = rec.get("_retracted_reason").and_then(Value::as_str) {
                 row.retracted_reason = Some(r.to_string());
             }
+            if let Some(by) = rec.get("_superseded_by") {
+                let by = by["keys"].as_object().expect("_superseded_by names keys");
+                pending.push((i, keys.iter().map(|k| norm(&by[k])).collect()));
+            }
+        }
+        for (i, key) in pending {
+            let target = rows
+                .iter()
+                .position(|r| {
+                    is_current(&r.status)
+                        && keys.iter().map(|k| norm(&r.values[k])).collect::<Vec<_>>() == key
+                })
+                .expect("_superseded_by matches a current row");
+            rows[i].superseded_by = Some(target);
         }
     }
     store
@@ -211,15 +249,11 @@ fn amount(v: &Value) -> f64 {
         .unwrap_or_else(|| panic!("amount {v} is a number"))
 }
 
-fn is_current(status: &str) -> bool {
-    !matches!(status, "superseded" | "retracted")
-}
-
 #[tokio::test]
 async fn current_facts_add_up_to_1500_in_the_store() {
     let (engine, prompts) = engine();
     let out = extract(&engine, EXPENSES, OutputFormat::AutoOntologyMcp).await;
-    assert_eq!(out["meta"]["contract_version"], "1.4");
+    assert_eq!(out["meta"]["contract_version"], "1.5");
     assert!(
         prompts
             .lock()
@@ -231,6 +265,14 @@ async fn current_facts_add_up_to_1500_in_the_store() {
 
     let store = load(&out);
     let expenses = &store["Expense"];
+    assert!(
+        out["meta"]["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|w| !w.as_str().unwrap_or_default().contains("_note")),
+        "no version travels in a note"
+    );
     let current: f64 = expenses
         .iter()
         .filter(|r| is_current(&r.status))
@@ -259,18 +301,30 @@ async fn current_facts_add_up_to_1500_in_the_store() {
             .find(|r| r.values["name"] == name)
             .unwrap_or_else(|| panic!("{name} row in {expenses:#?}"))
     };
-    let rent = row("Rent");
+    let rents: Vec<(usize, &Row)> = expenses
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.values["name"] == "Rent")
+        .collect();
+    assert_eq!(rents.len(), 2, "{expenses:#?}");
+    let (now_at, rent) = rents
+        .iter()
+        .copied()
+        .find(|(_, r)| is_current(&r.status))
+        .expect("a current rent");
     assert_eq!(rent.status, "unverified");
     assert_eq!(amount(&rent.values["amount"]), 1200.0);
-    assert_eq!(
-        rent.history
-            .iter()
-            .filter_map(|h| h.get("amount"))
-            .map(amount)
-            .collect::<Vec<_>>(),
-        vec![1000.0],
-        "the corrected rent is kept in the row's history"
+    assert!(
+        rent.history.is_empty(),
+        "the old value is not written over the current row"
     );
+    let (_, old) = rents
+        .iter()
+        .copied()
+        .find(|(_, r)| r.status == "superseded")
+        .expect("the corrected rent keeps a row of its own");
+    assert_eq!(amount(&old.values["amount"]), 1000.0);
+    assert_eq!(old.superseded_by, Some(now_at));
     let taxi = row("Taxi fare");
     assert_eq!(taxi.status, "retracted");
     assert!(
@@ -301,6 +355,42 @@ async fn current_facts_add_up_to_1500_in_the_store() {
     };
     assert_eq!(to("Checking")["status"], "superseded");
     assert!(to("Savings").get("status").is_none());
+}
+
+#[tokio::test]
+async fn retired_rows_travel_with_superseded_by() {
+    let (engine, _) = engine();
+    let out = extract(&engine, RENT_FIX, OutputFormat::AutoOntologyMcp).await;
+    let batch = out["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["entity"] == "Expense")
+        .expect("Expense batch");
+    let rows = batch["records"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "one row per version: {rows:#?}");
+    let (current, old) = (&rows[0], &rows[1]);
+    assert_eq!(amount(&current["amount"]), 1000.0, "current record first");
+    assert!(current.get("_status").is_none() && current.get("_superseded_by").is_none());
+    assert_eq!(amount(&old["amount"]), 900.0);
+    assert_eq!(old["_status"], "superseded");
+    assert_eq!(
+        old["_superseded_by"]["keys"],
+        json!({"name": current["name"]}),
+        "the old version names the current record by its key"
+    );
+    assert_eq!(current["name"], old["name"], "one key");
+
+    let store = load(&out);
+    let rents = &store["Expense"];
+    assert_eq!(rents.len(), 2);
+    assert_eq!(rents[1].superseded_by, Some(0));
+    let current_sum: f64 = rents
+        .iter()
+        .filter(|r| is_current(&r.status))
+        .map(|r| amount(&r.values["amount"]))
+        .sum();
+    assert_eq!(current_sum, 1000.0);
 }
 
 #[tokio::test]
@@ -336,6 +426,21 @@ async fn statuses_reach_the_property_graph_and_the_loss_report() {
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_eq!(ended[0]["status"], "superseded");
     assert_eq!(ended[0]["properties"]["valid_until"], "2026-11-15");
+    // PAID_FROM is many_to_one: the rent has one current account, the ended edge is
+    // marked. Meta Ontology Lean's closed-world check reads every edge whatever its
+    // `status`, so the README says to drop retired facts before it.
+    let mut current_paid_from: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in pg["relations"].as_array().unwrap() {
+        if r["type"] == "PAID_FROM" && r.get("status").is_none() {
+            *current_paid_from
+                .entry(r["source_id"].as_str().unwrap())
+                .or_default() += 1;
+        }
+    }
+    assert!(
+        !current_paid_from.is_empty() && current_paid_from.values().all(|&n| n == 1),
+        "{current_paid_from:?}"
+    );
     assert_eq!(
         pg["meta"]["loss_report"]["fact_status"],
         json!({"kept": 3, "total": 3})
@@ -405,11 +510,16 @@ from auto_ontology_mcp.knowledge import KNOWLEDGE_DS
 from auto_ontology_mcp.service import OntologyService
 from auto_ontology_mcp.trilogy import ingest_ontology_anything
 svc = OntologyService(Settings.from_env())
-ingest_ontology_anything(svc, json.load(open(sys.argv[1])))
-sql = "SELECT SUM(amount) AS s FROM {} WHERE _status NOT IN ('superseded','retracted')"
-print(json.dumps(svc.run_sql(sql.format(sys.argv[2]), datasource=KNOWLEDGE_DS), default=str))
-all_rows = "SELECT name, amount, _status, _retracted_reason, _value_history FROM {}"
-print(json.dumps(svc.run_sql(all_rows.format(sys.argv[2]), datasource=KNOWLEDGE_DS), default=str))
+payload = json.load(open(sys.argv[1]))
+first = ingest_ontology_anything(svc, payload)
+second = ingest_ontology_anything(svc, payload)
+q = lambda sql: svc.run_sql(sql.format(sys.argv[2]), datasource=KNOWLEDGE_DS)["rows"]
+print(json.dumps({
+    "sum": q("SELECT SUM(amount) AS s FROM {} WHERE _status NOT IN ('superseded','retracted')"),
+    "rows": q("SELECT id, name, amount, _status, _superseded_by, _retracted_reason FROM {} ORDER BY id"),
+    "first": first["records"], "second": second["records"],
+    "stale": len(first.get("stale_facts", [])) + len(second.get("stale_facts", [])),
+}, default=str))
 "#;
     let python = std::env::var("AOM_PYTHON").unwrap_or_else(|_| "python3".into());
     let run = std::process::Command::new(python)
@@ -417,17 +527,41 @@ print(json.dumps(svc.run_sql(all_rows.format(sys.argv[2]), datasource=KNOWLEDGE_
         .env("AUTO_ONTOLOGY_HOME", dir.path())
         .output()
         .expect("python runs");
-    let text = String::from_utf8_lossy(&run.stdout);
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let sum = text.lines().next().unwrap_or_default();
-    assert!(sum.contains("1500"), "{text}");
-    // The old rent and the withdrawn taxi fare are still in the store.
-    assert!(
-        text.contains("retracted") && text.contains("1000"),
-        "{text}"
-    );
+    let res: Value = serde_json::from_slice(&run.stdout).expect("JSON");
+    assert!(res["sum"].to_string().contains("1500"), "{res}");
+    assert_eq!(res["stale"], 0, "{res}");
+    // The old rent is a row of its own that points at the current one; the withdrawn
+    // taxi fare keeps its reason.
+    let rows = res["rows"].as_array().unwrap();
+    let cell = |r: &Value, i: usize| {
+        r.as_array().map(|a| a[i].clone()).unwrap_or_else(|| {
+            r[[
+                "id",
+                "name",
+                "amount",
+                "_status",
+                "_superseded_by",
+                "_retracted_reason",
+            ][i]]
+                .clone()
+        })
+    };
+    let rent_now = rows
+        .iter()
+        .find(|r| cell(r, 1) == "Rent" && cell(r, 3) != "superseded")
+        .expect("current rent");
+    let rent_old = rows
+        .iter()
+        .find(|r| cell(r, 1) == "Rent" && cell(r, 3) == "superseded")
+        .expect("old rent row");
+    assert_eq!(cell(rent_old, 4), cell(rent_now, 0), "{res}");
+    assert!(rows.iter().any(|r| cell(r, 3) == "retracted"), "{res}");
+    // Loading the same document again adds no row (rows are read after both loads).
+    assert_eq!(res["second"]["Expense"]["inserted"], 0, "{res}");
+    assert_eq!(rows.len(), 4, "{res}");
 }

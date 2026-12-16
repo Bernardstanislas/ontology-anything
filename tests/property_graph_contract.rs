@@ -504,3 +504,96 @@ fn different_from_contract_copy_matches_meta_ontology_lean() {
         serde_json::json!(["Alex Chen", "Chen"])
     );
 }
+
+/// Meta Ontology Lean (MOL-93, 222794e) checks SHACL shapes and `property_graph`
+/// constraints in closed world. `closed_world/` holds its fixtures: `--schema` reads the
+/// shapes with no warning and keeps every rule as the schema states it, and the staff
+/// `property_graph.json` (and its violating variant) is a `property_graph` document: every
+/// key path is one the example has, and its `required` email is the rule both sides check.
+#[test]
+fn mol_closed_world_fixtures() {
+    use ontology_engine::ir::{Entity, Relation};
+    use ontology_engine::pipeline::validator::validate_graph;
+    use ontology_engine::schema::load::schema_from_text;
+    use ontology_engine::schema::{OntologySchema, SchemaMode};
+
+    let cw = format!("{DIR}/closed_world");
+    let raw =
+        std::fs::read_to_string(format!("{}/{cw}/shapes.ttl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let (schema, warnings, _) = schema_from_text(&raw, "ttl").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let prop = |ty: &str, p: &str| {
+        schema
+            .entity_types
+            .iter()
+            .find(|t| t.name == ty)
+            .and_then(|t| t.properties.get(p))
+            .unwrap_or_else(|| panic!("{ty}.{p} in {schema:#?}"))
+            .clone()
+    };
+    // sh:minCount 1 + sh:datatype xsd:string
+    let email = prop("Customer", "email");
+    assert!(email.required && email.prop_type == "string", "{email:?}");
+    // sh:in
+    assert_eq!(
+        prop("Order", "status").enum_values,
+        Some(vec!["open".into(), "paid".into(), "cancelled".into()])
+    );
+    // sh:datatype xsd:decimal
+    assert_eq!(prop("Order", "total").prop_type, "number");
+    // sh:class + sh:maxCount 1 -> a many_to_one relation; sh:minCount 1 -> relation_count
+    let rel = schema
+        .relation_types
+        .iter()
+        .find(|r| r.source == "Order" && r.target == "Customer")
+        .expect("Order -> Customer relation");
+    assert_eq!(rel.cardinality.as_deref(), Some("many_to_one"));
+    assert!(
+        schema.constraints.iter().any(|c| c.kind == "relation_count"
+            && c.target == "Order"
+            && c.params["min"] == 1
+            && c.params["relation"] == rel.name.as_str()),
+        "{:?}",
+        schema.constraints
+    );
+    // The same through the CLI: no warning in meta.
+    let out = extract(&[
+        &format!("{cw}/../team.csv"),
+        "--schema",
+        &format!("{cw}/shapes.ttl"),
+    ]);
+    let ws = out["meta"]["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(ws.is_empty(), "{ws:?}");
+
+    let example = shape_of(&example());
+    for (file, broken) in [
+        ("property_graph.json", false),
+        ("violating/property_graph.json", true),
+    ] {
+        let doc = pinned(&format!("closed_world/{file}"));
+        let extra: Vec<String> = shape_of(&doc).difference(&example).cloned().collect();
+        assert!(
+            extra.is_empty(),
+            "{file}: key paths the contract does not have: {extra:?}"
+        );
+        let schema: OntologySchema = serde_json::from_value(doc["schema"].clone())
+            .unwrap_or_else(|e| panic!("{file}: schema: {e}"));
+        schema.validate().unwrap_or_else(|e| panic!("{file}: {e}"));
+        let ents: Vec<Entity> = serde_json::from_value(doc["entities"].clone()).unwrap();
+        let rels: Vec<Relation> = serde_json::from_value(doc["relations"].clone()).unwrap();
+        assert_eq!(ents.len(), 2, "{file}");
+        let missing: Vec<String> = validate_graph(&schema, SchemaMode::Strict, &ents, &rels)
+            .into_iter()
+            .filter(|v| v.code == "MISSING_REQUIRED_PROPERTY")
+            .map(|v| v.item_id)
+            .collect();
+        let want: Vec<String> = if broken { vec!["e2".into()] } else { vec![] };
+        assert_eq!(
+            missing, want,
+            "{file}: Ben Cho has no email in the violating copy"
+        );
+    }
+}

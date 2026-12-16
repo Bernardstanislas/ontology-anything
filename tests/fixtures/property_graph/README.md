@@ -78,3 +78,15 @@ and reports. Rule keys under `schema` (`disjoint_with`, a property's `unit`) app
 when the input schema states them, so they leave `example.json` and the version as they
 are. `tests/schema_rules.rs` also runs `held.txt` in `--mode open` beside `strict`: open
 mode withholds the schema, so `TAKES` comes out in the document's direction.
+
+`closed_world/` holds Meta Ontology Lean's closed-world fixtures at `222794eceea112f98627254abd3db0e642a3e94c`
+(MOL-93, read SHACL shapes and check constraints in closed world), copied byte for byte:
+`shapes.ttl`, `data.ttl` and `property_graph.json` from `Tests/data/closed-world-ok/ontologies/`
+(`shop/shapes.ttl`, `shop/data.ttl`, `staff/property_graph.json`), and `violating/data.ttl` and
+`violating/property_graph.json` from `Tests/data/closed-world/ontologies/`, where Bob has no
+email, Carol has two, order `o2` points at a product with status `lost` and total `ten`,
+and Ben Cho has no email. Both folders
+share the same `shapes.ttl`. `tests/property_graph_contract.rs` (`mol_closed_world_fixtures`)
+reads the shapes with `--schema` and checks that both staff documents use only key paths
+`example.json` has. MOL's reader ignores `status`, so a superseded edge counts there as a
+current one.

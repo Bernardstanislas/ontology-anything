@@ -533,3 +533,98 @@ fn meta_ontology_mol66_member_types_match_local_schema_via_cli_and_api() {
         "surface form kept as alias: {acme}"
     );
 }
+
+/// auto-ontology-mcp's `export_ontology(known_entities=true)` after facts were superseded
+/// or retracted (AOM-231, the store of `test_known_entities_keep_their_shape_after_a_fact_is_superseded`
+/// plus a renamed and a withdrawn company): `retired_entities` never become current known
+/// entities. A renamed record's old name maps to its successor; the rest are only counted,
+/// and `meta.warnings` says how many.
+#[test]
+fn retired_entities_stay_apart() {
+    let fixture = "tests/fixtures/aom/store_export_retired.json";
+    let raw = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["known_entities"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["retired_entities"].as_array().unwrap().len(), 3);
+
+    let list = ontology_engine::schema::parse_known_entities(&raw).unwrap();
+    let current: Vec<&str> = list
+        .iter()
+        .filter(|k| k.is_current())
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(current, ["Acme", "Beta Holdings"]);
+    let retired: Vec<(&str, &str)> = list
+        .iter()
+        .filter_map(|k| k.status.map(|s| (k.name.as_str(), s.as_str())))
+        .collect();
+    assert_eq!(
+        retired,
+        [
+            ("Acme", "superseded"),
+            ("Beta Corp", "superseded"),
+            ("Gamma", "retracted")
+        ]
+    );
+
+    // The export_ontology tool reply ({"format", "document"}) reads the same, also as API options.
+    let reply = json!({"format": "json", "document": raw});
+    let opts = ontology_engine::schema::ExtractionOptions::parse(
+        &json!({ "known_entities": reply }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(opts.known_entities, list);
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("companies.csv");
+    std::fs::write(&csv, "company,ceo\nBeta Corp,Bea\nAcme,Bob\nGamma,Carol\n").unwrap();
+    let schema = dir.path().join("company.schema.yaml");
+    std::fs::write(
+        &schema,
+        "entity_types:\n  - name: Company\n    properties:\n      name: { type: string, required: true }\n      ceo: { type: string }\n    keys: [name]\n",
+    )
+    .unwrap();
+    let reply_path = dir.path().join("reply.json");
+    std::fs::write(&reply_path, reply.to_string()).unwrap();
+    for known in [fixture, reply_path.to_str().unwrap()] {
+        let pg = cli(&[
+            csv.to_str().unwrap(),
+            "--schema",
+            schema.to_str().unwrap(),
+            "--offline",
+            "--known-entities",
+            known,
+        ]);
+        let names: Vec<&str> = pg["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["properties"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Beta Holdings", "Acme", "Gamma"], "{known}");
+        // The old name leads to the current record, under its name, keys and id.
+        let beta = entity(&pg, "Company", "Beta Holdings");
+        assert_eq!(
+            beta["id"],
+            stable_entity_id("Company", "Beta Holdings").as_str()
+        );
+        assert_eq!(beta["aliases"], json!(["Beta Corp"]));
+        let acme = entity(&pg, "Company", "Acme");
+        assert_eq!(acme["id"], stable_entity_id("Company", "Acme").as_str());
+        // A withdrawn record is no known entity: Gamma stays as the document has it.
+        let gamma = entity(&pg, "Company", "Gamma");
+        assert_ne!(gamma["id"], stable_entity_id("Company", "Gamma").as_str());
+        let warnings: Vec<&str> = pg["meta"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|w| w.contains("retired"))
+            .collect();
+        assert_eq!(
+            warnings,
+            ["known entities: 3 retired (superseded or retracted) entities kept apart from the current ones; 1 old name(s) map to their successor as aliases"],
+            "{known}"
+        );
+    }
+}

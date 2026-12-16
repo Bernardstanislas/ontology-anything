@@ -177,6 +177,40 @@ fn is_ident(s: &str, max: usize) -> bool {
         && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// Contract 1.5 (auto-ontology-mcp AOM-231): in one `add_records` batch the current
+/// records come before every superseded or retracted version, and a version's
+/// `_superseded_by` is `{"keys": {...}}` naming a current record of the batch.
+fn check_versions(batch: &Value, ctx: &str) {
+    let rows = batch["records"].as_array().unwrap();
+    let retired = |r: &Value| {
+        r.get("_status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "superseded" | "retracted"))
+    };
+    if let Some(first) = rows.iter().position(retired) {
+        assert!(
+            rows[first..].iter().all(retired),
+            "{ctx}: a current record follows a retired version: {rows:?}"
+        );
+    }
+    for r in rows.iter().filter(|r| r.get("_superseded_by").is_some()) {
+        assert!(
+            retired(r),
+            "{ctx}: only a retired version names a successor"
+        );
+        let keys = r["_superseded_by"]["keys"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{ctx}: _superseded_by is {{\"keys\": ...}}: {r}"));
+        assert!(!keys.is_empty(), "{ctx}: {r}");
+        assert!(
+            rows.iter()
+                .filter(|c| !retired(c))
+                .any(|c| keys.iter().all(|(k, v)| &c[k] == v)),
+            "{ctx}: _superseded_by {keys:?} names no current record of the batch"
+        );
+    }
+}
+
 /// Every object against its tool's schema, and the rules auto-ontology-mcp's handlers
 /// enforce on top (knowledge.py: `_column_spec`, `define_entity`, `add_records`).
 fn check_contract(out: &Value, ctx: &str) {
@@ -242,6 +276,7 @@ fn check_contract(out: &Value, ctx: &str) {
                 );
             }
         }
+        check_versions(r, ctx);
     }
     for c in out["concepts"].as_array().unwrap() {
         assert_valid("save_concept", c, &schemas);
@@ -2891,17 +2926,31 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
     let ir = OntologyIR {
         meta: temporal_test_meta(),
         schema,
-        entities: vec![Entity {
-            id: "p_alice".into(),
-            entity_type: "Person".into(),
-            properties: ent_props,
-            aliases: vec![],
-            provenance: vec![Provenance::empty(Modality::Text)],
-            confidence: Some(0.9),
-            lineage: None,
-            status: None,
-            retracted_reason: None,
-        }],
+        // A superseded version of Alice first, as a source states it.
+        entities: vec![
+            Entity {
+                id: "p_alice_old".into(),
+                entity_type: "Person".into(),
+                properties: ent_props.clone(),
+                aliases: vec![],
+                provenance: vec![Provenance::empty(Modality::Text)],
+                confidence: Some(0.9),
+                lineage: None,
+                status: Some(ontology_engine::ir::FactStatus::Superseded),
+                retracted_reason: None,
+            },
+            Entity {
+                id: "p_alice".into(),
+                entity_type: "Person".into(),
+                properties: ent_props,
+                aliases: vec![],
+                provenance: vec![Provenance::empty(Modality::Text)],
+                confidence: Some(0.9),
+                lineage: None,
+                status: None,
+                retracted_reason: None,
+            },
+        ],
         relations: vec![],
         proposed_extensions: ProposedExtensions::default(),
         source: SourceMetadata {
@@ -2936,6 +2985,39 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
             let batch = &out["records"][0];
             assert_eq!(batch["on_conflict"], policy.as_str(), "{ctx}");
             assert_eq!(batch["create_missing_refs"], create_missing_refs, "{ctx}");
+            // Every mode sends the superseded version as its own row after the current
+            // one: the store never matches a retired `_status` to the current row.
+            let rows = batch["records"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{ctx}");
+            assert!(rows[0].get("_status").is_none(), "{ctx}");
+            assert_eq!(rows[1]["_status"], "superseded", "{ctx}");
+            assert_eq!(
+                rows[1]["_superseded_by"],
+                json!({"keys": {"name": "Alice"}}),
+                "{ctx}"
+            );
+            assert!(warnings(&out).iter().all(|w| !w.contains("_note")), "{ctx}");
         }
     }
+}
+
+/// `--known-entities` reads auto-ontology-mcp's `export_ontology(known_entities=true)`;
+/// since AOM-231 it can also carry `records=true`, and retired rows go to
+/// `retired_entities` (see tests/known_entities.rs).
+#[test]
+fn export_ontology_options_match_auto_ontology_mcp() {
+    let s = tool_schemas();
+    let props = &s["export_ontology"]["properties"];
+    for opt in ["known_entities", "records"] {
+        assert_eq!(props[opt]["type"], "boolean", "{opt}");
+        assert_eq!(props[opt]["default"], false, "{opt}");
+    }
+    assert!(props["known_entities"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("retired_entities"));
+    assert!(props["records"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("_superseded_by"));
 }

@@ -705,6 +705,43 @@
     ],
     "type": "object"
   },
+  "export_ontology": {
+    "additionalProperties": false,
+    "properties": {
+      "datasource": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Datasource name. Optional when only one datasource is registered."
+      },
+      "format": {
+        "default": "yaml",
+        "description": "Output serialization format: 'yaml' (human-readable) or 'json'.",
+        "enum": [
+          "yaml",
+          "json"
+        ],
+        "type": "string"
+      },
+      "known_entities": {
+        "default": false,
+        "description": "Set true to put a known_entities list first in the document: one {type, name, aliases, keys} item per current record, as Ontology Anything's --known-entities reads it, so the same file serves --schema and --known-entities. Superseded and retracted records go to retired_entities with their status and successor. Lists at most 5000 records and notes a cut in known_entities_truncated.",
+        "type": "boolean"
+      },
+      "records": {
+        "default": false,
+        "description": "Set true to add records: {Entity: [rows]} with each row's _status, _superseded_by (by keys), valid time, retraction reason and _value_history, as ingest_ontology_anything takes them back. PII columns are left out.",
+        "type": "boolean"
+      }
+    },
+    "type": "object"
+  },
   "ingest_ontology_anything": {
     "additionalProperties": false,
     "properties": {
