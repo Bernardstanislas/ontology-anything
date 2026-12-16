@@ -2846,6 +2846,18 @@ impl ExtractionStrategy for GroundedV3Strategy {
         Ok(Some(out))
     }
 
+    async fn extract_ir_direct(
+        &self,
+        input: &PreprocessedInput,
+        options: &ExtractionOptions,
+        ctx: &PipelineContext,
+    ) -> Result<Option<OntologyIR>> {
+        if options.output_format != OutputFormat::PropertyGraph {
+            return Ok(None);
+        }
+        Ok(Some(self.extract(input, options, ctx).await?))
+    }
+
     async fn extract(
         &self,
         input: &PreprocessedInput,

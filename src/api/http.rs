@@ -62,10 +62,7 @@ async fn list_strategies(State(engine): State<Arc<OntologyEngine>>) -> impl Into
 /// Every evidence verifier the server can run (`exact`, `fuzzy`, `off`, and `[[verifiers]]` plugins).
 async fn list_verifiers(State(engine): State<Arc<OntologyEngine>>) -> impl IntoResponse {
     let verifiers = engine.list_verifiers();
-    let default = verifiers
-        .iter()
-        .find(|v| v.default)
-        .map(|v| v.name.clone());
+    let default = verifiers.iter().find(|v| v.default).map(|v| v.name.clone());
     (
         StatusCode::OK,
         Json(json!({ "default": default, "verifiers": verifiers })),

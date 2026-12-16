@@ -31,21 +31,99 @@ use super::{fold, locate_quote, names_one_of, sentence_window, short_forms};
 /// Multilingual pronouns and definite anaphors used for cross-sentence relation grounding.
 const MULTILINGUAL_PRONOUNS: &[&str] = &[
     // English
-    "he", "him", "his", "himself", "she", "her", "hers", "herself", "they", "them", "their",
-    "theirs", "it", "its", "itself", "who", "whom", "whose", "which", "this", "that", "these",
-    "those", "the company", "the organization", "the organisation", "the firm", "the group",
-    "the city", "the country", "the university", "the school", "the team", "the club",
+    "he",
+    "him",
+    "his",
+    "himself",
+    "she",
+    "her",
+    "hers",
+    "herself",
+    "they",
+    "them",
+    "their",
+    "theirs",
+    "it",
+    "its",
+    "itself",
+    "who",
+    "whom",
+    "whose",
+    "which",
+    "this",
+    "that",
+    "these",
+    "those",
+    "the company",
+    "the organization",
+    "the organisation",
+    "the firm",
+    "the group",
+    "the city",
+    "the country",
+    "the university",
+    "the school",
+    "the team",
+    "the club",
     // Korean
-    "그", "그는", "그의", "그를", "그녀", "그녀는", "그녀의", "그들", "이들", "이 회사",
-    "그 회사", "당사", "이곳", "그곳", "해당", "동사",
+    "그",
+    "그는",
+    "그의",
+    "그를",
+    "그녀",
+    "그녀는",
+    "그녀의",
+    "그들",
+    "이들",
+    "이 회사",
+    "그 회사",
+    "당사",
+    "이곳",
+    "그곳",
+    "해당",
+    "동사",
     // German
-    "er", "ihn", "ihm", "sein", "seine", "seinen", "seiner", "sie", "ihr", "ihre", "es",
+    "er",
+    "ihn",
+    "ihm",
+    "sein",
+    "seine",
+    "seinen",
+    "seiner",
+    "sie",
+    "ihr",
+    "ihre",
+    "es",
     // French
-    "il", "elle", "ils", "elles", "son", "sa", "ses", "leur", "leurs", "qui",
+    "il",
+    "elle",
+    "ils",
+    "elles",
+    "son",
+    "sa",
+    "ses",
+    "leur",
+    "leurs",
+    "qui",
     // Spanish
-    "el", "él", "ella", "ellos", "ellas", "su", "sus", "quien",
+    "el",
+    "él",
+    "ella",
+    "ellos",
+    "ellas",
+    "su",
+    "sus",
+    "quien",
     // Chinese / Japanese
-    "他", "她", "它", "他们", "她們", "其", "该", "彼", "彼女",
+    "他",
+    "她",
+    "它",
+    "他们",
+    "她們",
+    "其",
+    "该",
+    "彼",
+    "彼女",
 ];
 
 // Match whole words in space-delimited languages. French n' attaches to
@@ -160,10 +238,18 @@ fn infer_family(rt: &RelationTypeDef) -> Option<SemanticFamily> {
     let combined = format!("{norm_name} {norm_desc}");
     let src_l = normalize_schema_label(&rt.source);
     let dst_l = normalize_schema_label(&rt.target);
-    let src_is_person = src_l.contains("person") || src_l.contains("human") || src_l.contains("인물");
-    let dst_is_person = dst_l.contains("person") || dst_l.contains("human") || dst_l.contains("인물");
-    let src_is_org = src_l.contains("org") || src_l.contains("inst") || src_l.contains("회사") || src_l.contains("조직");
-    let dst_is_org = dst_l.contains("org") || dst_l.contains("inst") || dst_l.contains("회사") || dst_l.contains("조직");
+    let src_is_person =
+        src_l.contains("person") || src_l.contains("human") || src_l.contains("인물");
+    let dst_is_person =
+        dst_l.contains("person") || dst_l.contains("human") || dst_l.contains("인물");
+    let src_is_org = src_l.contains("org")
+        || src_l.contains("inst")
+        || src_l.contains("회사")
+        || src_l.contains("조직");
+    let dst_is_org = dst_l.contains("org")
+        || dst_l.contains("inst")
+        || dst_l.contains("회사")
+        || dst_l.contains("조직");
     let src_is_loc = src_l.contains("loc") || src_l.contains("place") || src_l.contains("장소");
     let dst_is_loc = dst_l.contains("loc") || dst_l.contains("place") || dst_l.contains("장소");
 
@@ -181,7 +267,8 @@ fn infer_family(rt: &RelationTypeDef) -> Option<SemanticFamily> {
     {
         return Some(SemanticFamily::Education);
     }
-    if combined.contains("citizen") || combined.contains("national") || combined.contains("국적") {
+    if combined.contains("citizen") || combined.contains("national") || combined.contains("국적")
+    {
         return Some(SemanticFamily::Nationality);
     }
     if combined.contains("found") || combined.contains("설립") {
@@ -289,6 +376,11 @@ pub fn recover_relations(
             )
         })
         .collect();
+    let rejected_labels: HashSet<(String, String)> = held
+        .iter()
+        .filter(|h| h.kind == "relation" && h.reason == HeldReason::LowAgreement)
+        .map(|h| (h.fact_type.clone(), h.name.clone()))
+        .collect();
 
     // Map each resolved entity to its mention forms (display name, aliases, unique short forms).
     let mut ent_mentions: HashMap<String, Vec<String>> = HashMap::new();
@@ -311,65 +403,6 @@ pub fn recover_relations(
 
     let ent_by_id: HashMap<&str, &Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut added = 0usize;
-
-    // Pass 0: Align existing `CONTAINS` / `PARENT_OF` relations whose verbatim evidence
-    // explicitly states the opposite direction (e.g., `"<src> is located in <dst>"` or
-    // `"<src>, a subsidiary of <dst>"` emitted backwards on same-type inverse relations).
-    for r in relations.iter_mut() {
-        let Some(rt) = schema.relation_types.iter().find(|d| d.name == r.relation_type) else {
-            continue;
-        };
-        if rt.source != rt.target {
-            continue;
-        }
-        let fam = infer_family(rt);
-        if !matches!(fam, Some(SemanticFamily::Contains | SemanticFamily::ParentOf)) {
-            continue;
-        }
-        let Some(ev) = r.provenance.iter().find_map(|p| p.evidence.as_deref()) else {
-            continue;
-        };
-        let (Some(se), Some(te)) = (ent_by_id.get(r.source_id.as_str()), ent_by_id.get(r.target_id.as_str())) else {
-            continue;
-        };
-        let (Some(sn), Some(tn)) = (se.display_name(), te.display_name()) else {
-            continue;
-        };
-        let ev_l = ev.to_lowercase();
-        let (Some(si), Some(ti)) = (ev_l.find(&sn.to_lowercase()), ev_l.find(&tn.to_lowercase())) else {
-            continue;
-        };
-        if si < ti {
-            let between = format!(" {} ", &ev_l[si + sn.len()..ti]);
-            let reversed = match fam {
-                Some(SemanticFamily::Contains) => {
-                    between.contains(" located in ")
-                        || between.contains(" situated in ")
-                        || between.contains(" capital of ")
-                        || between.contains(" city in ")
-                        || between.contains(" town in ")
-                        || between.contains(" state in ")
-                        || between.contains(" province of ")
-                }
-                Some(SemanticFamily::ParentOf) => {
-                    between.contains(" subsidiary of ")
-                        || between.contains(" division of ")
-                        || between.contains(" owned by ")
-                        || between.contains(" unit of ")
-                }
-                _ => false,
-            };
-            if reversed {
-                let flipped = (r.relation_type.clone(), r.target_id.clone(), r.source_id.clone());
-                if !existing.contains(&flipped) {
-                    existing.remove(&(r.relation_type.clone(), r.source_id.clone(), r.target_id.clone()));
-                    std::mem::swap(&mut r.source_id, &mut r.target_id);
-                    existing.insert(flipped);
-                    added += 1;
-                }
-            }
-        }
-    }
 
     // Pass 1: Recover LLM-emitted relations from `replies` that failed strict single-sentence
     // grounding or had reversed endpoints on an asymmetric relation type.
@@ -445,6 +478,19 @@ pub fn recover_relations(
             if existing.contains(&(rt.name.clone(), sid.clone(), tid.clone())) {
                 continue;
             }
+            let (src_name, dst_name) = (
+                ent_by_id
+                    .get(sid.as_str())
+                    .and_then(|e| e.display_name())
+                    .unwrap_or_else(|| sid.clone()),
+                ent_by_id
+                    .get(tid.as_str())
+                    .and_then(|e| e.display_name())
+                    .unwrap_or_else(|| tid.clone()),
+            );
+            if rejected_labels.contains(&(rt.name.clone(), format!("{src_name} -> {dst_name}"))) {
+                continue;
+            }
 
             let ev = rr.get("evidence").and_then(Value::as_str);
             let Some((s_idx, e_idx)) = ev.and_then(|q| locate_quote(text, q)) else {
@@ -460,7 +506,9 @@ pub fn recover_relations(
             let has_s = names_one_of(&window, s_forms);
             let has_t = names_one_of(&window, t_forms);
             let swapped_recovery = !direct_ok && swapped_ok;
-            if !(has_s && has_t) && !(swapped_recovery && (has_s || has_t) && contains_multilingual_pronoun(&window)) {
+            if !(has_s && has_t)
+                && !(swapped_recovery && (has_s || has_t) && contains_multilingual_pronoun(&window))
+            {
                 continue;
             }
 
@@ -487,6 +535,84 @@ pub fn recover_relations(
                 }),
             });
             added += 1;
+        }
+    }
+
+    // Align `CONTAINS` / `PARENT_OF` relations (both pre-existing and recovered in Pass 1)
+    // whose verbatim evidence explicitly states the opposite direction.
+    for r in relations.iter_mut() {
+        let Some(rt) = schema
+            .relation_types
+            .iter()
+            .find(|d| d.name == r.relation_type)
+        else {
+            continue;
+        };
+        if rt.source != rt.target {
+            continue;
+        }
+        let fam = infer_family(rt);
+        if !matches!(
+            fam,
+            Some(SemanticFamily::Contains | SemanticFamily::ParentOf)
+        ) {
+            continue;
+        }
+        let Some(ev) = r.provenance.iter().find_map(|p| p.evidence.as_deref()) else {
+            continue;
+        };
+        let (Some(se), Some(te)) = (
+            ent_by_id.get(r.source_id.as_str()),
+            ent_by_id.get(r.target_id.as_str()),
+        ) else {
+            continue;
+        };
+        let (Some(sn), Some(tn)) = (se.display_name(), te.display_name()) else {
+            continue;
+        };
+        let ev_l = ev.to_lowercase();
+        let sn_l = sn.to_lowercase();
+        let tn_l = tn.to_lowercase();
+        let (Some(si), Some(ti)) = (ev_l.find(&sn_l), ev_l.find(&tn_l)) else {
+            continue;
+        };
+        if si + sn_l.len() <= ti {
+            let between = format!(" {} ", &ev_l[si + sn_l.len()..ti]);
+            let reversed = match fam {
+                Some(SemanticFamily::Contains) => {
+                    between.contains(" located in ")
+                        || between.contains(" situated in ")
+                        || between.contains(" capital of ")
+                        || between.contains(" city in ")
+                        || between.contains(" town in ")
+                        || between.contains(" state in ")
+                        || between.contains(" province of ")
+                }
+                Some(SemanticFamily::ParentOf) => {
+                    between.contains(" subsidiary of ")
+                        || between.contains(" division of ")
+                        || between.contains(" owned by ")
+                        || between.contains(" unit of ")
+                }
+                _ => false,
+            };
+            if reversed {
+                let flipped = (
+                    r.relation_type.clone(),
+                    r.target_id.clone(),
+                    r.source_id.clone(),
+                );
+                if !existing.contains(&flipped) {
+                    existing.remove(&(
+                        r.relation_type.clone(),
+                        r.source_id.clone(),
+                        r.target_id.clone(),
+                    ));
+                    std::mem::swap(&mut r.source_id, &mut r.target_id);
+                    existing.insert(flipped);
+                    added += 1;
+                }
+            }
         }
     }
 
@@ -546,8 +672,11 @@ pub fn recover_relations(
                     else {
                         continue;
                     };
-                    if existing.contains(&(spec.name.clone(), src_ent.id.clone(), dst_ent.id.clone()))
-                    {
+                    if existing.contains(&(
+                        spec.name.clone(),
+                        src_ent.id.clone(),
+                        dst_ent.id.clone(),
+                    )) {
                         continue;
                     }
                     let mut prov = Provenance::empty(Modality::Text);
@@ -664,7 +793,11 @@ fn match_candidate_pair<'a>(
                 || b.contains(" gründete ")
                 || b.contains(" a fondé ")
                 || b.contains(" fundó ");
-            let cue_passive = b.contains(" founded by ") || b.contains(" co-founded by ");
+            let cue_passive = b.contains(" founded by ")
+                || b.contains(" co-founded by ")
+                || b.contains(" gegründet von ")
+                || b.contains(" fondé par ")
+                || b.contains(" fundado por ");
             if cue_active && fits(e1, e2) {
                 return Some((e1, e2));
             }
@@ -679,6 +812,8 @@ fn match_candidate_pair<'a>(
                 || b.contains(" works at ")
                 || b.contains(" worked at ")
                 || b.contains(" employed by ")
+                || b.contains(" member of ")
+                || b.contains(" played for ")
                 || b.contains(" ceo of ")
                 || b.contains(" president of ")
                 || b.contains(" chairman of ")
@@ -713,9 +848,17 @@ fn match_candidate_pair<'a>(
             }
         }
         SemanticFamily::ParentOf => {
-            let cue = b.contains(" subsidiary of ") || b.contains(" division of ");
-            if cue && fits(e2, e1) {
+            let cue_passive = b.contains(" subsidiary of ")
+                || b.contains(" division of ")
+                || b.contains(" owned by ")
+                || b.contains(" 자회사");
+            let cue_active =
+                b.contains(" owns ") || b.contains(" acquired ") || b.contains(" parent of ");
+            if cue_passive && fits(e2, e1) {
                 return Some((e2, e1));
+            }
+            if cue_active && fits(e1, e2) {
+                return Some((e1, e2));
             }
         }
         SemanticFamily::LocatedIn => {
@@ -738,15 +881,21 @@ fn match_candidate_pair<'a>(
             }
         }
         SemanticFamily::Contains => {
-            let cue = b.contains(" located in ")
+            let cue_passive = b.contains(" located in ")
+                || b.contains(" situated in ")
                 || b.contains(" headquartered in ")
                 || b.contains(" based in ")
                 || b.contains(" capital of ")
                 || b.contains(" city in ")
+                || b.contains(" town in ")
                 || b.contains(" state in ")
                 || b.contains(" province of ");
-            if cue && fits(e2, e1) {
+            let cue_active = b.contains(" contains ") || b.contains(" includes ");
+            if cue_passive && fits(e2, e1) {
                 return Some((e2, e1));
+            }
+            if cue_active && fits(e1, e2) {
+                return Some((e1, e2));
             }
         }
         SemanticFamily::Nationality => {
@@ -804,7 +953,10 @@ fn find_best_mention(sent: &str, forms: &[String]) -> Option<(usize, usize)> {
 }
 
 fn slice_chars(s: &str, start: usize, end: usize) -> String {
-    s.chars().skip(start).take(end.saturating_sub(start)).collect()
+    s.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
 }
 
 #[cfg(test)]

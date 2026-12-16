@@ -229,9 +229,17 @@ impl CassetteProvider {
         let pick = match scored.as_slice() {
             [] => None,
             [(d, k)] => (*d * 4 <= fp.len()).then_some(*k),
-            [(d, k), (d2, _), ..] => (*d * 4 <= fp.len()
-                && d2 - d >= MIN_FINGERPRINT_MARGIN.max(fp.len() / 64))
-            .then_some(*k),
+            [(d, k), (d2, _), ..] => {
+                // Sparse multi-frame slide videos (mostly white with small dark text)
+                // can differ by as few as 6 bits out of 2,048, so requiring a fixed
+                // fraction of `fp.len()` rejects even an exact fingerprint match.
+                // Accept when the best match is clearly closer than the runner-up:
+                // either by the full scaled margin or as a near-exact match that is
+                // at least 2x closer and at least 4 bits ahead of the runner-up.
+                let clear_margin = *d2 - *d >= MIN_FINGERPRINT_MARGIN.max(fp.len() / 64)
+                    || (*d2 >= *d * 2 && *d2 - *d >= 4);
+                (*d * 4 <= fp.len() && clear_margin).then_some(*k)
+            }
         };
         if pick.is_none() {
             warn!(alias = %alt, candidates = scored.len(), best = ?scored.first().map(|s| s.0), "media-free key has no clear match");
@@ -899,5 +907,81 @@ mod tests {
         let unseen = request(vec![slide(20, true)], None);
         assert!(play.complete(unseen).await.is_err());
         assert_eq!(play.take_usage().misses.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sparse_multiframe_slide_videos_replay_across_encoders() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(
+            MockModelProvider::new("rec")
+                .with_handler(|req, _| Ok(format!("frames={}", req.images.len()))),
+        );
+        let rec = CassetteProvider::new(
+            dir.path(),
+            CassetteMode::Record { budget_usd: 1.0 },
+            inner.clone(),
+        )
+        .with_simulated_latency(false);
+
+        // Two sparse two-frame slide videos whose 2,048-bit fingerprints differ by fewer
+        // than `2048 / 64 = 32` bits (mirroring `datasets/gold/cassettes/*.alias`).
+        let sparse_slide = |x0: u32, fast: bool| -> Vec<u8> {
+            let img = image::RgbImage::from_fn(64, 48, |x, y| {
+                if (x0..x0 + 12).contains(&x) && (20..24).contains(&y) {
+                    image::Rgb([20, 20, 20])
+                } else {
+                    image::Rgb([250, 250, 250])
+                }
+            });
+            let mut out = Vec::new();
+            let (c, f) = if fast {
+                (CompressionType::Fast, FilterType::NoFilter)
+            } else {
+                (CompressionType::Best, FilterType::Adaptive)
+            };
+            PngEncoder::new_with_quality(&mut out, c, f)
+                .write_image(img.as_raw(), 64, 48, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+        let v1 = request(vec![slide(10, false), sparse_slide(8, false)], None);
+        let v2 = request(vec![slide(10, false), sparse_slide(12, false)], None);
+        let d_between = media_fingerprint(&v1)
+            .iter()
+            .zip(media_fingerprint(&v2))
+            .filter(|(a, b)| *a != b)
+            .count();
+        assert!(
+            (4..32).contains(&d_between),
+            "expected sparse slide distance in 4..32, got {d_between}"
+        );
+        rec.complete(v1).await.unwrap();
+        rec.complete(v2).await.unwrap();
+
+        let play = CassetteProvider::new(dir.path(), CassetteMode::Replay, inner)
+            .with_simulated_latency(false);
+        // Re-encoded frames with slightly different pixel bytes (so decoded_media_hash
+        // misses) still replay via their unique nearest fingerprint.
+        let mut drifted = image::load_from_memory(&sparse_slide(8, true))
+            .unwrap()
+            .to_rgb8();
+        drifted.put_pixel(0, 0, image::Rgb([249, 249, 249]));
+        let mut drifted_png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut drifted_png,
+            CompressionType::Fast,
+            FilterType::NoFilter,
+        )
+        .write_image(
+            drifted.as_raw(),
+            drifted.width(),
+            drifted.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        let replayed = request(vec![slide(10, true), drifted_png], None);
+        play.complete(replayed)
+            .await
+            .expect("sparse two-frame slide replays via alias");
     }
 }

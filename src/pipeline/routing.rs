@@ -60,7 +60,9 @@ pub fn select_route(mode: ExecutionMode, profile: &InputProfile) -> RoutePlan {
             },
             verification_policy: VerificationPolicy::Hold,
             max_ai_calls_per_doc: 0,
-            rationale: "structured input with low uncertainty handled deterministically (0 AI calls)".into(),
+            rationale:
+                "structured input with low uncertainty handled deterministically (0 AI calls)"
+                    .into(),
         };
     }
 

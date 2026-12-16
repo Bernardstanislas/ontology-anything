@@ -133,9 +133,9 @@ impl<'a> Groups<'a> {
             // every member to both `first` and that conflicting representative so an
             // unkeyed homonym is connected to both sides and never picks one arbitrarily.
             let conflict_rep = bucket[1..].iter().copied().find(|&j| {
-                fields[first].iter().any(|(p, v)| {
-                    fields[j].iter().any(|(p2, v2)| p == p2 && v != v2)
-                })
+                fields[first]
+                    .iter()
+                    .any(|(p, v)| fields[j].iter().any(|(p2, v2)| p == p2 && v != v2))
             });
             for &i in &bucket[1..] {
                 by_name.push((i, first));
@@ -300,7 +300,12 @@ mod tests {
             constraints: vec![],
         };
         let entities = [
-            make_entity("e0", "Employee", &[("name", "Alex"), ("employee_id", "E1")], &[]),
+            make_entity(
+                "e0",
+                "Employee",
+                &[("name", "Alex"), ("employee_id", "E1")],
+                &[],
+            ),
             make_entity(
                 "e1",
                 "Employee",
@@ -317,8 +322,18 @@ mod tests {
 
         // Homonym guard still rejects an unkeyed mention linked to both conflicting sides.
         let homonyms = [
-            make_entity("h0", "Employee", &[("name", "John"), ("employee_id", "E1")], &[]),
-            make_entity("h1", "Employee", &[("name", "John"), ("employee_id", "E2")], &[]),
+            make_entity(
+                "h0",
+                "Employee",
+                &[("name", "John"), ("employee_id", "E1")],
+                &[],
+            ),
+            make_entity(
+                "h1",
+                "Employee",
+                &[("name", "John"), ("employee_id", "E2")],
+                &[],
+            ),
             make_entity("h2", "Employee", &[("name", "John")], &[]),
         ];
         let hgroups = Groups::new(&schema, homonyms.iter());

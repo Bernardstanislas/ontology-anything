@@ -75,7 +75,7 @@ fn entity_name(entities: &HashMap<&str, &Entity>, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-fn quote_for_relation<'a>(r: &'a Relation) -> Option<&'a str> {
+fn quote_for_relation(r: &Relation) -> Option<&str> {
     r.provenance
         .iter()
         .find_map(|p| p.evidence.as_deref())
@@ -84,12 +84,7 @@ fn quote_for_relation<'a>(r: &'a Relation) -> Option<&'a str> {
 
 /// Detects whether a relation's evidence clause expresses the opposite direction of
 /// `(source -> target)` for common asymmetric directional verbs.
-fn looks_direction_reversed(
-    r: &Relation,
-    src_name: &str,
-    dst_name: &str,
-    quote: &str,
-) -> bool {
+fn looks_direction_reversed(r: &Relation, src_name: &str, dst_name: &str, quote: &str) -> bool {
     let q_low = quote.to_lowercase();
     let s_low = src_name.to_lowercase();
     let t_low = dst_name.to_lowercase();
@@ -306,8 +301,12 @@ pub fn apply_verification(
     // L4: Logical & schema verification
     if level >= VerificationLevel::L4 {
         let effective_schema = schema.unwrap_or(&ir.schema);
-        let violations =
-            validate_graph(effective_schema, SchemaMode::Strict, &ir.entities, &ir.relations);
+        let violations = validate_graph(
+            effective_schema,
+            SchemaMode::Strict,
+            &ir.entities,
+            &ir.relations,
+        );
         for v in violations {
             if v.item_kind == "relation" {
                 rel_issues.entry(v.item_id.clone()).or_insert((

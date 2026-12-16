@@ -1366,15 +1366,16 @@ fn read_owl_rules(
         (!names.is_empty()).then_some(names)
     };
     let apply_class_enum = |et: &mut EntityTypeDef, names: Vec<String>| {
-        let prop = et.properties.entry("name".to_string()).or_insert_with(|| {
-            PropertyDef {
+        let prop = et
+            .properties
+            .entry("name".to_string())
+            .or_insert_with(|| PropertyDef {
                 prop_type: "string".into(),
                 required: false,
                 description: None,
                 enum_values: None,
                 unit: None,
-            }
-        });
+            });
         match prop.enum_values.as_mut() {
             Some(existing) => {
                 for n in names {
@@ -1514,7 +1515,10 @@ mod tests {
         assert_eq!(one_plain, one_str, "plain string == xsd:string");
         assert_ne!(one_int_pn, one_str, "xsd:integer != xsd:string");
         assert_ne!(one_int_pn, one_plain, "xsd:integer != plain string");
-        assert_eq!(one_int_pn, one_int_iri, "prefixed and full IRI xsd:integer match");
+        assert_eq!(
+            one_int_pn, one_int_iri,
+            "prefixed and full IRI xsd:integer match"
+        );
 
         // HashSet deduplication obeys the same RDF 1.1 equivalence.
         let mut set = HashSet::new();
@@ -1627,7 +1631,8 @@ mod tests {
         );
         assert_eq!(names_of("Impossible"), None);
         assert!(
-            w.iter().any(|m| m.contains("owl:oneOf") && m.contains("Impossible")),
+            w.iter()
+                .any(|m| m.contains("owl:oneOf") && m.contains("Impossible")),
             "empty owl:oneOf () must produce a warning, got {w:?}"
         );
     }

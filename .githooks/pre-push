@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Optional git pre-push hook. Enable once with: git config core.hooksPath .githooks
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+exec "$root/scripts/check_ci.sh"

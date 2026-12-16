@@ -314,7 +314,10 @@ pub fn reconcile_bundle(files: &[BundleFile]) -> BundleReconciliation {
             out.id_map
                 .insert((file_name.clone(), ent.id.clone()), target_id);
             for (k, v) in &ent.properties {
-                target.properties.entry(k.clone()).or_insert_with(|| v.clone());
+                target
+                    .properties
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
             target.provenance.extend(ent.provenance.clone());
             target.pre_merge_members.push(member);
@@ -367,7 +370,11 @@ pub fn reconcile_bundle(files: &[BundleFile]) -> BundleReconciliation {
             }
             if claims.len() >= 2 {
                 let first = &claims[0].value;
-                if claims.iter().skip(1).any(|c| !values_equal(key, first, &c.value)) {
+                if claims
+                    .iter()
+                    .skip(1)
+                    .any(|c| !values_equal(key, first, &c.value))
+                {
                     out.conflicts.push(CrossFileConflict {
                         entity_id: be.id.clone(),
                         entity_name: ent_name.clone(),
@@ -423,9 +430,10 @@ pub fn split_merged_entity(
     let mut restored = Vec::with_capacity(merged.pre_merge_members.len());
     for m in merged.pre_merge_members {
         let restored_id = format!("{}::{}", m.source_file, m.original_id);
-        bundle
-            .id_map
-            .insert((m.source_file.clone(), m.original_id.clone()), restored_id.clone());
+        bundle.id_map.insert(
+            (m.source_file.clone(), m.original_id.clone()),
+            restored_id.clone(),
+        );
         restored.push(BundleEntity {
             id: restored_id,
             entity_type: m.entity_type.clone(),
@@ -438,16 +446,18 @@ pub fn split_merged_entity(
     for r in &mut bundle.relations {
         let r_file = r.provenance.iter().find_map(|p| p.doc.file.as_deref());
         if r.source_id == merged_entity_id {
-            if let Some(target) = restored.iter().find(|e| {
-                r_file.is_some_and(|rf| e.pre_merge_members[0].source_file == rf)
-            }) {
+            if let Some(target) = restored
+                .iter()
+                .find(|e| r_file.is_some_and(|rf| e.pre_merge_members[0].source_file == rf))
+            {
                 r.source_id = target.id.clone();
             }
         }
         if r.target_id == merged_entity_id {
-            if let Some(target) = restored.iter().find(|e| {
-                r_file.is_some_and(|rf| e.pre_merge_members[0].source_file == rf)
-            }) {
+            if let Some(target) = restored
+                .iter()
+                .find(|e| r_file.is_some_and(|rf| e.pre_merge_members[0].source_file == rf))
+            {
                 r.target_id = target.id.clone();
             }
         }
@@ -463,22 +473,23 @@ pub fn evaluate_merge_accuracy(
     bundle: &BundleReconciliation,
     gold_clusters: &[Vec<(String, String)>],
 ) -> MergeAccuracy {
-    let pairs_of = |clusters: &[Vec<(String, String)>]| -> HashSet<((String, String), (String, String))> {
-        let mut set = HashSet::new();
-        for c in clusters {
-            for i in 0..c.len() {
-                for j in (i + 1)..c.len() {
-                    let (a, b) = if c[i] <= c[j] {
-                        (c[i].clone(), c[j].clone())
-                    } else {
-                        (c[j].clone(), c[i].clone())
-                    };
-                    set.insert((a, b));
+    let pairs_of =
+        |clusters: &[Vec<(String, String)>]| -> HashSet<((String, String), (String, String))> {
+            let mut set = HashSet::new();
+            for c in clusters {
+                for i in 0..c.len() {
+                    for j in (i + 1)..c.len() {
+                        let (a, b) = if c[i] <= c[j] {
+                            (c[i].clone(), c[j].clone())
+                        } else {
+                            (c[j].clone(), c[i].clone())
+                        };
+                        set.insert((a, b));
+                    }
                 }
             }
-        }
-        set
-    };
+            set
+        };
     let pred_clusters: Vec<Vec<(String, String)>> = bundle
         .entities
         .iter()

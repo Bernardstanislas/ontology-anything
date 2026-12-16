@@ -1193,11 +1193,7 @@ impl Emit {
                 let d = self.term(&arg(0));
                 let b = self.blank();
                 self.add(b.clone(), owl("onDatatype"), d);
-                self.add(
-                    b.clone(),
-                    owl("withRestrictions"),
-                    Term::plain_literal(""),
-                );
+                self.add(b.clone(), owl("withRestrictions"), Term::plain_literal(""));
                 b
             }
             other => {

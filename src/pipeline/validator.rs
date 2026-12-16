@@ -1022,7 +1022,11 @@ mod tests {
             ent("p1", "Person", json!({"name": "Acme"})),
             ent("o1", "Organization", json!({"name": "  acme  "})),
             ent("e1", "Employee", json!({"name": "Jane", "tax_id": "TX-9"})),
-            ent("c1", "Company", json!({"name": "Jane LLC", "tax_id": "tx-9"})),
+            ent(
+                "c1",
+                "Company",
+                json!({"name": "Jane LLC", "tax_id": "tx-9"}),
+            ),
         ];
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &[]);
         let ids: Vec<&str> = v
@@ -1048,7 +1052,13 @@ mod tests {
             ent("c1", "Company", json!({"name": "Acme"})),
         ];
         let rels = vec![
-            rel("r1", "CEO_OF", "p1", "c1", json!({"valid_until": "2024-01-01"})),
+            rel(
+                "r1",
+                "CEO_OF",
+                "p1",
+                "c1",
+                json!({"valid_until": "2024-01-01"}),
+            ),
             rel("r2", "CEO_OF", "p2", "c1", json!({})),
         ];
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
@@ -1085,7 +1095,13 @@ mod tests {
 
         // Ended edge (`valid_until`) is still excluded.
         let rels_ended = vec![
-            rel("r1", "HAS_MOTHER", "c", "a", json!({"valid_until": "2020-01-01"})),
+            rel(
+                "r1",
+                "HAS_MOTHER",
+                "c",
+                "a",
+                json!({"valid_until": "2020-01-01"}),
+            ),
             rel("r2", "HAS_FATHER", "c", "b", json!({})),
         ];
         let v_ok = validate_graph(&s, SchemaMode::Strict, &ents, &rels_ended);
@@ -1127,15 +1143,18 @@ mod tests {
         ];
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
         assert!(
-            v.iter().any(|x| x.code == "CONSTRAINT_IRREFLEXIVE" && x.item_id == "r2"),
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_IRREFLEXIVE" && x.item_id == "r2"),
             "{v:#?}"
         );
         assert!(
-            v.iter().any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p2"),
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p2"),
             "{v:#?}"
         );
         assert!(
-            !v.iter().any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p1"),
+            !v.iter()
+                .any(|x| x.code == "CONSTRAINT_RELATION_COUNT" && x.item_id == "p1"),
             "p1 should satisfy relation_count via sub-relation to Manager: {v:#?}"
         );
     }
@@ -1211,14 +1230,46 @@ mod tests {
             ),
         ];
         let v = validate_graph(&s, SchemaMode::Strict, &ents, &rels);
-        assert!(v.iter().any(|x| x.code == "INVALID_RELATION_TARGET" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "INVALID_RELATION_SOURCE" && x.item_id == "r3"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "MISSING_REQUIRED_PROPERTY" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "CONSTRAINT_UNIQUE" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "CONSTRAINT_ENUM" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "CONSTRAINT_RANGE" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "CONSTRAINT_PATTERN" && x.item_id == "r2"), "{v:#?}");
-        assert!(v.iter().any(|x| x.code == "CONSTRAINT_REQUIRED" && x.item_id == "r3"), "{v:#?}");
+        assert!(
+            v.iter()
+                .any(|x| x.code == "INVALID_RELATION_TARGET" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "INVALID_RELATION_SOURCE" && x.item_id == "r3"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "MISSING_REQUIRED_PROPERTY" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_UNIQUE" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_ENUM" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_RANGE" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_PATTERN" && x.item_id == "r2"),
+            "{v:#?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.code == "CONSTRAINT_REQUIRED" && x.item_id == "r3"),
+            "{v:#?}"
+        );
     }
 
     #[test]

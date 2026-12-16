@@ -124,23 +124,45 @@ pub fn to_vec(ir: &OntologyIR) -> Vec<u8> {
 
 /// Consumes `ir` and writes JSON progressively while dropping `entities` and `relations`
 /// as soon as each section is serialized, avoiding peak heap coexistence of full IR + JSON.
-pub fn to_vec_consuming(mut ir: OntologyIR) -> Vec<u8> {
+pub fn to_vec_consuming(ir: OntologyIR) -> Vec<u8> {
+    to_vec_consuming_with_lineage(ir, None)
+}
+
+/// Like [`to_vec_consuming`], optionally stamping missing per-fact `lineage` on the fly
+/// right before each entity/relation is serialized and dropped.
+pub fn to_vec_consuming_with_lineage(
+    mut ir: OntologyIR,
+    lineage: Option<&crate::pipeline::lineage::LineageStamp>,
+) -> Vec<u8> {
     let est = ir.entities.len() * 180 + ir.relations.len() * 160 + 1024;
     let mut out = Vec::with_capacity(est);
     // Names come from the records' properties, so read them before the records go.
     let names = store_names(&ir);
     out.push(b'{');
 
-    out.extend_from_slice(b"\"entities\":");
-    let ents = std::mem::take(&mut ir.entities);
-    let _ = serde_json::to_writer(&mut out, &ents);
-    drop(ents);
+    out.extend_from_slice(b"\"entities\":[");
+    for (i, mut e) in std::mem::take(&mut ir.entities).into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        if e.lineage.is_none() {
+            if let Some(stamp) = lineage {
+                e.lineage = Some(stamp.build(&e.provenance));
+            }
+        }
+        let _ = serde_json::to_writer(&mut out, &e);
+    }
+    out.push(b']');
 
     if !ir.held.is_empty() {
-        out.extend_from_slice(b",\"held\":");
-        let held = std::mem::take(&mut ir.held);
-        let _ = serde_json::to_writer(&mut out, &held);
-        drop(held);
+        out.extend_from_slice(b",\"held\":[");
+        for (i, h) in std::mem::take(&mut ir.held).into_iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let _ = serde_json::to_writer(&mut out, &h);
+        }
+        out.push(b']');
     }
 
     out.extend_from_slice(b",\"meta\":");
@@ -153,10 +175,19 @@ pub fn to_vec_consuming(mut ir: OntologyIR) -> Vec<u8> {
         let _ = serde_json::to_writer(&mut out, &ir.proposed_extensions);
     }
 
-    out.extend_from_slice(b",\"relations\":");
-    let rels = std::mem::take(&mut ir.relations);
-    let _ = serde_json::to_writer(&mut out, &rels);
-    drop(rels);
+    out.extend_from_slice(b",\"relations\":[");
+    for (i, mut r) in std::mem::take(&mut ir.relations).into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        if r.lineage.is_none() {
+            if let Some(stamp) = lineage {
+                r.lineage = Some(stamp.build(&r.provenance));
+            }
+        }
+        let _ = serde_json::to_writer(&mut out, &r);
+    }
+    out.push(b']');
 
     out.extend_from_slice(b",\"schema\":");
     let _ = serde_json::to_writer(&mut out, &schema_out(&ir.schema, &names));

@@ -79,6 +79,18 @@ pub trait ExtractionStrategy: Send + Sync {
     ) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+
+    /// Optional fast path matching [`extract_json_direct`] that returns `OntologyIR`
+    /// directly so the engine can stamp lineage and serialize once without a JSON
+    /// serialize-then-deserialize round-trip.
+    async fn extract_ir_direct(
+        &self,
+        _input: &PreprocessedInput,
+        _options: &ExtractionOptions,
+        _ctx: &PipelineContext,
+    ) -> Result<Option<OntologyIR>> {
+        Ok(None)
+    }
 }
 
 impl PipelineContext {

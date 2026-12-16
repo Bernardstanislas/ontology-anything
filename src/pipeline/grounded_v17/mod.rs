@@ -2062,6 +2062,27 @@ impl ExtractionStrategy for GroundedV17Strategy {
             .map(|b| backbone::relabel_bytes(b, options, ctx, input.modality)))
     }
 
+    async fn extract_ir_direct(
+        &self,
+        input: &PreprocessedInput,
+        options: &ExtractionOptions,
+        ctx: &PipelineContext,
+    ) -> Result<Option<OntologyIR>> {
+        let ctx = &backbone::route(options, ctx);
+        if schema_driven::handles(input, options, ctx) {
+            return Ok(None);
+        }
+        Ok(self
+            .v15
+            .extract_ir_direct(input, options, ctx)
+            .await?
+            .map(|mut ir| {
+                ir.meta.extraction_strategy = NAME.to_string();
+                backbone::relabel(&mut ir, options, ctx, input.modality);
+                ir
+            }))
+    }
+
     async fn extract(
         &self,
         input: &PreprocessedInput,

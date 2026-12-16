@@ -315,10 +315,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
 
     for et in &ir.schema.entity_types {
         let mut pos: Vec<(String, Vec<String>)> = vec![
-            (
-                "a".into(),
-                vec!["rdfs:Class".into(), "owl:Class".into()],
-            ),
+            ("a".into(), vec!["rdfs:Class".into(), "owl:Class".into()]),
             ("rdfs:label".into(), vec![literal(&et.name)]),
         ];
         if let Some(d) = &et.description {
@@ -356,29 +353,41 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
     // One declaration per datatype property name. Multiple domains use `owl:unionOf`,
     // and ranges emit `rdfs:Datatype` + `owl:oneOf` when all domains share the same enum
     // or a single `xsd:` range when all domains agree on the type.
-    let mut props: Vec<(
-        &String,
-        Vec<String>,
-        Vec<&'static str>,
-        Vec<Option<&Vec<String>>>,
-    )> = Vec::new();
+    struct DatatypePropDecl<'a> {
+        name: &'a String,
+        domains: Vec<String>,
+        ranges: Vec<&'static str>,
+        enums: Vec<Option<&'a Vec<String>>>,
+    }
+    let mut props: Vec<DatatypePropDecl<'_>> = Vec::new();
     for et in &ir.schema.entity_types {
         for (pn, pd) in &et.properties {
             let range = xsd_range(&pd.prop_type);
             let ev = pd.enum_values.as_ref().filter(|v| !v.is_empty());
-            match props.iter_mut().find(|(n, ..)| *n == pn) {
-                Some((_, doms, prop_ranges, enums)) => {
-                    doms.push(own_class(&et.name));
-                    if !prop_ranges.contains(&range) {
-                        prop_ranges.push(range);
+            match props.iter_mut().find(|p| p.name == pn) {
+                Some(prop) => {
+                    prop.domains.push(own_class(&et.name));
+                    if !prop.ranges.contains(&range) {
+                        prop.ranges.push(range);
                     }
-                    enums.push(ev);
+                    prop.enums.push(ev);
                 }
-                None => props.push((pn, vec![own_class(&et.name)], vec![range], vec![ev])),
+                None => props.push(DatatypePropDecl {
+                    name: pn,
+                    domains: vec![own_class(&et.name)],
+                    ranges: vec![range],
+                    enums: vec![ev],
+                }),
             }
         }
     }
-    for (pn, doms, prop_ranges, enums) in props {
+    for DatatypePropDecl {
+        name: pn,
+        domains: doms,
+        ranges: prop_ranges,
+        enums,
+    } in props
+    {
         let mut pos: Vec<(String, Vec<String>)> = vec![
             (
                 "a".into(),
