@@ -74,7 +74,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 | **Swap the algorithm** | One flag changes how facts are found: `--strategy grounded_v16`, or `--strategy ./my_algo.py` for [your own algorithm](#bring-your-own-algorithm) in Python, JS, Ruby, shell or a binary. 17 built-in pipelines (`grounded_v17` default, back to `map_reduce_v1`) stay registered side by side. Input handling, caching, evidence checks and output stay the same. [How swapping works](#swap-anything) |
 | **Swap the evidence check** | `--verifier exact` (default) keeps a fact only when its quote is in the source, `fuzzy` forgives case, spacing and Unicode forms, `off` marks every fact unchecked, and `--verifier ./my_check.py` runs your own. Rejected facts land in `held` with the reason. |
 | **Swap the output format** | One flag changes what you get: `-f property_graph` for graph APIs and RAG, `-f json_ld` or `-f turtle` for RDF stores, `-f neo4j_csv` for `neo4j-admin import`, `-f graphml` for Gephi and yEd, `-f mermaid` for diagrams in Markdown, `-f auto_ontology_mcp` for an MCP knowledge store. Every algorithm, yours included, fills every format, provenance and all. |
-| **No model lock-in** | Swap AI backends with `ModelProvider` (OpenRouter included, with native `decide()` logprob scoring and `decide_structured()` System One Decisions API for TypeSafe Jev), or pin any model per request with `--model`. |
+| **No model lock-in** | Point `--base-url` at Ollama, vLLM, LM Studio or any OpenAI-compatible server and extract with no API key, nothing leaving your machine. OpenRouter is built in, with `decide()` logprob scoring and the TypeSafe Jev Decisions API. Name more servers as `[[providers]]`, pick one with `--provider`, pin any model with `--model`, or implement `ModelProvider` yourself. |
 
 ## Quick Start
 
@@ -91,9 +91,11 @@ ontology-anything extract examples/team.csv --schema examples/team.schema.yaml -
 ontology-anything extract ~/Pictures/trip/ --offline --merge --no-location             # who shot what, when, with which camera
 ```
 
-Prose, images, audio, and video go through a model on OpenRouter; offline, photos, audio and video give only what their embedded tags say. Video also needs **`ffmpeg`** on your `PATH`.
+Prose, images, audio, and video go through a model: one on your own machine, or any model on OpenRouter. Offline, photos, audio and video give only what their embedded tags say. Video also needs **`ffmpeg`** on your `PATH`.
 
 ```bash
+ontology-anything extract notes.md --base-url http://localhost:11434/v1 --model llama3.1   # local Ollama, no key, nothing leaves your machine
+
 export OPENROUTER_API_KEY="sk-or-v1-..."
 
 ontology-anything extract meeting.txt                                    # induces a schema for you
@@ -969,7 +971,22 @@ decisions_enabled = true               # false: never call the Decisions API
 timeout_secs = 60
 max_retries = 3
 base_backoff_ms = 200
+
+# A local OpenAI-compatible server (Ollama, vLLM, LM Studio): no key, nothing leaves the
+# machine. Pick it with --provider ollama, "provider": {"name": "ollama"}, or
+# default_provider = "ollama". Fallbacks stay on this server.
+[[providers]]
+name = "ollama"
+kind = "openai_compatible"
+base_url = "http://localhost:11434/v1"
+text_model = "llama3.1"
+# vision_model = "llava"            # left out: text_model
+# api_key_env = "VLLM_API_KEY"      # left out: no Authorization header
+# fallback_models = ["qwen2.5"]
+# timeout_secs = 300
 ```
+
+A server that rejects `response_format: json_schema` is asked for `json_object`, then for plain JSON, once; the provider remembers what worked and logs the switch. `doctor` checks that each `[[providers]]` server answers `GET /models` and serves its `text_model`.
 
 </details>
 
@@ -1000,7 +1017,7 @@ Your algorithm doesn't get a free pass. Each `evidence` quote must appear in the
 
 ### Rust traits
 
-Both the AI backend and the pipeline are async traits. Add Ollama, vLLM, a native cloud API, or a local ONNX/Candle runtime without touching the server or serializers.
+Both the AI backend and the pipeline are async traits. Ollama, vLLM, LM Studio and other OpenAI-compatible servers need no code: list them as `[[providers]]` (see Configuration). A native cloud API or a local ONNX/Candle runtime is one `ModelProvider` impl, without touching the server or serializers.
 
 ```rust
 // src/provider/mod.rs: register with ProviderRegistry
@@ -1072,7 +1089,7 @@ A strategy wins when its mean per-category F1 is strictly higher, no category F1
 │   ├── jobs/                # Async jobs, disk spooling, TTL cleanup
 │   ├── pipeline/            # grounded_v17 (default), grounded_v16, grounded_v15, grounded_v14, grounded_v13, grounded_v12, grounded_v11, grounded_v10, grounded_v9, grounded_v8, grounded_v7, grounded_v6, grounded_v5, grounded_v4, grounded_v3, grounded_v2, map_reduce_v1, resolver, validator
 │   ├── preprocess/          # Modality detection, media and document preprocessors
-│   ├── provider/            # ModelProvider, OpenRouter, offline, mock
+│   ├── provider/            # ModelProvider, OpenRouter, OpenAI-compatible, offline, mock
 │   ├── schema/              # Ontology schema parser
 │   ├── serializer/          # property_graph, json_ld, auto_ontology_mcp
 │   ├── cli.rs               # doctor, skill install, schema loading

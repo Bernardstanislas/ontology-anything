@@ -21,6 +21,7 @@ use crate::pipeline::plugin::{CommandStrategy, PluginStrategyConfig};
 use crate::pipeline::verifier::{CommandVerifier, Verifier, VerifierInfo, VerifierRegistry};
 use crate::pipeline::{ExtractionStrategy, PipelineContext, StrategyInfo, StrategyRegistry};
 use crate::preprocess::preprocess_parts_named;
+use crate::provider::openai_compatible::OpenAICompatibleProvider;
 use crate::provider::openrouter::OpenRouterProvider;
 use crate::provider::{ModelProvider, ProviderRegistry};
 use crate::schema::ExtractionOptions;
@@ -44,6 +45,24 @@ impl OntologyEngine {
         let mut providers = ProviderRegistry::new(config.provider.default_provider.clone());
         let openrouter = OpenRouterProvider::new(config.provider.openrouter.clone())?;
         providers.register(Arc::new(openrouter));
+        for entry in &config.providers {
+            if providers.contains(entry.name.trim()) {
+                return Err(EngineError::Config(format!(
+                    "[[providers]] '{}' is defined twice (or reuses a built-in provider name)",
+                    entry.name.trim()
+                )));
+            }
+            providers.register(Arc::new(OpenAICompatibleProvider::new(entry.clone())?));
+        }
+        let default_provider = providers.default_name().to_string();
+        if !providers.contains(&default_provider)
+            && default_provider != crate::provider::offline::OFFLINE_PROVIDER
+        {
+            return Err(EngineError::Config(format!(
+                "default_provider '{default_provider}' is not a registered provider; add it as [[providers]] or pick openrouter"
+            )));
+        }
+        info!(default = %default_provider, extra = config.providers.len(), "model providers registered");
 
         let cache = Arc::new(ContentCache::new(config.cache.max_entries));
         let request_semaphore =
@@ -416,12 +435,17 @@ impl OntologyEngine {
             model_key.push_str(if create_missing_refs { "true" } else { "false" });
         }
 
+        // Two servers behind one provider name never share results.
+        let provider_key = match provider.endpoint() {
+            Some(url) => format!("{}@{url}", provider.name()),
+            None => provider.name().to_string(),
+        };
         let cache_key = ContentCache::compute_key(
             &content_hash,
             &schema_hash,
             options.schema_mode,
             strategy.name(),
-            provider.name(),
+            &provider_key,
             &model_key,
             options.output_format,
         );

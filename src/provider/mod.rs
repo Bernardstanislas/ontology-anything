@@ -1,6 +1,8 @@
 pub mod cassette;
 pub mod mock;
 pub mod offline;
+pub mod openai_compatible;
+pub(crate) mod openai_wire;
 pub mod openrouter;
 
 use async_trait::async_trait;
@@ -182,6 +184,22 @@ pub struct StructuredDecisionResponse {
     pub reported_cost_usd: Option<f64>,
 }
 
+/// Model ids the built-in strategies and defaults name on OpenRouter. A provider that
+/// serves its own models (an OpenAI-compatible server) swaps them for its configured model
+/// instead of sending a cloud id the server does not have.
+pub const BUILTIN_CLOUD_MODELS: &[&str] = &[
+    "google/gemini-3-flash-preview",
+    "google/gemini-3.5-flash",
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-flash-001",
+    "google/gemini-2.5-flash-lite",
+    "openai/gpt-4o-mini",
+    "openai/gpt-5.6-luna",
+    "typesafe/jev",
+    "typesafe/jev-1.14",
+    "typesafe/jev-1.14-20261014",
+];
+
 /// Output token limit a request gets when it names none (`max_tokens: None`). The
 /// benchmark-tuned regimes were recorded with it, so it stays.
 pub const LEGACY_MAX_TOKENS: u32 = 2048;
@@ -197,6 +215,12 @@ pub trait ModelProvider: Send + Sync {
     }
 
     fn default_model_for(&self, modality: Modality) -> String;
+
+    /// Base URL the provider sends requests to, when it has one. It is part of the result
+    /// cache key, so two servers behind one provider name never share results.
+    fn endpoint(&self) -> Option<String> {
+        None
+    }
 
     /// Model this provider sends Decisions API calls to (`decide_structured`), or `None`
     /// when it has no Decisions API or it is turned off. Strategies skip the calibrated
@@ -278,16 +302,29 @@ impl ProviderRegistry {
         self.providers.insert(provider.name().to_string(), provider);
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.providers.contains_key(name)
+    }
+
+    /// Names of every registered provider, sorted.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.providers.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     pub fn set_default(&mut self, name: impl Into<String>) {
         self.default_name = name.into();
     }
 
     pub fn get(&self, name: Option<&str>) -> Result<Arc<dyn ModelProvider>> {
         let key = name.unwrap_or(&self.default_name);
-        self.providers
-            .get(key)
-            .cloned()
-            .ok_or_else(|| EngineError::BadRequest(format!("unknown model provider: '{key}'")))
+        self.providers.get(key).cloned().ok_or_else(|| {
+            EngineError::BadRequest(format!(
+                "unknown model provider: '{key}' (registered: {})",
+                self.names().join(", ")
+            ))
+        })
     }
 
     pub fn default_name(&self) -> &str {
@@ -353,6 +390,9 @@ impl ModelProvider for TruncationWatch {
     }
     fn default_model_for(&self, modality: Modality) -> String {
         self.inner.default_model_for(modality)
+    }
+    fn endpoint(&self) -> Option<String> {
+        self.inner.endpoint()
     }
     fn decision_model(&self) -> Option<String> {
         self.inner.decision_model()

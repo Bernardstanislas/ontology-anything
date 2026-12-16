@@ -469,8 +469,12 @@ pub fn doctor() -> Vec<Check> {
         required: false,
         detail: if has_key {
             format!("{key_env} is set")
+        } else if config.as_ref().is_ok_and(|c| !c.providers.is_empty()) {
+            format!("{key_env} is not set; OpenRouter is off, the [[providers]] below still work")
         } else {
-            format!("{key_env} is not set; only `extract --offline` (tables) will work")
+            format!(
+                "{key_env} is not set; use a local model server (`extract --base-url http://localhost:11434/v1 --model llama3.1`) or `extract --offline` (tables)"
+            )
         },
     });
 
@@ -511,6 +515,56 @@ pub fn doctor() -> Vec<Check> {
 
     for c in &checks {
         info!(check = c.name, ok = c.ok, required = c.required, detail = %c.detail, "doctor check");
+    }
+    checks
+}
+
+/// One check a `[[providers]]` entry: `GET {base_url}/models` answers and lists its
+/// `text_model`. Required only for the default provider.
+pub async fn provider_checks(config: &EngineConfig) -> Vec<Check> {
+    let mut checks = Vec::with_capacity(config.providers.len());
+    for p in &config.providers {
+        let key = p.resolve_api_key();
+        let listed = crate::provider::openai_compatible::list_models(
+            &p.base_url,
+            key.as_deref(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let (ok, detail) = match listed {
+            Ok(models) if models.iter().any(|m| m == &p.text_model) => (
+                true,
+                format!(
+                    "{} at {}: reachable, serves {}",
+                    p.name, p.base_url, p.text_model
+                ),
+            ),
+            Ok(models) => (
+                false,
+                format!(
+                    "{} at {}: reachable, but {} is not among its {} model(s): {}",
+                    p.name,
+                    p.base_url,
+                    p.text_model,
+                    models.len(),
+                    models
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            Err(e) => (false, format!("{} at {}: {e}", p.name, p.base_url)),
+        };
+        let check = Check {
+            name: "provider",
+            ok,
+            required: p.name == config.provider.default_provider,
+            detail,
+        };
+        info!(check = check.name, ok = check.ok, detail = %check.detail, "doctor check");
+        checks.push(check);
     }
     checks
 }

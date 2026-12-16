@@ -18,6 +18,9 @@ pub struct EngineConfig {
     pub cache: CacheConfig,
     pub preprocessing: PreprocessingConfig,
     pub provider: ProviderConfig,
+    /// More model providers (`[[providers]]`), such as a local Ollama, vLLM or LM Studio
+    /// server, chosen by name with `provider.name`, `--provider` or `default_provider`.
+    pub providers: Vec<ProviderEntry>,
     pub pipeline: PipelineConfig,
     /// Your own algorithms, run as external commands (`[[strategies]]`).
     pub strategies: Vec<crate::pipeline::plugin::PluginStrategyConfig>,
@@ -224,6 +227,101 @@ impl Default for ProviderConfig {
             default_provider: "openrouter".to_string(),
             openrouter: OpenRouterConfig::default(),
         }
+    }
+}
+
+/// The only `kind` a `[[providers]]` entry takes so far.
+pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
+
+/// One `[[providers]]` entry: a server that speaks the OpenAI chat-completions API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderEntry {
+    pub name: String,
+    pub kind: String,
+    /// Address up to the API version, e.g. `http://localhost:11434/v1`.
+    pub base_url: String,
+    /// Env var holding the API key. Left out or empty, no `Authorization` header is sent.
+    pub api_key_env: Option<String>,
+    pub text_model: String,
+    /// Model for pictures and video frames; left out, `text_model` is used.
+    pub vision_model: Option<String>,
+    /// Model for audio; left out, `text_model` is used.
+    pub audio_model: Option<String>,
+    /// Models tried in order when the chosen one fails, all on this same server.
+    pub fallback_models: Vec<String>,
+    pub timeout_secs: u64,
+    pub max_output_tokens: u32,
+    pub max_retries: usize,
+    pub base_backoff_ms: u64,
+}
+
+impl Default for ProviderEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: OPENAI_COMPATIBLE.to_string(),
+            base_url: String::new(),
+            api_key_env: None,
+            text_model: String::new(),
+            vision_model: None,
+            audio_model: None,
+            fallback_models: Vec::new(),
+            // Local models on a laptop are slower than a cloud gateway.
+            timeout_secs: 300,
+            max_output_tokens: crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            max_retries: 2,
+            base_backoff_ms: 200,
+        }
+    }
+}
+
+impl ProviderEntry {
+    /// An OpenAI-compatible server at `base_url` serving `model`, named `name`.
+    pub fn openai_compatible(name: &str, base_url: &str, model: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            text_model: model.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// The API key from `api_key_env`, when that names a set, non-empty variable.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let env = self.api_key_env.as_deref()?.trim();
+        if env.is_empty() {
+            return None;
+        }
+        std::env::var(env).ok().filter(|k| !k.trim().is_empty())
+    }
+
+    /// Rejects an entry the engine cannot start with.
+    pub fn validate(&self) -> Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(EngineError::Config(
+                "[[providers]] entry needs a name".to_string(),
+            ));
+        }
+        if self.kind != OPENAI_COMPATIBLE {
+            return Err(EngineError::Config(format!(
+                "[[providers]] '{name}': unknown kind '{}' (supported: {OPENAI_COMPATIBLE})",
+                self.kind
+            )));
+        }
+        let url = self.base_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(EngineError::Config(format!(
+                "[[providers]] '{name}': base_url must start with http:// or https://, got '{url}'"
+            )));
+        }
+        if self.text_model.trim().is_empty() {
+            return Err(EngineError::Config(format!(
+                "[[providers]] '{name}': text_model is required (the model id the server serves)"
+            )));
+        }
+        Ok(())
     }
 }
 
