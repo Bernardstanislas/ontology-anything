@@ -160,6 +160,7 @@ fn strict_schema() -> OntologySchema {
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
+            disjoint_with: Vec::new(),
             name: "LEADS".to_string(),
             description: None,
             source: "Person".to_string(),

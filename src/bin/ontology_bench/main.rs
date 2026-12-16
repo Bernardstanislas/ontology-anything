@@ -357,6 +357,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
+            disjoint_with: Vec::new(),
             name: "DESIGNS".to_string(),
             description: None,
             source: "Person".to_string(),

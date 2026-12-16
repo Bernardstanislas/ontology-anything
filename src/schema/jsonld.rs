@@ -36,6 +36,9 @@ const IRI_VALUED: &[&str] = &[
     "onClass",
     "onDataRange",
     "propertyDisjointWith",
+    "propertyChainAxiom",
+    "members",
+    "distinctMembers",
 ];
 
 /// True when `v` looks like JSON-LD: it has `@context` or `@graph`, or is a list of node
@@ -386,5 +389,31 @@ mod tests {
             sugar.properties["level"].enum_values,
             Some(vec!["1".into(), "2".into()])
         );
+    }
+
+    #[test]
+    fn property_chain_axiom_strings_are_iris() {
+        let doc = json!({
+            "@context": {"ex": "http://example.org/k#", "owl": OWL, "rdfs": RDFS},
+            "@graph": [
+                {"@id": "ex:Person", "@type": "owl:Class"},
+                {"@id": "ex:p", "@type": "owl:ObjectProperty", "rdfs:domain": "ex:Person"},
+                {"@id": "ex:q", "@type": "owl:ObjectProperty", "rdfs:domain": "ex:Person"},
+                {"@id": "ex:r", "@type": "owl:ObjectProperty", "rdfs:domain": "ex:Person",
+                 "owl:propertyChainAxiom": {"@list": ["ex:p", "ex:q"]}},
+                {"@type": "owl:AllDisjointProperties", "owl:members": {"@list": ["ex:p", "ex:q", "ex:r"]}}
+            ]
+        });
+        let triples = parse_terms(&doc).unwrap();
+        let (s, w) = crate::schema::turtle::schema_from_triples(triples, "JSON-LD").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let chain = s
+            .constraints
+            .iter()
+            .find(|c| c.kind == "property_chain")
+            .expect("property_chain");
+        assert_eq!(chain.target, "R");
+        assert_eq!(chain.chain(), ["P", "Q"]);
+        assert!(s.are_relations_disjoint("P", "R"));
     }
 }

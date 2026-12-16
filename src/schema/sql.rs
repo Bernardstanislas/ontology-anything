@@ -887,6 +887,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
                 iri_source: None,
                 same_as: Vec::new(),
                 subclass_of: None,
+                disjoint_with: Vec::new(),
             });
         }
     }

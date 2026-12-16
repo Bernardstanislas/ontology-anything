@@ -49,6 +49,7 @@ fn relation_def(name: &str, source: &str, target: &str) -> RelationTypeDef {
         iri_source: None,
         same_as: Vec::new(),
         subclass_of: None,
+        disjoint_with: Vec::new(),
     }
 }
 
@@ -140,14 +141,18 @@ fn held_relation(
 fn violation_reason(code: &str) -> Option<HeldReason> {
     match code {
         "DISJOINT_TYPE_CONFLICT" => Some(HeldReason::TypeConflict),
-        "CONSTRAINT_UNIQUE" | "CARDINALITY_VIOLATION" => Some(HeldReason::Conflict),
+        "CONSTRAINT_UNIQUE" | "CARDINALITY_VIOLATION" | "DISJOINT_RELATION_CONFLICT" => {
+            Some(HeldReason::Conflict)
+        }
         "MISSING_REQUIRED_PROPERTY"
         | "CONSTRAINT_REQUIRED"
         | "ENUM_VIOLATION"
         | "CONSTRAINT_ENUM"
         | "CONSTRAINT_RANGE"
         | "CONSTRAINT_PATTERN"
-        | "CONSTRAINT_IRREFLEXIVE" => Some(HeldReason::SchemaViolation),
+        | "CONSTRAINT_IRREFLEXIVE"
+        | "CONSTRAINT_ASYMMETRIC"
+        | "CONSTRAINT_PROPERTY_CHAIN" => Some(HeldReason::SchemaViolation),
         _ => None,
     }
 }

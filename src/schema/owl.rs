@@ -5,7 +5,8 @@
 //! it reads Turtle: `Declaration`, `SubClassOf`, `EquivalentClasses`, `DisjointClasses`,
 //! `ObjectPropertyDomain` / `Range`, `DataPropertyDomain` / `Range` (with `DataOneOf`
 //! enums), `FunctionalObjectProperty` and the other property characteristics, `HasKey`,
-//! `SubObjectPropertyOf`, `InverseObjectProperties`, annotations, and class expressions
+//! `SubObjectPropertyOf` (with `ObjectPropertyChain`, Manchester `SubPropertyChain:`),
+//! `DisjointObjectProperties` / `DisjointDataProperties`, `InverseObjectProperties`, annotations, and class expressions
 //! (restrictions, `ObjectUnionOf`...). Rules the schema cannot hold come back as warnings
 //! from the same path; axioms with no RDF form here are counted by kind.
 
@@ -734,6 +735,27 @@ impl Man {
         })
     }
 
+    /// `p1 o p2 [o p3 ...]` (each `p` a property or `inverse p`) as an
+    /// `ObjectPropertyChain`.
+    fn chain(&mut self) -> Result<Node, String> {
+        let mut items = Vec::new();
+        loop {
+            if self.peek_word() == Some("inverse") {
+                self.at += 1;
+                let p = self.name()?;
+                items.push(Node::App("ObjectInverseOf".into(), vec![p]));
+            } else {
+                items.push(self.name()?);
+            }
+            if self.peek_word() == Some("o") {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(Node::App("ObjectPropertyChain".into(), items))
+    }
+
     fn list(&mut self, item: fn(&mut Man) -> Result<Node, String>) -> Result<Vec<Node>, String> {
         let mut out = Vec::new();
         loop {
@@ -935,6 +957,16 @@ impl Man {
                 }
                 continue;
             }
+            if sec == "SubPropertyChain:" {
+                // `p1 o p2 [o p3 ...]`, several chains separated by commas.
+                for chain in self.list(Man::chain)? {
+                    self.axioms.push(Node::App(
+                        "SubObjectPropertyOf".into(),
+                        vec![chain, x.clone()],
+                    ));
+                }
+                continue;
+            }
             let items = self.list(Man::desc)?;
             if sec == "HasKey:" && kind == "Class" {
                 let mut args = Vec::with_capacity(items.len() + 1);
@@ -996,7 +1028,6 @@ impl Man {
                     ("Types:", _) => Some(("ClassAssertion", vec![it, x.clone()])),
                     ("SameAs:", _) => Some(("SameIndividual", vec![x.clone(), it])),
                     ("DifferentFrom:", _) => Some(("DifferentIndividuals", vec![x.clone(), it])),
-                    ("SubPropertyChain:", _) => Some(("SubPropertyChain", vec![x.clone(), it])),
                     _ => None,
                 };
                 match ax {
@@ -1270,16 +1301,19 @@ impl Emit {
                     self.add(a, format!("{RDFS}subPropertyOf"), b);
                 }
             }
-            "SubPropertyChain" => {
-                let p = t(self, 0);
-                let c = t(self, 1);
-                self.add(p, owl("propertyChainAxiom"), c);
-            }
             "EquivalentObjectProperties" | "EquivalentDataProperties" => {
                 pair(self, &owl("equivalentProperty"))
             }
-            "DisjointObjectProperties" | "DisjointDataProperties" => {
+            "DisjointObjectProperties" | "DisjointDataProperties" if args.len() == 2 => {
                 pair(self, &owl("propertyDisjointWith"))
+            }
+            // Every pair is disjoint, so three or more take one axiom over all of them.
+            "DisjointObjectProperties" | "DisjointDataProperties" => {
+                let items: Vec<Term> = args.iter().map(|a| self.term(a)).collect();
+                let l = self.list(items);
+                let b = self.blank();
+                self.add(b.clone(), ty, Term::Iri(owl("AllDisjointProperties")));
+                self.add(b, owl("members"), l);
             }
             "InverseObjectProperties" => pair(self, &owl("inverseOf")),
             "ObjectPropertyDomain" | "DataPropertyDomain" | "AnnotationPropertyDomain" => {
@@ -1511,5 +1545,112 @@ DataProperty: rank
             Some(vec!["Dry".into(), "Sweet".into()])
         );
         assert_eq!(sugar.properties["rank"].prop_type, "integer");
+    }
+
+    fn kin_schema(triples: Vec<Triple>) -> (crate::schema::OntologySchema, Vec<String>) {
+        crate::schema::turtle::schema_from_triples(triples, "test").unwrap()
+    }
+
+    #[test]
+    fn manchester_sub_property_chains_become_rdf_lists() {
+        let omn = r##"Prefix: : <http://ex.org/k#>
+Ontology: <http://ex.org/k>
+Class: Person
+ObjectProperty: p
+    Domain: Person
+ObjectProperty: q
+    Domain: Person
+ObjectProperty: s
+    Domain: Person
+ObjectProperty: r
+    Domain: Person
+    SubPropertyChain: p o q, p o q o s
+    Characteristics: Asymmetric
+"##;
+        let (ax, unread) = parse_manchester(omn).unwrap();
+        assert!(unread.is_empty(), "{unread:?}");
+        let (t, w) = axioms_to_triples(&ax, "Manchester Syntax");
+        assert!(w.is_empty(), "{w:?}");
+        let chains: Vec<&Term> = t
+            .iter()
+            .filter(|(_, p, _)| *p == owl("propertyChainAxiom"))
+            .map(|(.., o)| o)
+            .collect();
+        assert_eq!(chains.len(), 2);
+        assert!(chains.iter().all(|o| matches!(o, Term::Blank(_))));
+        let (s, w) = kin_schema(t);
+        assert!(w.is_empty(), "{w:?}");
+        let chains: Vec<Vec<&str>> = s
+            .constraints
+            .iter()
+            .filter(|c| c.kind == "property_chain")
+            .map(|c| c.chain())
+            .collect();
+        assert_eq!(chains, [vec!["P", "Q"], vec!["P", "Q", "S"]]);
+        assert!(s
+            .constraints
+            .iter()
+            .any(|c| c.kind == "asymmetric" && c.target == "R"));
+    }
+
+    #[test]
+    fn three_or_more_disjoint_properties_keep_every_pair() {
+        let ofn = r##"Prefix(:=<http://ex.org/k#>)
+Ontology(<http://ex.org/k>
+  Declaration(Class(:A))
+  Declaration(ObjectProperty(:a)) Declaration(ObjectProperty(:b)) Declaration(ObjectProperty(:c))
+  ObjectPropertyDomain(:a :A) ObjectPropertyDomain(:b :A) ObjectPropertyDomain(:c :A)
+  DisjointObjectProperties(:a :b :c)
+)"##;
+        let owx = r##"<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#" xml:base="http://ex.org/k" ontologyIRI="http://ex.org/k">
+  <Declaration><Class IRI="#A"/></Declaration>
+  <Declaration><ObjectProperty IRI="#a"/></Declaration>
+  <Declaration><ObjectProperty IRI="#b"/></Declaration>
+  <Declaration><ObjectProperty IRI="#c"/></Declaration>
+  <ObjectPropertyDomain><ObjectProperty IRI="#a"/><Class IRI="#A"/></ObjectPropertyDomain>
+  <ObjectPropertyDomain><ObjectProperty IRI="#b"/><Class IRI="#A"/></ObjectPropertyDomain>
+  <ObjectPropertyDomain><ObjectProperty IRI="#c"/><Class IRI="#A"/></ObjectPropertyDomain>
+  <DisjointObjectProperties>
+    <ObjectProperty IRI="#a"/><ObjectProperty IRI="#b"/><ObjectProperty IRI="#c"/>
+  </DisjointObjectProperties>
+</Ontology>"##;
+        for (syntax, ax) in [
+            ("OWL Functional Syntax", parse_functional(ofn).unwrap()),
+            ("OWL/XML", parse_owl_xml(owx).unwrap()),
+        ] {
+            let (t, w) = axioms_to_triples(&ax, syntax);
+            assert!(w.is_empty(), "{w:?}");
+            assert!(t.iter().any(|(_, p, o)| *p == format!("{RDF}type")
+                && *o == Term::Iri(owl("AllDisjointProperties"))));
+            assert!(!t.iter().any(|(_, p, _)| *p == owl("propertyDisjointWith")));
+            let (s, w) = kin_schema(t);
+            assert!(w.is_empty(), "{w:?}");
+            // (a, c) is kept: windows(2) used to drop it.
+            assert!(s.are_relations_disjoint("A", "C"));
+            assert!(s.are_relations_disjoint("A", "B"));
+            assert!(s.are_relations_disjoint("B", "C"));
+        }
+        let omn = r##"Prefix: : <http://ex.org/k#>
+Ontology: <http://ex.org/k>
+Class: X
+ObjectProperty: a
+    Domain: X
+ObjectProperty: b
+    Domain: X
+    DisjointWith: a
+ObjectProperty: c
+    Domain: X
+DisjointProperties: a, b, c
+"##;
+        let (ax, _) = parse_manchester(omn).unwrap();
+        let (t, w) = axioms_to_triples(&ax, "Manchester Syntax");
+        assert!(w.is_empty(), "{w:?}");
+        let (s, w) = kin_schema(t);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.are_relations_disjoint("C", "A"));
+        let b = s.relation_types.iter().find(|r| r.name == "B").unwrap();
+        // `DisjointWith: a` and the frame both say (b, a); it is written once.
+        assert_eq!(b.disjoint_with, ["A", "C"]);
     }
 }

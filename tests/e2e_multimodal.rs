@@ -92,6 +92,7 @@ fn sample_schema() -> OntologySchema {
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
+            disjoint_with: Vec::new(),
             name: "DESIGNS".to_string(),
             description: Some("Person designs Project".to_string()),
             source: "Person".to_string(),

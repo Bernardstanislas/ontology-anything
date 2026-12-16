@@ -738,6 +738,7 @@ pub fn schema_from_graphql_with_warnings(
                     iri_source: None,
                     same_as: Vec::new(),
                     subclass_of: None,
+                    disjoint_with: Vec::new(),
                 });
                 if field.ty.is_non_null {
                     constraints.push(SchemaConstraint {

@@ -538,6 +538,7 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 iri_source: None,
                 same_as: Vec::new(),
                 subclass_of: None,
+                disjoint_with: Vec::new(),
                 name: r.relation_type.clone(),
                 description: None,
                 source: s.to_string(),

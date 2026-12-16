@@ -10,6 +10,9 @@
 //! a named term (`same_as`), `owl:hasKey` (`keys`), `owl:oneOf` on a datatype range
 //! (`enum_values`), a QUDT or schema.org unit on a datatype property (`unit`),
 //! `owl:InverseFunctionalProperty` (cardinality), `owl:IrreflexiveProperty`,
+//! `owl:AsymmetricProperty` (`asymmetric`), `owl:propertyDisjointWith` and
+//! `owl:AllDisjointProperties` between object properties (relation `disjoint_with`),
+//! `owl:propertyChainAxiom` over object properties (`property_chain`),
 //! `owl:differentFrom` and `owl:AllDifferent` (`different_from`, when the individuals
 //! share one known class), and cardinality / `someValuesFrom` restrictions a class is a
 //! subclass of (`constraints`).
@@ -629,8 +632,8 @@ pub(crate) type Triple = (Term, String, Term);
 
 /// One warning per kind of OWL rule the schema cannot hold: its kind, how many and on
 /// what, such as `owl:disjointWith not read (2): Employee disjointWith Team; ...`.
-fn unread_owl_rules(triples: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec<String> {
-    let triples: Vec<&Triple> = triples.iter().filter(|t| !read.contains(*t)).collect();
+fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec<String> {
+    let triples: Vec<&Triple> = all.iter().filter(|t| !read.contains(*t)).collect();
     let triples = &triples[..];
     let rdf_type = format!("{RDF}type");
     let owl_local = |iri: &str| iri.strip_prefix(OWL).map(str::to_string);
@@ -642,11 +645,24 @@ fn unread_owl_rules(triples: &[(Term, String, Term)], read: &HashSet<Triple>) ->
             _ => None,
         })
         .collect();
-    let name = |t: &Term| match t {
+    let simple = |t: &Term| match t {
         Term::Iri(i) if described.contains(i.as_str()) || i.starts_with(OWL) => local_name(i),
         Term::Iri(i) => i.clone(),
         Term::Blank(_) => "an anonymous class".into(),
         Term::Literal { value, .. } => format!("\"{value}\""),
+    };
+    // An RDF list (`owl:propertyChainAxiom`, `owl:members`) shows its items.
+    let rdf_first = format!("{RDF}first");
+    let name = |t: &Term| match t {
+        Term::Blank(_) if all.iter().any(|(s, p, _)| s == t && *p == rdf_first) => format!(
+            "( {} )",
+            list_items(all, t)
+                .iter()
+                .map(&simple)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        other => simple(other),
     };
     let restrictions: Vec<&Term> = triples
         .iter()
@@ -964,6 +980,7 @@ pub(crate) fn schema_from_triples(
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: parent.map(|p| upper_snake(&local_name(&p))),
+            disjoint_with: Vec::new(),
         });
     }
     // Two vocabularies can name a class or property alike (`org:Organization` and
@@ -1099,7 +1116,10 @@ fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
 /// `owl:disjointWith` and `owl:AllDisjointClasses` -> `disjoint_with`;
 /// `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to a named term ->
 /// `same_as`; `owl:hasKey` -> `keys`; `owl:InverseFunctionalProperty` -> cardinality;
-/// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; `owl:differentFrom` and
+/// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; `owl:AsymmetricProperty` ->
+/// an `asymmetric` constraint; `owl:propertyDisjointWith` and `owl:AllDisjointProperties`
+/// between object properties -> relation `disjoint_with`; `owl:propertyChainAxiom` over
+/// object properties -> a `property_chain` constraint; `owl:differentFrom` and
 /// `owl:AllDifferent` (`owl:distinctMembers` or `owl:members`) -> a `different_from`
 /// constraint when the individuals share one known class; and a class's
 /// `rdfs:subClassOf [ a owl:Restriction ]` with a cardinality or `someValuesFrom` on an
@@ -1148,6 +1168,40 @@ fn read_owl_rules(
                     push_unique(&mut entity_types[a].disjoint_with, name);
                     read.insert(t.clone());
                 }
+            }
+        } else if *p == owl("propertyDisjointWith") {
+            // Object properties only: a datatype or undeclared property stays unread and
+            // is reported in `meta.warnings`.
+            if let (Some(a), Some(b)) = (
+                rel_at(&si, relation_types),
+                oi.as_deref().and_then(|o| rel_at(o, relation_types)),
+            ) {
+                if a != b {
+                    let name = relation_types[b].name.clone();
+                    push_unique(&mut relation_types[a].disjoint_with, name);
+                    read.insert(t.clone());
+                }
+            }
+        } else if *p == owl("propertyChainAxiom") {
+            let Some(a) = rel_at(&si, relation_types) else {
+                continue;
+            };
+            let items = list_items(triples, o);
+            let chain: Vec<String> = items
+                .iter()
+                .filter_map(|m| iri(m).and_then(|m| rel_at(&m, relation_types)))
+                .map(|i| relation_types[i].name.clone())
+                .collect();
+            if chain.len() >= 2 && chain.len() == items.len() {
+                let c = SchemaConstraint {
+                    kind: "property_chain".into(),
+                    target: relation_types[a].name.clone(),
+                    params: json!({ "chain": chain }),
+                };
+                if !constraints.contains(&c) {
+                    constraints.push(c);
+                }
+                read.insert(t.clone());
             }
         } else if *p == owl("equivalentClass") || *p == owl("sameAs") {
             if let (Some(a), Some(o)) = (class_at(&si, entity_types), oi) {
@@ -1203,6 +1257,16 @@ fn read_owl_rules(
                     params: Value::Null,
                 });
                 read.insert(t.clone());
+            } else if oi.as_deref() == Some(owl("AsymmetricProperty").as_str()) {
+                let c = SchemaConstraint {
+                    kind: "asymmetric".into(),
+                    target: relation_types[a].name.clone(),
+                    params: Value::Null,
+                };
+                if !constraints.contains(&c) {
+                    constraints.push(c);
+                }
+                read.insert(t.clone());
             }
         }
     }
@@ -1226,6 +1290,41 @@ fn read_owl_rules(
             for &b in idx.iter().filter(|&&b| b != a) {
                 let name = entity_types[b].name.clone();
                 push_unique(&mut entity_types[a].disjoint_with, name);
+            }
+        }
+        read.insert(t.clone());
+        read.insert(members.clone());
+    }
+
+    // owl:AllDisjointProperties: every member is disjoint with every other. Read only when
+    // every member is a known object property, so a datatype or undeclared member keeps
+    // the whole axiom in `meta.warnings`.
+    for t in triples
+        .iter()
+        .filter(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("AllDisjointProperties")))
+    {
+        let Some(members) = triples
+            .iter()
+            .find(|(s, p, _)| *s == t.0 && *p == owl("members"))
+        else {
+            continue;
+        };
+        let items = list_items(triples, &members.2);
+        let mut idx: Vec<usize> = Vec::new();
+        for m in &items {
+            if let Some(i) = iri(m).and_then(|m| rel_at(&m, relation_types)) {
+                if !idx.contains(&i) {
+                    idx.push(i);
+                }
+            }
+        }
+        if idx.len() < 2 || idx.len() != items.len() {
+            continue;
+        }
+        for &a in &idx {
+            for &b in idx.iter().filter(|&&b| b != a) {
+                let name = relation_types[b].name.clone();
+                push_unique(&mut relation_types[a].disjoint_with, name);
             }
         }
         read.insert(t.clone());
@@ -1776,5 +1875,55 @@ mod tests {
                 .any(|m| m.contains("owl:oneOf") && m.contains("Impossible")),
             "empty owl:oneOf () must produce a warning, got {w:?}"
         );
+    }
+
+    #[test]
+    fn property_rules_are_read_once_and_unknown_members_stay_unread() {
+        let ttl = r#"@prefix : <http://ex.org/k#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:P a owl:Class .
+:p a owl:ObjectProperty , owl:AsymmetricProperty ; rdfs:domain :P ;
+    owl:propertyDisjointWith :q .
+:p a owl:AsymmetricProperty .
+:q a owl:ObjectProperty ; rdfs:domain :P ; owl:propertyDisjointWith :p .
+:r a owl:ObjectProperty ; rdfs:domain :P ;
+    owl:propertyChainAxiom ( :p :q ) , ( :p :q ) , ( :p ) .
+[] a owl:AllDisjointProperties ; owl:members ( :p :r :ghost ) .
+"#;
+        let (s, w) = schema_from_turtle_with_warnings(ttl).unwrap();
+        s.validate().unwrap();
+        let asym = s
+            .constraints
+            .iter()
+            .filter(|c| c.kind == "asymmetric")
+            .count();
+        assert_eq!(asym, 1, "{:?}", s.constraints);
+        let chains: Vec<_> = s
+            .constraints
+            .iter()
+            .filter(|c| c.kind == "property_chain")
+            .collect();
+        assert_eq!(chains.len(), 1, "{:?}", s.constraints);
+        assert!(s.are_relations_disjoint("P", "Q"));
+        assert!(
+            !s.are_relations_disjoint("P", "R"),
+            "partly unknown members"
+        );
+        // A one-item chain and the members list with `ghost` are reported, not dropped.
+        assert!(
+            w.iter()
+                .any(|x| x.contains("propertyChainAxiom") && x.contains("( p )")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter().any(|x| x.contains("AllDisjointProperties")),
+            "{w:?}"
+        );
+        assert!(
+            !w.iter().any(|x| x.contains("propertyDisjointWith")),
+            "{w:?}"
+        );
+        assert!(!w.iter().any(|x| x.contains("Asymmetric")), "{w:?}");
     }
 }

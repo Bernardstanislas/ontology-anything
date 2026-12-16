@@ -19,6 +19,7 @@ use crate::ir::{Entity, HeldEnds, HeldFact, HeldReason, OntologyIR, Relation};
 use crate::pipeline::schema_driven::recover::{has_negation, normalize_schema_label};
 use crate::pipeline::validator::validate_graph;
 use crate::schema::{OntologySchema, SchemaMode, VerificationLevel, VerificationPolicy};
+use crate::serializer::auto_ontology_mcp::relations_temporally_conflict;
 
 /// Specific category of verification issue detected on a fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -259,12 +260,14 @@ pub fn apply_verification(
                         ));
                         continue;
                     }
-                    // Check if the reverse relation also exists in `ir.relations` for an asymmetric type.
+                    // Check if the reverse relation also exists in `ir.relations` for an asymmetric
+                    // type at an overlapping time (a past edge next to a current one is fine).
                     let has_reverse = ir.relations.iter().any(|other| {
                         other.id != r.id
                             && other.relation_type == r.relation_type
                             && other.source_id == r.target_id
                             && other.target_id == r.source_id
+                            && relations_temporally_conflict(&other.properties, &r.properties)
                     });
                     if has_reverse {
                         rel_issues.entry(r.id.clone()).or_insert((

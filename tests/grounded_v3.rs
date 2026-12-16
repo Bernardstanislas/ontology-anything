@@ -261,6 +261,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
+            disjoint_with: Vec::new(),
             name: "DESIGNS".into(),
             description: None,
             source: "Person".into(),

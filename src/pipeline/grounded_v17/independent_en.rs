@@ -338,6 +338,7 @@ mod tests {
             iri_source: None,
             same_as: Vec::new(),
             subclass_of: None,
+            disjoint_with: Vec::new(),
             name: "WORKS_FOR".to_string(),
             source: "Person".to_string(),
             target: "Organization".to_string(),
