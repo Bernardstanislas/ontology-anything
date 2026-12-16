@@ -1,15 +1,17 @@
 //! A Mermaid flowchart (`graph LR`) that GitHub, GitLab, Notion and Obsidian render.
 //!
 //! The run's meta comes first as `%% meta.<key>: <value>` comments, then each fact's
-//! lineage as `%% lineage.<node or edge>: accepted_by=...; strategy=...` comments. Node ids are
+//! lineage as `%% lineage.<node or edge>: accepted_by=...; strategy=...` comments and its
+//! source locations as `%% provenance.<node or edge>: page 3; page 9` comments. Evidence
+//! quotes are not written (the loss report counts them as lost). Node ids are
 //! `n_<stable id>` (ASCII letters, digits and `_` only); labels are quoted and their
 //! quotes, angle brackets, `#` and `|` written as Mermaid entity codes.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use super::{meta_pairs, value_text};
-use crate::ir::{stable_id_map, OntologyIR};
+use super::{meta_pairs, positional_locators, value_text};
+use crate::ir::{stable_id_map, FactLineage, OntologyIR, Provenance};
 
 /// A label safe inside `["..."]` and `|"..."|`.
 pub(crate) fn label(s: &str) -> String {
@@ -31,7 +33,7 @@ pub(crate) fn label(s: &str) -> String {
 }
 
 /// `n_` + the id with anything but ASCII letters, digits and `_` turned into `_`.
-fn node_id(id: &str) -> String {
+pub(crate) fn node_id(id: &str) -> String {
     let mut out = String::with_capacity(id.len() + 2);
     out.push_str("n_");
     out.extend(id.chars().map(|c| {
@@ -44,7 +46,7 @@ fn node_id(id: &str) -> String {
     out
 }
 
-fn comment(s: &str) -> String {
+pub(crate) fn comment(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
@@ -55,8 +57,9 @@ pub fn serialize(ir: &OntologyIR) -> String {
     for (k, v) in meta_pairs(ir) {
         let _ = writeln!(out, "%% meta.{k}: {}", comment(&value_text(&v)));
     }
-    // Lineage of each fact as comments, so the diagram stays auditable.
-    let mut lineage = |key: &str, l: Option<&crate::ir::FactLineage>| {
+    // Lineage and source locations of each fact as comments, so the diagram stays auditable.
+    let mut locators = 0usize;
+    let mut audit = |key: &str, l: Option<&FactLineage>, prov: &[Provenance]| {
         if let Some(l) = l {
             let _ = writeln!(
                 out,
@@ -67,13 +70,19 @@ pub fn serialize(ir: &OntologyIR) -> String {
                 l.source_blake3
             );
         }
+        let places = positional_locators(prov);
+        if !places.is_empty() {
+            locators += places.len();
+            let places: Vec<String> = places.iter().map(|p| comment(p)).collect();
+            let _ = writeln!(out, "%% provenance.{key}: {}", places.join("; "));
+        }
     };
     let mut seen: HashSet<String> = HashSet::new();
     for e in &ir.entities {
         if let Some(id) = ids.get(&e.id) {
             let nid = node_id(id);
             if seen.insert(nid.clone()) {
-                lineage(&nid, e.lineage.as_ref());
+                audit(&nid, e.lineage.as_ref(), &e.provenance);
             }
         }
     }
@@ -85,9 +94,15 @@ pub fn serialize(ir: &OntologyIR) -> String {
                 comment(&r.relation_type),
                 node_id(t)
             );
-            lineage(&key, r.lineage.as_ref());
+            audit(&key, r.lineage.as_ref(), &r.provenance);
         }
     }
+    tracing::debug!(
+        format = "mermaid",
+        locators,
+        evidence = 0usize,
+        "provenance written"
+    );
     out.push_str("graph LR\n");
     let mut written: HashSet<String> = HashSet::new();
     for e in &ir.entities {

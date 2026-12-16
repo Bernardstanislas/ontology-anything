@@ -4,6 +4,9 @@
 //! files from many documents can be imported side by side. Lists use neo4j's default
 //! `;` array delimiter with `string[]` headers; the run's meta goes to `meta.json`.
 //! Every row carries its lineage: `source_blake3`, `strategy`, `models`, `accepted_by`.
+//! `evidence` and `locator` hold a fact's first quote and place; the last two columns,
+//! `locators` and `evidences`, hold every distinct one as a JSON list
+//! (`["page 3","page 9"]`), so a fact merged from several pages keeps them all.
 //!
 //! Import with:
 //! `neo4j-admin database import full --nodes=nodes.csv --relationships=relationships.csv --multiline-fields=true neo4j`
@@ -12,7 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use tracing::debug;
 
-use super::value_text;
+use super::{fact_evidences, fact_locators, json_list, value_text};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
 
 pub const NODES_FILE: &str = "nodes.csv";
@@ -144,6 +147,8 @@ const NODE_FIXED: &[&str] = &[
     "confidence",
     "evidence",
     "locator",
+    "locators",
+    "evidences",
     "source_blake3",
     "strategy",
     "models",
@@ -154,6 +159,8 @@ const REL_FIXED: &[&str] = &[
     "confidence",
     "evidence",
     "locator",
+    "locators",
+    "evidences",
     "source_blake3",
     "strategy",
     "models",
@@ -166,6 +173,23 @@ const LINEAGE_HEADER: [&str; 4] = [
     "models:string[]",
     "accepted_by",
 ];
+
+/// Headers of the last two columns of both files.
+const PROVENANCE_HEADER: [&str; 2] = ["locators", "evidences"];
+
+/// `locators` and `evidences` cells: every distinct place and quote as a JSON list, and
+/// how many of each were written.
+fn provenance_cells(prov: &[Provenance], written: &mut (usize, usize)) -> [String; 2] {
+    let locators = fact_locators(prov);
+    let evidences = fact_evidences(prov);
+    written.0 += locators.len();
+    written.1 += evidences.len();
+    let list = |n: usize, text: String| if n == 0 { String::new() } else { field(&text) };
+    [
+        list(locators.len(), json_list(&locators)),
+        list(evidences.len(), json_list(&evidences)),
+    ]
+}
 
 fn lineage_cells(l: Option<&FactLineage>) -> [String; 4] {
     match l {
@@ -215,7 +239,10 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
             kind.header_suffix()
         ))
     }));
+    header.extend(PROVENANCE_HEADER.map(String::from));
     line(&mut nodes, &header);
+    // (locators, evidence quotes) written, for the log.
+    let mut kept = (0usize, 0usize);
     let mut written: HashSet<&str> = HashSet::new();
     for e in &ir.entities {
         let Some(id) = ids.get(&e.id) else { continue };
@@ -245,6 +272,7 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
             cols.iter()
                 .map(|(k, kind)| cell(e.properties.get(*k), *kind)),
         );
+        row.extend(provenance_cells(&e.provenance, &mut kept));
         line(&mut nodes, &row);
     }
 
@@ -275,6 +303,7 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
             .iter()
             .map(|(k, kind)| field(&format!("{}{}", column(k, REL_FIXED), kind.header_suffix()))),
     );
+    header.extend(PROVENANCE_HEADER.map(String::from));
     line(&mut rels, &header);
     let mut dangling = 0usize;
     for r in &ir.relations {
@@ -302,11 +331,18 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
                 .iter()
                 .map(|(k, kind)| cell(r.properties.get(*k), *kind)),
         );
+        row.extend(provenance_cells(&r.provenance, &mut kept));
         line(&mut rels, &row);
     }
     if dangling > 0 {
         debug!(dangling, "neo4j_csv: relations with a missing end skipped");
     }
+    debug!(
+        format = "neo4j_csv",
+        locators = kept.0,
+        evidence = kept.1,
+        "provenance written"
+    );
     let meta = serde_json::to_string_pretty(&ir.meta).unwrap_or_default();
     Neo4jFiles {
         nodes,

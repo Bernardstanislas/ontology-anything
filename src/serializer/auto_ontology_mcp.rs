@@ -509,7 +509,7 @@ pub fn store_names(ir: &OntologyIR) -> Vec<StoreNames> {
 }
 
 /// The snake_case verb auto-ontology-mcp accepts for a relation name (2 to 41 chars).
-fn relation_verb(name: &str) -> String {
+pub(crate) fn relation_verb(name: &str) -> String {
     let verb = ident(name, "rel", 41);
     if verb.len() < 2 {
         format!("{verb}_rel")

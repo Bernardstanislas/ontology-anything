@@ -65,6 +65,13 @@ fn value_to_extract_response(
     let result_json = serde_json::to_string(val)
         .map_err(|e| Status::internal(format!("failed serializing result: {e}")))?;
     let meta = &val["meta"];
+    if let Some(r) = meta.get("loss_report") {
+        tracing::info!(
+            format = output_format,
+            lossless = r["lossless"].as_bool().unwrap_or(false),
+            "gRPC result carries meta.loss_report"
+        );
+    }
     Ok(ExtractOntologyResponse {
         result_json,
         input_modality: meta["input_modality"]

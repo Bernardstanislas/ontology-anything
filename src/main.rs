@@ -240,6 +240,11 @@ struct ExtractArgs {
     /// Pretty-print JSON [default: on when writing to a terminal]
     #[arg(long)]
     pretty: bool,
+    /// Print a JSON loss report to stderr: how many source locations, evidence quotes,
+    /// temporal qualifiers and subclass_of links of the facts the `-f` format kept.
+    /// The output itself is unchanged
+    #[arg(long)]
+    loss_report: bool,
     /// Log progress to stderr
     #[arg(short, long)]
     verbose: bool,
@@ -566,6 +571,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         verification_policy: args
             .verification_policy
             .map(CliVerificationPolicy::into_policy),
+        loss_report: args.loss_report,
         ..Default::default()
     };
 
@@ -614,7 +620,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         {
             url_options.source_uri = Some(input.clone());
         }
-        let json = extract_one(
+        let mut json = extract_one(
             &engine,
             &dl.bytes,
             dl.filename,
@@ -623,6 +629,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
             &args,
         )
         .await?;
+        print_loss_report(&mut json, None);
         write_json(&args, &json)?;
         return Ok(exit_for(&[json]));
     }
@@ -654,9 +661,39 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         .content_type
         .clone()
         .or_else(|| cli::content_type_for(&args.file).map(str::to_string));
-    let json = extract_one(&engine, &data, filename, content_type, options, &args).await?;
+    let mut json = extract_one(&engine, &data, filename, content_type, options, &args).await?;
+    print_loss_report(&mut json, None);
     write_json(&args, &json)?;
     Ok(exit_for(&[json]))
+}
+
+/// Takes `meta.loss_report` out of a result (so the output stays what it is without
+/// `--loss-report`) and prints it to stderr as one JSON line, with the file it is for.
+fn print_loss_report(json: &mut serde_json::Value, file: Option<&str>) {
+    let Some(report) = json
+        .get_mut("meta")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|m| m.remove("loss_report"))
+    else {
+        return;
+    };
+    write_loss_report(report, file);
+}
+
+fn write_loss_report(report: serde_json::Value, file: Option<&str>) {
+    let line = match file {
+        Some(f) => serde_json::json!({ "file": f, "loss_report": report }),
+        None => report,
+    };
+    info!(
+        format = line
+            .pointer("/format")
+            .or_else(|| line.pointer("/loss_report/format"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        "loss report written to stderr"
+    );
+    eprintln!("{line}");
 }
 
 /// Exit status when part of an input could not be extracted (`meta.partial`).
@@ -885,7 +922,8 @@ async fn extract_dir(
             }
         };
         let row = match line {
-            Ok(json) => {
+            Ok(mut json) => {
+                print_loss_report(&mut json, Some(&rel));
                 ok += 1;
                 if is_partial(&json) {
                     partial += 1;
@@ -970,6 +1008,8 @@ async fn extract_dir_merged(
     let verification_policy = options.verification_policy;
     let user_schema = options.ontology_schema.clone();
     options.output_format = OutputFormat::PropertyGraph;
+    // The report is for the merged graph in the `-f` format, not for each file.
+    options.loss_report = false;
 
     let files = cli::walk_inputs(&args.file)?;
     let (mut ok, mut failed, mut skipped) = (0usize, 0usize, 0usize);
@@ -1101,6 +1141,7 @@ async fn extract_dir_merged(
         merged.source.uri = Some(uri.to_string());
     }
 
+    let snapshot = args.loss_report.then(|| merged.clone());
     let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with_options(
         merged,
         target_format,
@@ -1108,6 +1149,14 @@ async fn extract_dir_merged(
         aom_options,
     );
     let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(ir) = snapshot {
+        let report = ontology_engine::serializer::loss_report::compute_loss_report(
+            &ir,
+            target_format,
+            &json,
+        );
+        write_loss_report(serde_json::to_value(&report)?, None);
+    }
     write_json(args, &json)?;
     info!(
         folder = %args.file.display(),

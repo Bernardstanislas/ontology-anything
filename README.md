@@ -358,10 +358,10 @@ One internal `OntologyIR`, seven projections. Pick with `-f` on the CLI or `outp
 |---|---|---|
 | `property_graph` | Graph APIs, RAG, general use | JSON: `meta` `schema` `entities` `relations` `proposed_extensions`. `meta.contract` and `meta.contract_version` name the shape ([pinned example](tests/fixtures/property_graph/example.json)). Since 1.1 each `schema.entity_types[]` also has `auto_ontology_mcp: {table, columns}`, the table and column names the same input gets in auto-ontology-mcp. Since 1.2 each `held[]` relation names both ends: `source_name`, `target_name`, `source_type`, `target_type`, and `source_id` / `target_id` when that end is in `entities` |
 | `json_ld` | Semantic Web, RDF triple stores (`--base-iri` sets the namespace) | JSON: `@context` `meta` `schema` `@graph` |
-| `turtle` | RDF triple stores, SPARQL endpoints (`--base-iri` sets the namespace) | Turtle text: an `oa:ExtractionRun` node for the run, one subject per entity, relations as predicates |
-| `neo4j_csv` | `neo4j-admin database import full` | `nodes.csv` (`id:ID`, `:LABEL`, typed properties) and `relationships.csv` (`:START_ID`, `:END_ID`, `:TYPE`), plus `meta.json`. With `-o DIR` the CLI writes the files and logs the import command. |
-| `graphml` | Gephi, yEd, Cytoscape, NetworkX | GraphML XML with declared keys, run metadata on the graph |
-| `mermaid` | Diagrams in Markdown, GitHub, docs | `graph LR` text with `%%` metadata lines |
+| `turtle` | RDF triple stores, SPARQL endpoints (`--base-iri` sets the namespace) | Turtle text: an `oa:ExtractionRun` node for the run, one subject per entity, relations as predicates and as `rdf:Statement`s. Every source location is an `oa:locator` value and every verified quote an `oa:evidence` value, on entities and statements alike |
+| `neo4j_csv` | `neo4j-admin database import full` | `nodes.csv` (`id:ID`, `:LABEL`, typed properties) and `relationships.csv` (`:START_ID`, `:END_ID`, `:TYPE`), each ending in `locators` and `evidences` columns (JSON lists of every source location and quote), plus `meta.json` with the run's meta. With `-o DIR` the CLI writes the files and logs the import command. |
+| `graphml` | Gephi, yEd, Cytoscape, NetworkX | GraphML XML with declared keys, run metadata on the graph. Nodes and edges carry `locators` and `evidences` keys (JSON lists) next to the first `locator` and `evidence` |
+| `mermaid` | Diagrams in Markdown, GitHub, docs | `graph LR` text with `%%` metadata lines and a `%% provenance.<node or edge>: page 3; page 9` line per fact (quotes are left out) |
 | `auto_ontology_mcp` | [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) knowledge stores | JSON: `meta` `source` `entities` `records` `concepts` `passages` `glossary` |
 
 ### Lineage and source tags
@@ -376,6 +376,27 @@ Every entity and relation, in every format, says where it came from and what let
 | `accepted_by` | The check that kept it: `symbolic_parser`, `exact_quote_verifier`, `fuzzy_quote_verifier`, `vision_model`, `media_model`, `decision_model`, `unchecked`, or `plugin:<name>` |
 
 It is `lineage` in `property_graph` and `json_ld`, `oa:source_blake3` / `oa:strategy` / `oa:model` / `oa:accepted_by` in `turtle`, extra columns in `neo4j_csv`, extra keys in `graphml`, `%% lineage.` comments in `mermaid`, and a `_note` on each `auto_ontology_mcp` record plus a Lineage section in each concept. All of it is additive: readers of the old output keep working.
+
+A fact merged from page 3 and page 9 keeps both pages in every format, and so does each relation:
+
+| Format | Every source location | Every verified quote |
+|---|---|---|
+| `property_graph`, `json_ld` | `provenance[]` | `provenance[].evidence` |
+| `turtle` | `oa:locator` (one value each) | `oa:evidence` (one value each) |
+| `neo4j_csv` | `locators` column | `evidences` column |
+| `graphml` | `locators` key | `evidences` key |
+| `mermaid` | `%% provenance.` comment | not carried |
+| `auto_ontology_mcp` | first one only (`_locator` is one string by contract) | first one only |
+
+What a format cannot carry is counted, not guessed. `--loss-report` prints a JSON report to stderr and leaves the output as it is; over HTTP and gRPC, `"loss_report": true` in the options puts it in `meta.loss_report` (an HTTP text format then answers with its JSON envelope). The report reads the output back fact by fact and gives `kept` of `total` for `provenance_locators`, `provenance_evidence`, `temporal` and `inheritance`, with a `losses[]` item for each shortfall:
+
+```bash
+ontology-anything extract examples/team.csv --offline -f mermaid --loss-report > team.mmd
+# {"format":"mermaid","lossless":false,"provenance_locators":{"kept":17,"total":17},
+#  "provenance_evidence":{"kept":0,"total":17},"losses":[{"feature":"provenance_evidence","count":17,...}],...}
+```
+
+Without the flag, the output bytes and the cache key are the same as before.
 
 `--source-tag key=value` (repeat it for more, or `"source_tags": {...}` in HTTP and gRPC options) labels the input, for example `--source-tag kind=web --source-tag trust=low`. The tags come back unchanged in `meta.source_tags` and in each format's run metadata, including `source.tags` for auto-ontology-mcp. The engine never reads them, so they never change what is extracted: weighing sources against each other is the store's job.
 
