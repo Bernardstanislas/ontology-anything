@@ -320,6 +320,8 @@ mod tests {
             provenance: vec![],
             confidence: None,
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }
     }
 
@@ -349,6 +351,8 @@ mod tests {
                 subclass_of: None,
                 disjoint_with: vec![],
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             }],
             relation_types: vec![],
             constraints: vec![SchemaConstraint {
@@ -380,6 +384,8 @@ mod tests {
                 subclass_of: None,
                 disjoint_with: vec![],
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             }],
             relation_types: vec![],
             constraints: vec![],
@@ -442,6 +448,8 @@ mod tests {
                 subclass_of: None,
                 disjoint_with: vec![],
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             }],
             relation_types: vec![],
             constraints: vec![SchemaConstraint {

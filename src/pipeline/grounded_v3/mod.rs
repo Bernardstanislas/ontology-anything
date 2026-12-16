@@ -3239,6 +3239,8 @@ fn resolve_arena(
             prov.extend(e.more_prov.into_iter().map(FastProv::into_prov));
             entities.push(Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("ent_{}", i + 1),
                 entity_type: ent_types[e.ty_id as usize].clone(),
                 properties: props,
@@ -3260,6 +3262,8 @@ fn resolve_arena(
             prov.extend(r.more_prov.into_iter().map(FastProv::into_prov));
             relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_{}", ri + 1),
                 relation_type: rel_types[r.ty_id as usize].clone(),
                 source_id: format!("ent_{}", r.src + 1),
@@ -3405,6 +3409,8 @@ fn resolve_arena(
                     }
                     relations.push(Relation {
                         lineage: Default::default(),
+                        status: None,
+                        retracted_reason: None,
                         id: format!("rel_{}", relations.len() + 1),
                         relation_type: arena.rel_types.get(r.ty_id).to_string(),
                         source_id: ent_id(s),
@@ -3467,6 +3473,8 @@ fn resolve_arena(
         prov.shrink_to_fit();
         entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: ent_id(ci),
             entity_type: arena
                 .ent_types

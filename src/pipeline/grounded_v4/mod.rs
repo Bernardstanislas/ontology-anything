@@ -1369,6 +1369,8 @@ impl GroundedV4Strategy {
             id_map.insert(i, id.clone());
             raw_entities.push(Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id,
                 entity_type: e.ty,
                 properties: e.props,
@@ -1388,6 +1390,8 @@ impl GroundedV4Strategy {
             }
             raw_relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_{}", raw_relations.len() + 1),
                 relation_type: r.ty,
                 source_id: sid.clone(),

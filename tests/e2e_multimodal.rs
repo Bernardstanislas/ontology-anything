@@ -72,6 +72,8 @@ fn sample_schema() -> OntologySchema {
                 synonyms: vec!["인물".to_string()],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -85,6 +87,8 @@ fn sample_schema() -> OntologySchema {
                 synonyms: vec!["프로젝트".to_string()],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![RelationTypeDef {
@@ -101,6 +105,7 @@ fn sample_schema() -> OntologySchema {
             cardinality: None,
             key_columns: Vec::new(),
             key_name: None,
+            label: None,
         }],
         constraints: Vec::new(),
     }

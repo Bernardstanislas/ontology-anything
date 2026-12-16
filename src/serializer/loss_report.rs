@@ -69,6 +69,10 @@ pub struct LossReport {
     /// Schema `subclass_of` links of entity and relation types.
     #[serde(default)]
     pub inheritance: Kept,
+    /// Superseded and retracted facts whose status the output kept; a format that drops
+    /// it shows an old or withdrawn value as current.
+    #[serde(default)]
+    pub fact_status: Kept,
     pub preserved_features: Vec<String>,
     pub losses: Vec<LossItem>,
 }
@@ -97,6 +101,8 @@ struct Seen {
     evidences: HashSet<String>,
     /// Property (attribute, column, predicate) names the fact carries.
     props: HashSet<String>,
+    /// The output says whether the fact is superseded or retracted.
+    status: bool,
 }
 
 impl Seen {
@@ -199,6 +205,7 @@ fn read_property_graph(ir: &OntologyIR, v: &Value, f: &mut Facts) {
                 if let Some(props) = item.get("properties").and_then(Value::as_object) {
                     seen[i].props.extend(props.keys().cloned());
                 }
+                seen[i].status |= item.get("status").is_some();
             }
         }
     }
@@ -302,6 +309,7 @@ fn read_json_ld(ir: &OntologyIR, v: &Value, f: &mut Facts) {
                 seen.evidences.insert(ev.to_string());
             }
             seen.props.extend(obj.keys().cloned());
+            seen.status |= obj.contains_key("fact_status");
         }
     }
 }
@@ -329,9 +337,30 @@ fn read_aom(ir: &OntologyIR, v: &Value, f: &mut Facts) {
             continue;
         };
         let rows = batch.get("records").and_then(Value::as_array);
-        for (row, &i) in rows.into_iter().flatten().zip(idx) {
+        // Superseded and retracted versions come first in a batch (and some are left out).
+        let keys: Vec<String> = batch
+            .get("entity")
+            .and_then(|t| {
+                v.get("entities")?
+                    .as_array()?
+                    .iter()
+                    .find(|d| d.get("name") == Some(t))
+            })
+            .and_then(|d| d.get("keys")?.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect();
+        let update = batch
+            .get("on_conflict")
+            .and_then(Value::as_str)
+            .unwrap_or("update")
+            == "update";
+        let order = super::auto_ontology_mcp::record_order(ir, idx, &keys, update);
+        for (row, &i) in rows.into_iter().flatten().zip(&order) {
             let Some(row) = row.as_object() else { continue };
             let seen = &mut f.ents[i];
+            seen.status |= row.contains_key("_status");
             for (k, val) in row {
                 let Some(text) = val.as_str() else {
                     seen.props.insert(k.clone());
@@ -406,6 +435,7 @@ fn read_aom(ir: &OntologyIR, v: &Value, f: &mut Facts) {
                 }
                 if let Some(obj) = entry.as_object() {
                     seen.props.extend(obj.keys().cloned());
+                    seen.status |= obj.contains_key("status");
                 }
                 if let Some(props) = entry.get("properties").and_then(Value::as_object) {
                     seen.props.extend(props.keys().cloned());
@@ -512,6 +542,7 @@ fn read_turtle(ir: &OntologyIR, text: &str, f: &mut Facts) {
                 "evidence" => {
                     seen.evidences.insert(o.clone());
                 }
+                "factStatus" => seen.status = true,
                 _ => {}
             }
             seen.props.insert(name.to_string());
@@ -886,6 +917,24 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         norm,
         &mut c,
     );
+    let mut fact_status = Kept::default();
+    for (has, seen) in ir
+        .entities
+        .iter()
+        .map(|e| e.status.is_some())
+        .zip(&facts.ents)
+        .chain(
+            ir.relations
+                .iter()
+                .map(|r| r.status.is_some())
+                .zip(&facts.rels),
+        )
+    {
+        if has {
+            fact_status.total += 1;
+            fact_status.kept += usize::from(seen.status);
+        }
+    }
     let mut inheritance = Kept::default();
     let links = ir
         .schema
@@ -931,6 +980,8 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         temporal_total = c.temporal.total,
         inheritance_kept = inheritance.kept,
         inheritance_total = inheritance.total,
+        status_kept = fact_status.kept,
+        status_total = fact_status.total,
         "loss report: facts counted"
     );
 
@@ -983,6 +1034,15 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         ),
     );
     check(
+        "fact_status",
+        fact_status,
+        format!(
+            "{fmt} format dropped the superseded / retracted status of {} of {} facts, so they read as current",
+            fact_status.missing(),
+            fact_status.total
+        ),
+    );
+    check(
         "inheritance",
         inheritance,
         format!(
@@ -1025,9 +1085,12 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
             )
         },
     );
-    // A temporal or inheritance loss is a loss whatever the format.
+    // A temporal, inheritance or status loss is a loss whatever the format.
     for l in &mut losses {
-        if l.feature == "temporal_intervals" || l.feature == "inheritance" {
+        if matches!(
+            l.feature.as_str(),
+            "temporal_intervals" | "inheritance" | "fact_status"
+        ) {
             l.severity = "loss".into();
         }
     }
@@ -1156,6 +1219,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
         provenance_evidence: c.evidence,
         temporal: c.temporal,
         inheritance,
+        fact_status,
         preserved_features: preserved,
         losses,
     }

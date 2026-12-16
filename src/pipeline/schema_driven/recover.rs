@@ -593,6 +593,8 @@ pub fn recover_relations(
                     accepted_by: "schema_driven_recovery".into(),
                     ..Default::default()
                 }),
+                status: None,
+                retracted_reason: None,
             });
             added += 1;
         }
@@ -683,6 +685,8 @@ pub fn recover_relations(
                             accepted_by: "schema_candidate_recheck".into(),
                             ..Default::default()
                         }),
+                        status: None,
+                        retracted_reason: None,
                     });
                     added += 1;
                 }

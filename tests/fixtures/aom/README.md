@@ -1,8 +1,9 @@
 # auto-ontology-mcp contract fixtures
 
 Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at main
-(commit `4c8348a07abcb28d97223240eaa3b31ce78be142`). `tests/aom_contract.rs` checks the
-`auto_ontology_mcp` output against them.
+(commit `3db7a228f61dc38184f47e58b2e24c4c324595a1`, AOM-225: facts keep their history as
+`superseded` / `retracted`). `tests/aom_contract.rs` checks the `auto_ontology_mcp` output
+against them.
 
 - `tool_schemas.json`: the JSON Schema of the arguments of `define_entity`, `add_records`,
   `save_concept`, `save_passages`, `save_glossary` and `ingest_ontology_anything`, as the
@@ -30,8 +31,10 @@ Both have the datasource URL replaced with a placeholder.
   `constraints`, `iri`, `same_as`) plus four it cannot read. `tests/schema_rules.rs` checks
   both against the `property_graph` output and its warnings.
 
-To refresh, run in the auto-ontology-mcp checkout (with `AUTO_ONTOLOGY_HOME` pointing at
-a scratch folder) and copy the results here with the new commit hash:
+To refresh, clone auto-ontology-mcp into a scratch folder outside this repository, check
+out the commit, save the script below as `dump.py` in another scratch folder, run
+`AUTO_ONTOLOGY_HOME=<scratch home> uv run python <path>/dump.py > tool_schemas.json` in the
+checkout, and copy the result here with the new commit hash:
 
 ```python
 import asyncio, json

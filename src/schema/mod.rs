@@ -579,8 +579,18 @@ pub struct EntityTypeDef {
     pub properties: BTreeMap<String, PropertyDef>,
     #[serde(default)]
     pub keys: Vec<String>,
+    /// Other names of the type: exact synonyms (`oboInOwl:hasExactSynonym`) in an OBO
+    /// ontology. Related, broad and narrow synonyms are in `related_synonyms`.
     #[serde(default)]
     pub synonyms: Vec<String>,
+    /// Terms related to the type that are not its names (`oboInOwl:hasRelatedSynonym`,
+    /// broad and narrow synonyms). Never used to name or match the type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_synonyms: Vec<String>,
+    /// The label text the type's name was made from when its IRI is a numbered id
+    /// (`T cell` for `CL_0000084`, named `TCell`); written back as `skos:prefLabel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// IRI of this class in a public vocabulary (`https://schema.org/Organization`); used
     /// for the type in JSON-LD output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -618,6 +628,10 @@ struct EntityTypeDefIn {
     #[serde(default)]
     synonyms: Vec<String>,
     #[serde(default)]
+    related_synonyms: Vec<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     iri: Option<String>,
     #[serde(default)]
     iri_source: Option<IriSource>,
@@ -640,6 +654,8 @@ impl From<EntityTypeDefIn> for EntityTypeDef {
             properties: d.properties,
             keys: d.keys,
             synonyms: d.synonyms,
+            related_synonyms: d.related_synonyms,
+            label: d.label,
             iri: d.iri,
             iri_source: d.iri_source,
             same_as: d.same_as,
@@ -688,6 +704,10 @@ pub struct RelationTypeDef {
     pub properties: BTreeMap<String, PropertyDef>,
     #[serde(default)]
     pub cardinality: Option<String>,
+    /// The label text the relation's name was made from when its IRI is a numbered id
+    /// (`part of` for `BFO_0000050`, named `PART_OF`); written back as `skos:prefLabel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// IRI of this property in a public vocabulary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iri: Option<String>,
@@ -1667,6 +1687,8 @@ const ENTITY_KEYS: &[&str] = &[
     "properties",
     "keys",
     "synonyms",
+    "related_synonyms",
+    "label",
     "iri",
     "iri_source",
     "same_as",
@@ -1681,6 +1703,7 @@ const RELATION_KEYS: &[&str] = &[
     "target",
     "properties",
     "cardinality",
+    "label",
     "iri",
     "iri_source",
     "same_as",

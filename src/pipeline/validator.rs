@@ -592,7 +592,7 @@ pub(crate) fn find_unique_conflicts(
         let (ty, _) = c.split_target();
         let Some(p) = c.property() else { continue };
         let mut seen: HashMap<String, (&str, Option<String>)> = HashMap::new();
-        for (k, id, props) in items_of(schema, ty, entities, relations) {
+        for (k, id, props) in current_items_of(schema, ty, entities, relations) {
             let Some(v) = props.get(p).filter(|v| !v.is_null()) else {
                 continue;
             };
@@ -692,7 +692,8 @@ fn check_cardinality(
     // (relation type, source) -> relations; (relation type, target) -> relations
     let mut by_source: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
     let mut by_target: HashMap<(&str, &str), Vec<&Relation>> = HashMap::new();
-    for rel in relations {
+    // A superseded or retracted relation no longer takes a slot.
+    for rel in relations.iter().filter(|r| r.status.is_none()) {
         for anc in schema.relation_ancestors(&rel.relation_type) {
             let card = *cards
                 .entry(anc)
@@ -751,6 +752,32 @@ fn check_cardinality(
 }
 
 /// Items an entity/relation constraint applies to: `(kind, id, properties)`.
+/// [`items_of`] without superseded or retracted facts: an older value shares its key
+/// with the current one by design, so uniqueness and cardinality count current facts.
+fn current_items_of<'a>(
+    schema: &OntologySchema,
+    ty: &str,
+    entities: &'a [Entity],
+    relations: &'a [Relation],
+) -> Vec<(&'static str, &'a str, &'a BTreeMap<String, Value>)> {
+    let retired: HashSet<&str> = entities
+        .iter()
+        .filter(|e| e.status.is_some())
+        .map(|e| e.id.as_str())
+        .chain(
+            relations
+                .iter()
+                .filter(|r| r.status.is_some())
+                .map(|r| r.id.as_str()),
+        )
+        .collect();
+    let mut v = items_of(schema, ty, entities, relations);
+    if !retired.is_empty() {
+        v.retain(|(_, id, _)| !retired.contains(id));
+    }
+    v
+}
+
 fn items_of<'a>(
     schema: &OntologySchema,
     ty: &str,
@@ -788,7 +815,7 @@ fn check_constraint(
             // `UNIQUE (a, b)`: the values together; a row missing one of them is not compared.
             let props = c.properties();
             let mut seen: HashMap<Vec<String>, &str> = HashMap::new();
-            for (k, id, item) in items_of(schema, ty, entities, relations) {
+            for (k, id, item) in current_items_of(schema, ty, entities, relations) {
                 let Some(key) = props
                     .iter()
                     .map(|p| item.get(*p).filter(|v| !v.is_null()).map(unique_key))
@@ -815,7 +842,7 @@ fn check_constraint(
         ConstraintKind::Unique => {
             let Some(p) = prop else { return };
             let mut seen: HashMap<String, &str> = HashMap::new();
-            for (k, id, props) in items_of(schema, ty, entities, relations) {
+            for (k, id, props) in current_items_of(schema, ty, entities, relations) {
                 let Some(v) = props.get(p).filter(|v| !v.is_null()) else {
                     continue;
                 };

@@ -709,7 +709,7 @@
     "additionalProperties": false,
     "properties": {
       "payload": {
-        "description": "JSON string produced by `ontology-anything extract -f auto_ontology_mcp`.",
+        "description": "JSON printed by 'ontology-anything -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.",
         "type": "string"
       }
     },

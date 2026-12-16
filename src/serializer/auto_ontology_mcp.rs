@@ -4,6 +4,11 @@
 //! `tests/aom_contract.rs` validates them against the tool schemas copied from
 //! auto-ontology-mcp (`tests/fixtures/aom/`); bump [`CONTRACT_VERSION`] when the
 //! shape changes.
+//!
+//! Since 1.4 a superseded or retracted fact carries its status: records `_status` and
+//! `_retracted_reason`, `save_concept` relations `status` and `retracted_reason`. The
+//! store matches records by key whatever their status, so an old version is sent before
+//! the current record of its key, which then updates the row (see `fold_versions`).
 
 use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde_json::{json, Map, Value};
@@ -11,13 +16,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::ir::OntologyIR;
+use crate::ir::{FactStatus, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
 
 /// The consumer this output is written for, stated in `meta.contract`.
 pub const CONTRACT: &str = "auto-ontology-mcp";
 /// Version of the tool-argument contract, stated in `meta.contract_version`.
-pub const CONTRACT_VERSION: &str = "1.3";
+pub const CONTRACT_VERSION: &str = "1.4";
 
 /// One line a downstream store can keep with a record: where the fact comes from and
 /// what accepted it.
@@ -726,6 +731,195 @@ impl Default for AomSerializeOptions {
     }
 }
 
+/// A record's key as the store matches it (`lower(trim(...))` on text), or `None` when a
+/// key column is missing (the store then inserts a new row).
+fn record_key(row: &Map<String, Value>, keys: &[String]) -> Option<Vec<String>> {
+    if keys.is_empty() {
+        return None;
+    }
+    keys.iter()
+        .map(|k| match row.get(k) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.trim().to_lowercase()),
+            Some(v) => Some(v.to_string()),
+        })
+        .collect()
+}
+
+/// The non-key, non-metadata values of a row, as `amount=1000; paid_on=2026-11-02`.
+fn row_values(row: &Map<String, Value>, keys: &[String]) -> String {
+    row.iter()
+        .filter(|(k, _)| !k.starts_with('_') && !keys.contains(k))
+        .map(|(k, v)| match v {
+            Value::String(s) => format!("{k}={s}"),
+            other => format!("{k}={other}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One record and the status of the fact it was written from.
+type VersionedRow = (Map<String, Value>, Option<FactStatus>);
+
+/// Where one record goes in its `add_records` batch ([`version_order`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// A current record, or a retired one with a key of its own.
+    Own,
+    /// A retired version sent before the current record of its key.
+    Folded,
+    /// A retired version left out (named in the current record's `_note`).
+    Omitted,
+}
+
+/// The order of one type's records, as indices into `statuses` / `keys` with their
+/// [`Slot`]: retired versions first, then current records, in source order.
+/// auto-ontology-mcp's `add_records` matches a row by its keys whatever its `_status`, so
+/// a superseded or retracted version that shares its key with a current record cannot be
+/// a second row: it is sent first and the current record updates that row, which moves the
+/// old values into the store's `_value_history`. With `on_conflict` other than `update`
+/// the current record would be skipped or refused, so such a version is left out.
+fn version_order(
+    statuses: &[Option<FactStatus>],
+    keys: &[Option<Vec<String>>],
+    update: bool,
+) -> Vec<(usize, Slot)> {
+    let current: BTreeSet<&Vec<String>> = statuses
+        .iter()
+        .zip(keys)
+        .filter(|(st, _)| st.is_none())
+        .filter_map(|(_, k)| k.as_ref())
+        .collect();
+    let mut out: Vec<(usize, Slot)> = Vec::with_capacity(statuses.len());
+    for (i, st) in statuses.iter().enumerate() {
+        if st.is_some() {
+            let shared = keys[i].as_ref().is_some_and(|k| current.contains(k));
+            out.push((
+                i,
+                match (shared, update) {
+                    (false, _) => Slot::Own,
+                    (true, true) => Slot::Folded,
+                    (true, false) => Slot::Omitted,
+                },
+            ));
+        }
+    }
+    out.extend(
+        statuses
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| st.is_none())
+            .map(|(i, _)| (i, Slot::Own)),
+    );
+    out
+}
+
+/// The IR entity indices of `of_type` in the order their records appear in the
+/// `add_records` batch (left-out versions are not in it), for the loss report.
+pub(crate) fn record_order(
+    ir: &OntologyIR,
+    of_type: &[usize],
+    keys: &[String],
+    update: bool,
+) -> Vec<usize> {
+    let statuses: Vec<Option<FactStatus>> =
+        of_type.iter().map(|&i| ir.entities[i].status).collect();
+    if statuses.iter().all(Option::is_none) {
+        return of_type.to_vec();
+    }
+    let rec_keys: Vec<Option<Vec<String>>> = of_type
+        .iter()
+        .map(|&i| {
+            let row: Map<String, Value> = ir.entities[i]
+                .properties
+                .iter()
+                .map(|(k, v)| (column_name(k), canonical_key_value(v)))
+                .collect();
+            record_key(&row, keys)
+        })
+        .collect();
+    version_order(&statuses, &rec_keys, update)
+        .into_iter()
+        .filter(|(_, slot)| *slot != Slot::Omitted)
+        .map(|(i, _)| of_type[i])
+        .collect()
+}
+
+/// One type's `add_records` rows in [`version_order`]. A current record whose key a
+/// folded version shares says `_status: "unverified"` (the row held the old status), sets
+/// to `null` the columns only the old version had, drops nothing of its own validity, and
+/// names the old values in `_note`; the folded version leaves its `_valid_from` /
+/// `_valid_until` to the current record.
+fn fold_versions(
+    entity: &str,
+    rows: Vec<VersionedRow>,
+    keys: &[String],
+    on_conflict: crate::schema::AomOnConflict,
+    folded: &mut usize,
+    omitted: &mut Vec<String>,
+) -> Vec<Value> {
+    if rows.iter().all(|(_, st)| st.is_none()) {
+        return rows.into_iter().map(|(r, _)| Value::Object(r)).collect();
+    }
+    let update = on_conflict == crate::schema::AomOnConflict::Update;
+    let statuses: Vec<Option<FactStatus>> = rows.iter().map(|(_, st)| *st).collect();
+    let rec_keys: Vec<Option<Vec<String>>> =
+        rows.iter().map(|(r, _)| record_key(r, keys)).collect();
+    let order = version_order(&statuses, &rec_keys, update);
+    let mut rows: Vec<Option<Map<String, Value>>> =
+        rows.into_iter().map(|(r, _)| Some(r)).collect();
+    // key -> (columns the old versions set, "earlier value" notes)
+    let mut history: BTreeMap<Vec<String>, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+    for (i, slot) in order {
+        let mut row = rows[i].take().unwrap_or_default();
+        if let (Some(st), Some(key), Slot::Folded | Slot::Omitted) =
+            (statuses[i], &rec_keys[i], slot)
+        {
+            let mut note = format!(
+                "earlier value ({}): {}",
+                st.as_str(),
+                row_values(&row, keys)
+            );
+            if let Some(r) = row
+                .remove("_retracted_reason")
+                .and_then(|r| r.as_str().map(str::to_string))
+            {
+                note.push_str(&format!(" (reason: {r})"));
+            }
+            let h = history.entry(key.clone()).or_default();
+            h.1.push(note.clone());
+            if slot == Slot::Omitted {
+                omitted.push(format!("{entity} {note}"));
+                continue;
+            }
+            // The current record writes the row's validity itself.
+            row.remove("_valid_from");
+            row.remove("_valid_until");
+            h.0.extend(row.keys().filter(|k| !k.starts_with('_')).cloned());
+            *folded += 1;
+        } else if statuses[i].is_none() {
+            if let Some((cols, notes)) = rec_keys[i].as_ref().and_then(|k| history.get(k)) {
+                if update {
+                    row.insert("_status".into(), json!("unverified"));
+                    for c in cols {
+                        row.entry(c.clone()).or_insert(Value::Null);
+                    }
+                }
+                let mut note = row
+                    .get("_note")
+                    .and_then(Value::as_str)
+                    .map(|n| format!("{n}; "))
+                    .unwrap_or_default();
+                note.push_str(&notes.join("; "));
+                row.insert("_note".into(), json!(note));
+            }
+        }
+        out.push(Value::Object(row));
+    }
+    out
+}
+
 pub fn serialize(ir: &OntologyIR) -> Value {
     serialize_with_options(ir, AomSerializeOptions::default())
 }
@@ -958,7 +1152,7 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
     }
 
     // 2. Records grouped by entity type -> `add_records` arguments
-    let mut rows_by_entity: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut rows_by_entity: BTreeMap<String, Vec<VersionedRow>> = BTreeMap::new();
     let mut entity_name_by_id: HashMap<&str, String> = HashMap::new();
     let mut omitted_temporal: Vec<String> = Vec::new();
 
@@ -1013,15 +1207,41 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 }
             }
         }
+        if let Some(st) = ent.status {
+            row.insert("_status".to_string(), json!(st.as_str()));
+            if st == FactStatus::Retracted {
+                if let Some(r) = ent
+                    .retracted_reason
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+                {
+                    row.insert("_retracted_reason".to_string(), json!(r));
+                }
+            }
+        }
         rows_by_entity
             .entry(ent.entity_type.clone())
             .or_default()
-            .push(Value::Object(row));
+            .push((row, ent.status));
     }
 
+    let mut folded = 0usize;
+    let mut omitted_versions: Vec<String> = Vec::new();
     let records: Vec<Value> = rows_by_entity
         .into_iter()
         .map(|(entity_name, rows)| {
+            let keys = keys_by_type
+                .get(entity_name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let rows = fold_versions(
+                &entity_name,
+                rows,
+                keys,
+                opts.on_conflict,
+                &mut folded,
+                &mut omitted_versions,
+            );
             json!({
                 "entity": entity_name,
                 "on_conflict": opts.on_conflict.as_str(),
@@ -1032,6 +1252,11 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         .collect();
 
     // 3. Concepts with snake_case relation verbs -> `save_concept` arguments
+    let status_by_id: HashMap<&str, Option<FactStatus>> = ir
+        .entities
+        .iter()
+        .map(|e| (e.id.as_str(), e.status))
+        .collect();
     let mut rels_by_source: HashMap<&str, Vec<Value>> = HashMap::new();
     for rel in &ir.relations {
         if rel.relation_type.trim().is_empty() {
@@ -1089,12 +1314,34 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 if !rel.properties.is_empty() {
                     r["properties"] = json!(rel.properties);
                 }
+                // A relation of a superseded or retracted entity version is no current
+                // fact either.
+                let status = rel
+                    .status
+                    .or_else(|| status_by_id.get(rel.source_id.as_str()).copied().flatten());
+                if let Some(st) = status {
+                    r["status"] = json!(st.as_str());
+                    if st == FactStatus::Retracted {
+                        if let Some(reason) = rel
+                            .retracted_reason
+                            .as_deref()
+                            .filter(|x| !x.trim().is_empty())
+                        {
+                            r["retracted_reason"] = json!(reason);
+                        }
+                    }
+                }
                 r
             });
     }
 
     let mut concepts: Vec<Value> = type_concepts(ir);
-    concepts.extend(ir.entities.iter().filter_map(|ent| {
+    // Versions of one name share a Term: older versions first, so the current one's
+    // description, body and relations are written last.
+    let mut by_version: Vec<&crate::ir::Entity> = ir.entities.iter().collect();
+    by_version.sort_by_key(|e| e.status.is_none());
+    let first_concept = concepts.len();
+    concepts.extend(by_version.into_iter().filter_map(|ent| {
             let name = ent
                 .display_name()
                 .filter(|n| !n.trim().is_empty())
@@ -1140,6 +1387,24 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 "relations": relations
             }))
         }));
+    // A relation the store already holds as superseded or retracted (from an older
+    // version of the same Term) is current again only when said so.
+    let mut retired_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for c in &mut concepts[first_concept..] {
+        let name = c["name"].as_str().unwrap_or_default().to_string();
+        for r in c["relations"].as_array_mut().into_iter().flatten() {
+            let triple = (
+                name.clone(),
+                r["relation"].as_str().unwrap_or_default().to_string(),
+                r["target"].as_str().unwrap_or_default().to_string(),
+            );
+            if r.get("status").is_some() {
+                retired_triples.insert(triple);
+            } else if retired_triples.contains(&triple) {
+                r["status"] = json!("unverified");
+            }
+        }
+    }
 
     // 4. Passages -> `save_passages` items (kind is quote, summary or note)
     let passages: Vec<Value> = ir
@@ -1251,6 +1516,14 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 omitted_temporal.join("; ")
             ));
         }
+        if !omitted_versions.is_empty() {
+            extra_warnings.push(format!(
+                "auto_ontology_mcp: on_conflict={} keeps no second row of one key, so {} superseded or retracted version(s) travel in the current record's _note: {}",
+                opts.on_conflict.as_str(),
+                omitted_versions.len(),
+                omitted_versions.join("; ")
+            ));
+        }
         if omitted_glossary > 0 {
             extra_warnings.push(format!(
                 "auto_ontology_mcp: omitted {omitted_glossary} blank glossary entry(ies)"
@@ -1269,6 +1542,7 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         concepts = concepts.len(),
         passages = passages.len(),
         held = held.len(),
+        folded_versions = folded,
         contract_version = CONTRACT_VERSION,
         "auto_ontology_mcp serialized"
     );
@@ -1334,4 +1608,78 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         "glossary": glossary,
         "held": held
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::AomOnConflict;
+
+    fn row(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn versions() -> Vec<VersionedRow> {
+        vec![
+            (row(json!({"name": "Rent", "amount": 1200})), None),
+            (
+                row(json!({"name": "rent ", "amount": 1000, "memo": "typo",
+                    "_valid_from": "2026-11-01"})),
+                Some(FactStatus::Superseded),
+            ),
+            (
+                row(json!({"name": "Taxi", "amount": 50, "_status": "retracted"})),
+                Some(FactStatus::Retracted),
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_old_version_goes_before_the_current_record_of_its_key() {
+        let (mut folded, mut omitted) = (0, Vec::new());
+        let keys = vec!["name".to_string()];
+        let out = fold_versions(
+            "Expense",
+            versions(),
+            &keys,
+            AomOnConflict::Update,
+            &mut folded,
+            &mut omitted,
+        );
+        let names: Vec<&str> = out.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["rent ", "Taxi", "Rent"]);
+        assert_eq!((folded, omitted.len()), (1, 0));
+        // The old version leaves its validity to the current record.
+        assert!(out[0].get("_valid_from").is_none());
+        let current = &out[2];
+        assert_eq!(current["_status"], "unverified");
+        assert_eq!(
+            current["memo"],
+            Value::Null,
+            "a column only the old version had is cleared"
+        );
+        assert!(current["_note"].as_str().unwrap().contains("amount=1000"));
+        // A withdrawn fact without a current version is its own row.
+        assert_eq!(out[1]["_status"], "retracted");
+    }
+
+    #[test]
+    fn without_update_the_old_version_is_named_not_sent() {
+        let (mut folded, mut omitted) = (0, Vec::new());
+        let keys = vec!["name".to_string()];
+        let out = fold_versions(
+            "Expense",
+            versions(),
+            &keys,
+            AomOnConflict::Skip,
+            &mut folded,
+            &mut omitted,
+        );
+        let names: Vec<&str> = out.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Taxi", "Rent"]);
+        assert_eq!((folded, omitted.len()), (0, 1));
+        assert!(out[1].get("_status").is_none());
+        assert!(out[1].get("memo").is_none());
+        assert!(out[1]["_note"].as_str().unwrap().contains("superseded"));
+    }
 }

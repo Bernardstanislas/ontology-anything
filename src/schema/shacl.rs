@@ -501,6 +501,7 @@ fn read_block(
                 disjoint_with: Vec::new(),
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             });
             rel = Some(rts.len() - 1);
         }

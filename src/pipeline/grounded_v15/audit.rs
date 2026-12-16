@@ -641,6 +641,8 @@ pub fn apply_audit(
         prov.evidence = raw_sents.get(c.sent).cloned();
         ir.relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             relation_type: c.rel_type.clone(),
             source_id: src_id,

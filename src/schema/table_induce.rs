@@ -733,6 +733,8 @@ impl Facts {
         if self.seen.insert(id.clone()) {
             self.relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id,
                 relation_type: ty.to_string(),
                 source_id: s.to_string(),
@@ -841,6 +843,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             let doc = src.doc_at(&idx, name_cell.char_start, line, name_col);
             let row_id = facts.add_entity(Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: stable_entity_id(&plan.row_type, &name),
                 entity_type: plan.row_type.clone(),
                 properties,
@@ -871,6 +875,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 props.insert("name".to_string(), Value::String(value.to_string()));
                 let dim_id = facts.add_entity(Entity {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id: stable_entity_id(ty, value),
                     entity_type: ty.clone(),
                     properties: props,
@@ -966,6 +972,8 @@ fn entity_def(name: &str, description: String) -> EntityTypeDef {
         subclass_of: None,
         disjoint_with: Vec::new(),
         implied_name: false,
+        related_synonyms: Vec::new(),
+        label: None,
     }
 }
 
@@ -990,6 +998,7 @@ fn relation_def(
         disjoint_with: Vec::new(),
         key_columns: Vec::new(),
         key_name: None,
+        label: None,
     }
 }
 

@@ -741,6 +741,7 @@ pub fn schema_from_graphql_with_warnings(
                     disjoint_with: Vec::new(),
                     key_columns: Vec::new(),
                     key_name: None,
+                    label: None,
                 });
                 if field.ty.is_non_null {
                     constraints.push(SchemaConstraint {
@@ -803,6 +804,8 @@ pub fn schema_from_graphql_with_warnings(
             subclass_of,
             disjoint_with: Vec::new(),
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         });
     }
 
@@ -827,6 +830,8 @@ pub fn schema_from_graphql_with_warnings(
                 subclass_of: None,
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             });
         }
         for member in &u.members {

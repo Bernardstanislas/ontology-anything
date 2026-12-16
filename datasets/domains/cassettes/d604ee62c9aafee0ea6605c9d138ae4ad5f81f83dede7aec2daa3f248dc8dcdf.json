@@ -1,0 +1,67 @@
+{
+  "key": "d604ee62c9aafee0ea6605c9d138ae4ad5f81f83dede7aec2daa3f248dc8dcdf",
+  "model_requested": "typesafe/jev-1.14",
+  "model_used": "typesafe/jev-1.14-20261014",
+  "prompt_hash": "8ab1c6a0fdbc6bbdbab7226b69ef49f01e0a1086ad5e010b63f85327560755f7",
+  "content": "",
+  "structured_answers": {
+    "q0": {
+      "type": "noul",
+      "noul": 0.96
+    },
+    "q1": {
+      "type": "noul",
+      "noul": 0.96
+    },
+    "q10": {
+      "type": "noul",
+      "noul": 0.97
+    },
+    "q11": {
+      "type": "noul",
+      "noul": 0.97
+    },
+    "q12": {
+      "type": "noul",
+      "noul": 0.96
+    },
+    "q2": {
+      "type": "noul",
+      "noul": 0.97
+    },
+    "q3": {
+      "type": "noul",
+      "noul": 0.96
+    },
+    "q4": {
+      "type": "noul",
+      "noul": 0.98
+    },
+    "q5": {
+      "type": "noul",
+      "noul": 0.98
+    },
+    "q6": {
+      "type": "noul",
+      "noul": 0.97
+    },
+    "q7": {
+      "type": "noul",
+      "noul": 0.97
+    },
+    "q8": {
+      "type": "noul",
+      "noul": 0.94
+    },
+    "q9": {
+      "type": "noul",
+      "noul": 0.94
+    }
+  },
+  "prompt_tokens": 1098,
+  "cached_tokens": 0,
+  "completion_tokens": 228,
+  "latency_ms": 227,
+  "reported_cost_usd": 0.000046116,
+  "recorded_at": "2026-12-16T14:21:27.815786+00:00"
+}

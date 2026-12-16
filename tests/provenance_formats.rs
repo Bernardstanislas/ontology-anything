@@ -51,6 +51,8 @@ fn merged_ir() -> OntologyIR {
         provenance: prov,
         confidence: Some(0.9),
         lineage: None,
+        status: None,
+        retracted_reason: None,
     };
     let mut chat = Provenance::empty(Modality::Text);
     chat.doc.timestamp = Some(WHEN.into());
@@ -95,6 +97,8 @@ fn merged_ir() -> OntologyIR {
             provenance: vec![chat],
             confidence: Some(0.8),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }],
         proposed_extensions: Default::default(),
         held: Vec::new(),

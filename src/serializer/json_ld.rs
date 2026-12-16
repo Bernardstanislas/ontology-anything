@@ -98,6 +98,8 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         ("owl", "http://www.w3.org/2002/07/owl#"),
         ("xsd", "http://www.w3.org/2001/XMLSchema#"),
         ("sh", "http://www.w3.org/ns/shacl#"),
+        ("skos", crate::schema::turtle::SKOS),
+        ("oboInOwl", crate::schema::turtle::OBO_IN_OWL),
     ] {
         context.insert(p.into(), json!(iri));
     }
@@ -211,6 +213,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         if let Some(l) = &ent.lineage {
             node.insert("lineage".into(), json!(l));
         }
+        status_keys(&mut node, ent.status, ent.retracted_reason.as_deref());
         if let Some(rels) = outgoing.get(ent.id.as_str()) {
             let mut by_verb: HashMap<String, Vec<Value>> = HashMap::new();
             for rel in rels {
@@ -251,6 +254,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         if let Some(l) = &rel.lineage {
             st.insert("lineage".into(), json!(l));
         }
+        status_keys(&mut st, rel.status, rel.retracted_reason.as_deref());
         graph.push(Value::Object(st));
     }
 
@@ -260,6 +264,13 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         c.insert("@id".into(), json!(own_class(&et.name)));
         c.insert("@type".into(), json!(["rdfs:Class", "owl:Class"]));
         c.insert("rdfs:label".into(), json!(et.name));
+        name_keys(
+            &mut c,
+            &et.name,
+            et.label.as_deref(),
+            &et.synonyms,
+            &et.related_synonyms,
+        );
         if let Some(d) = &et.description {
             c.insert("rdfs:comment".into(), json!(d));
         }
@@ -398,6 +409,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         }
         p.insert("@type".into(), Value::Array(types));
         p.insert("rdfs:label".into(), json!(rt.name));
+        name_keys(&mut p, &rt.name, rt.label.as_deref(), &[], &[]);
         if !rt.disjoint_with.is_empty() {
             let disjoints: Vec<Value> = rt
                 .disjoint_with
@@ -489,6 +501,42 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         root["held"] = json!(ir.held);
     }
     root
+}
+
+/// `fact_status` (`superseded` / `retracted`) and `retracted_reason` of a fact the source
+/// corrected or withdrew.
+fn status_keys(
+    node: &mut Map<String, Value>,
+    status: Option<crate::ir::FactStatus>,
+    reason: Option<&str>,
+) {
+    if let Some(st) = status {
+        node.insert("fact_status".into(), json!(st.as_str()));
+        if let Some(r) = reason {
+            node.insert("retracted_reason".into(), json!(r));
+        }
+    }
+}
+
+/// What else a type goes by, as in Turtle: `skos:prefLabel` for the label text its name
+/// was made from, `oboInOwl:hasExactSynonym` for its other names and
+/// `oboInOwl:hasRelatedSynonym` for related terms (never a name predicate).
+fn name_keys(
+    node: &mut Map<String, Value>,
+    name: &str,
+    label: Option<&str>,
+    exact: &[String],
+    related: &[String],
+) {
+    if let Some(l) = label.filter(|l| *l != name) {
+        node.insert("skos:prefLabel".into(), json!(l));
+    }
+    if !exact.is_empty() {
+        node.insert("oboInOwl:hasExactSynonym".into(), json!(exact));
+    }
+    if !related.is_empty() {
+        node.insert("oboInOwl:hasRelatedSynonym".into(), json!(related));
+    }
 }
 
 /// A range bound or `sh:in` value as a JSON-LD literal of the property's XSD type.

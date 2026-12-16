@@ -2524,6 +2524,8 @@ fn resolve(
                     index.insert((tid, s, d), relations.len());
                     relations.push(Relation {
                         lineage: Default::default(),
+                        status: None,
+                        retracted_reason: None,
                         id: format!("rel_{}", relations.len() + 1),
                         relation_type: r.ty.clone(),
                         source_id: ent_id(s),
@@ -2596,6 +2598,8 @@ fn resolve(
         }
         entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: ent_id(ci),
             entity_type: st.ents[members[0]].ty.clone(),
             properties: props,

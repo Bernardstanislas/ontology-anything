@@ -539,6 +539,8 @@ pub async fn apply(
                     provenance: h.provenance.clone().into_iter().collect(),
                     confidence: h.confidence,
                     lineage: Some(accepted_lineage.clone()),
+                    status: None,
+                    retracted_reason: None,
                 });
                 promoted += 1;
             }
@@ -579,6 +581,8 @@ pub async fn apply(
                 provenance: h.provenance.clone().into_iter().collect(),
                 confidence: h.confidence,
                 lineage: Some(accepted_lineage.clone()),
+                status: None,
+                retracted_reason: None,
             });
             promoted += 1;
         }
@@ -630,6 +634,8 @@ mod tests {
             provenance: vec![p],
             confidence: Some(0.9),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }
     }
 

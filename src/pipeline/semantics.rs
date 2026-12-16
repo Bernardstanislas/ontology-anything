@@ -858,6 +858,8 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
             provenance: vec![prov.clone()],
             confidence: Some(st.confidence),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         });
         if let Some(ref obj) = st.object {
             let oid = format!("sem_e_{i}_o");
@@ -871,6 +873,8 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                 provenance: vec![prov.clone()],
                 confidence: Some(st.confidence),
                 lineage: None,
+                status: None,
+                retracted_reason: None,
             });
             let mut r_props = BTreeMap::new();
             r_props.insert("polarity".into(), json!(st.polarity));
@@ -899,6 +903,8 @@ pub fn extract_domain_semantics(domain: DomainKind, input: &str) -> SemanticExtr
                 provenance: vec![prov],
                 confidence: Some(st.confidence),
                 lineage: None,
+                status: None,
+                retracted_reason: None,
             });
         }
     }

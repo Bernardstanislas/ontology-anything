@@ -924,6 +924,8 @@ pub fn build_fused_relations(
         prov.evidence = raw_sents.get(sidx).cloned();
         out.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: format!("rel_v16dv_{next_id}"),
             relation_type: rt.clone(),
             source_id: src.id.clone(),

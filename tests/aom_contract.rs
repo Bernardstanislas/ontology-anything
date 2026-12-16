@@ -1005,6 +1005,8 @@ relation_types:
         entities: vec![
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "person_1".into(),
                 entity_type: "Person".into(),
                 properties: person_props,
@@ -1014,6 +1016,8 @@ relation_types:
             },
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "company_1".into(),
                 entity_type: "Company".into(),
                 properties: company_props,
@@ -1024,6 +1028,8 @@ relation_types:
         ],
         relations: vec![Relation {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: "rel_1".into(),
             relation_type: "CEO_OF".into(),
             source_id: "person_1".into(),
@@ -1215,6 +1221,8 @@ constraints:
         schema,
         entities: vec![Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: "person_1".into(),
             entity_type: "Person".into(),
             properties: person_props,
@@ -1375,6 +1383,8 @@ fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
         props.insert("valid_until".into(), vu);
         Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             entity_type: "Person".into(),
             properties: props,
@@ -1389,6 +1399,8 @@ fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
         props.insert("valid_until".into(), vu);
         Relation {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             relation_type: "WORKS_AT".into(),
             source_id: src.into(),
@@ -1416,6 +1428,8 @@ fn temporal_metadata_normalizes_valid_formats_on_records_and_relations() {
             ),
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "company_1".into(),
                 entity_type: "Company".into(),
                 properties: company_props,
@@ -1500,6 +1514,8 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
         props.insert("valid_until".into(), vu);
         Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             entity_type: "Person".into(),
             properties: props,
@@ -1514,6 +1530,8 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
         props.insert("valid_until".into(), vu);
         Relation {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             relation_type: "WORKS_AT".into(),
             source_id: src.into(),
@@ -1537,6 +1555,8 @@ fn temporal_metadata_omits_invalid_values_preserves_raw_and_warns() {
             make_person("p4", "BadCal", json!("2024-02-30"), json!(2020.5)),
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "company_1".into(),
                 entity_type: "Company".into(),
                 properties: company_props,
@@ -1759,6 +1779,8 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
         props.insert("valid_until".into(), vu);
         Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             entity_type: "Person".into(),
             properties: props,
@@ -1773,6 +1795,8 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
         props.insert("valid_until".into(), vu);
         Relation {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             relation_type: "WORKS_AT".into(),
             source_id: src.into(),
@@ -1805,6 +1829,8 @@ fn temporal_metadata_normalizes_fullwidth_digits_on_records_and_relations() {
             ),
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "company_1".into(),
                 entity_type: "Company".into(),
                 properties: company_props,
@@ -1921,6 +1947,8 @@ fn trilogy_audit_rules_pattern() {
             subclass_of: None,
             disjoint_with: vec![],
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         }],
         relation_types: vec![],
         constraints: vec![SchemaConstraint {
@@ -1939,6 +1967,8 @@ fn trilogy_audit_rules_pattern() {
         schema,
         entities: vec![Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: "customer_1".into(),
             entity_type: "Customer".into(),
             properties: ent_props,
@@ -2098,6 +2128,8 @@ fn empty_passages_and_blank_source_preserve_trilogy_parse_payload_invariants() {
         entities: vec![
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "   ".into(),
                 entity_type: "   ".into(),
                 properties: blank_props,
@@ -2107,6 +2139,8 @@ fn empty_passages_and_blank_source_preserve_trilogy_parse_payload_invariants() {
             },
             Entity {
                 lineage: None,
+                status: None,
+                retracted_reason: None,
                 id: "p1".into(),
                 entity_type: "Person".into(),
                 properties: valid_props,
@@ -2210,6 +2244,8 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
             subclass_of: None,
             disjoint_with: vec![],
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         }],
         relation_types: vec![],
         constraints,
@@ -2229,6 +2265,8 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
         schema,
         entities: vec![Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: "code_1".into(),
             entity_type: "CodeItem".into(),
             properties: ent_props,
@@ -2426,6 +2464,8 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
             subclass_of: Some("   ".to_string()),
             disjoint_with: vec!["".to_string(), "  ".to_string()],
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         }],
         relation_types: vec![RelationTypeDef {
             name: "EMPTY_TARGET".to_string(),
@@ -2441,6 +2481,7 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
             disjoint_with: Vec::new(),
             key_columns: Vec::new(),
             key_name: None,
+            label: None,
         }],
         constraints: vec![],
     };
@@ -2453,6 +2494,8 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
         schema,
         entities: vec![Entity {
             lineage: None,
+            status: None,
+            retracted_reason: None,
             id: "p1".into(),
             entity_type: "Person".into(),
             properties: p_props,
@@ -2470,6 +2513,8 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
                 provenance: vec![],
                 confidence: Some(1.0),
                 lineage: None,
+                status: None,
+                retracted_reason: None,
             },
             Relation {
                 id: "r2".into(),
@@ -2480,6 +2525,8 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
                 provenance: vec![],
                 confidence: Some(1.0),
                 lineage: None,
+                status: None,
+                retracted_reason: None,
             },
         ],
         proposed_extensions: ProposedExtensions::default(),
@@ -2570,6 +2617,8 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 subclass_of: None,
                 disjoint_with: vec![],
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 name: "Building".into(),
@@ -2583,6 +2632,8 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 subclass_of: None,
                 disjoint_with: vec![],
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![
@@ -2600,6 +2651,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 disjoint_with: Vec::new(),
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
             RelationTypeDef {
                 name: "locatedIn".into(),
@@ -2615,6 +2667,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 disjoint_with: Vec::new(),
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
         ],
         constraints: vec![],
@@ -2699,6 +2752,8 @@ fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
             subclass_of: None,
             disjoint_with: vec![],
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         }],
         relation_types: vec![],
         constraints: vec![],
@@ -2719,6 +2774,8 @@ fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
             models: vec!["mock".into()],
             source_blake3: "deadbeef".into(),
         }),
+        status: None,
+        retracted_reason: None,
     };
 
     // (a) Empty passages + empty title + no uri -> fallback title = input_modality ("text").
@@ -2823,6 +2880,8 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
             subclass_of: None,
             disjoint_with: vec![],
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         }],
         relation_types: vec![],
         constraints: vec![],
@@ -2840,6 +2899,8 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
             provenance: vec![Provenance::empty(Modality::Text)],
             confidence: Some(0.9),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }],
         relations: vec![],
         proposed_extensions: ProposedExtensions::default(),

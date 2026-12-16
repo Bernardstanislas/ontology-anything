@@ -227,6 +227,8 @@ mod tests {
             properties.insert("name".to_string(), serde_json::json!(name));
             crate::ir::Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: id.into(),
                 entity_type: ty.into(),
                 properties,

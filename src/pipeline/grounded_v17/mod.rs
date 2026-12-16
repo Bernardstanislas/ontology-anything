@@ -945,6 +945,8 @@ impl GroundedV17Strategy {
             prov.evidence = raw_sents.get(sidx).cloned();
             fused_relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_v17s_{next_rel}"),
                 relation_type: rt.clone(),
                 source_id: fused_entities[si].id.clone(),
@@ -1262,6 +1264,8 @@ impl GroundedV17Strategy {
             prov.evidence = raw_sents.get(sidx).cloned();
             fused_relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_v17e_{next_rel}"),
                 relation_type: rt.clone(),
                 source_id: fused_entities[si].id.clone(),
@@ -1930,6 +1934,8 @@ impl GroundedV17Strategy {
             prov.evidence = raw_sents.get(sidx).cloned();
             fused_relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_v17c_{next_rel}"),
                 relation_type: rt.clone(),
                 source_id: fused_entities[si].id.clone(),

@@ -241,6 +241,8 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -254,6 +256,8 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![RelationTypeDef {
@@ -270,6 +274,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
             cardinality: None,
             key_columns: Vec::new(),
             key_name: None,
+            label: None,
         }],
         constraints: vec![],
     };

@@ -279,6 +279,8 @@ pub fn prebuilt_from(g: &oa_convert::Graph) -> Prebuilt {
         }
         entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             entity_type: n.kind.clone(),
             properties,
@@ -294,6 +296,8 @@ pub fn prebuilt_from(g: &oa_convert::Graph) -> Prebuilt {
             let (s, t) = (ids.get(e.from.as_str())?, ids.get(e.to.as_str())?);
             Some(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: stable_relation_id(&e.kind, s, t),
                 relation_type: e.kind.clone(),
                 source_id: s.clone(),

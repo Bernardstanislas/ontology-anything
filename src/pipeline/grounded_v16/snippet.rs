@@ -439,6 +439,8 @@ pub fn apply_snippet_joint(
         prov.evidence = raw_sents.get(sidx).cloned();
         ir.relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             relation_type: c.rel_type.clone(),
             source_id: src.id.clone(),

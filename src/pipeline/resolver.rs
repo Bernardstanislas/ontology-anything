@@ -399,6 +399,8 @@ pub fn resolve_entities_and_relations(
 
         canonical_entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: canonical_id,
             entity_type,
             properties: merged_props,
@@ -441,6 +443,8 @@ pub fn resolve_entities_and_relations(
             rel_index.insert(key, new_idx);
             canonical_relations.push(Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_{}", new_idx + 1),
                 relation_type: rel_type,
                 source_id: src,

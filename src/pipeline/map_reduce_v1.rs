@@ -544,6 +544,8 @@ impl ExtractionStrategy for MapReduceV1Strategy {
                 prov.evidence = re.evidence;
                 all_entities.push(Entity {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id: format!("c{}_{}", chunk_id, re.id),
                     entity_type: re.entity_type,
                     properties: re.properties,
@@ -559,6 +561,8 @@ impl ExtractionStrategy for MapReduceV1Strategy {
                 let rid = rr.id.unwrap_or_else(|| format!("r{ri}"));
                 all_relations.push(Relation {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id: format!("c{}_{}", chunk_id, rid),
                     relation_type: rr.relation_type,
                     source_id: format!("c{}_{}", chunk_id, rr.source_id),

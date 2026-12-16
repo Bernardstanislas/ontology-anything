@@ -115,7 +115,7 @@ fn the_example_states_its_contract() {
     assert_eq!(ex["meta"]["contract"], CONTRACT);
     assert_eq!(ex["meta"]["contract_version"], CONTRACT_VERSION);
     assert_eq!(CONTRACT, "ontology-anything-property-graph");
-    assert_eq!(CONTRACT_VERSION, "1.2");
+    assert_eq!(CONTRACT_VERSION, "1.3");
     for key in ["meta", "schema", "entities", "relations"] {
         assert!(ex.get(key).is_some(), "example has no {key}");
     }
@@ -486,10 +486,12 @@ fn different_from_contract_copy_matches_meta_ontology_lean() {
         "property_graph",
     ]);
     let mut pinned = pinned("different_from.json");
-    // Values that change from run to run.
+    // Values that change from run to run, and the contract version, which later minor
+    // versions raise without changing this document's keys (the copy stays MOL's file).
     for doc in [&mut out, &mut pinned] {
         doc["meta"]["elapsed_ms"] = Value::from(0);
         doc["meta"]["cache_hit"] = Value::from(false);
+        doc["meta"]["contract_version"] = Value::from(CONTRACT_VERSION);
     }
     assert_eq!(
         out, pinned,
