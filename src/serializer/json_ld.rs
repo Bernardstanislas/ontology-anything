@@ -268,8 +268,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
             &mut c,
             &et.name,
             et.label.as_deref(),
-            &et.synonyms,
-            &et.related_synonyms,
+            &et.synonym_predicates(),
         );
         if let Some(d) = &et.description {
             c.insert("rdfs:comment".into(), json!(d));
@@ -409,7 +408,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         }
         p.insert("@type".into(), Value::Array(types));
         p.insert("rdfs:label".into(), json!(rt.name));
-        name_keys(&mut p, &rt.name, rt.label.as_deref(), &[], &[]);
+        name_keys(&mut p, &rt.name, rt.label.as_deref(), &[]);
         if !rt.disjoint_with.is_empty() {
             let disjoints: Vec<Value> = rt
                 .disjoint_with
@@ -519,23 +518,25 @@ fn status_keys(
 }
 
 /// What else a type goes by, as in Turtle: `skos:prefLabel` for the label text its name
-/// was made from, `oboInOwl:hasExactSynonym` for its other names and
-/// `oboInOwl:hasRelatedSynonym` for related terms (never a name predicate).
+/// was made from, then each oboInOwl synonym predicate of
+/// [`crate::schema::EntityTypeDef::synonym_predicates`]: `oboInOwl:hasExactSynonym` for its other names,
+/// `oboInOwl:hasRelatedSynonym` for related terms and `skos:altLabel` read in (weaker
+/// synonym evidence for Meta Ontology Lean, MOL-99; never a name predicate), and
+/// `oboInOwl:hasBroadSynonym` / `oboInOwl:hasNarrowSynonym` for broader and narrower terms,
+/// which Meta Ontology Lean does not read.
 fn name_keys(
     node: &mut Map<String, Value>,
     name: &str,
     label: Option<&str>,
-    exact: &[String],
-    related: &[String],
+    synonyms: &[(&str, &[String])],
 ) {
     if let Some(l) = label.filter(|l| *l != name) {
         node.insert("skos:prefLabel".into(), json!(l));
     }
-    if !exact.is_empty() {
-        node.insert("oboInOwl:hasExactSynonym".into(), json!(exact));
-    }
-    if !related.is_empty() {
-        node.insert("oboInOwl:hasRelatedSynonym".into(), json!(related));
+    for (p, v) in synonyms {
+        if !v.is_empty() {
+            node.insert(format!("oboInOwl:{p}"), json!(v));
+        }
     }
 }
 

@@ -10,9 +10,14 @@
 //! ([`is_numbered_iri`]) goes by its `rdfs:label`, else its `skos:prefLabel`, else its
 //! first exact synonym (`TCell`, `PART_OF`; a label taken already gets the id after it),
 //! with the label text kept in `label`. `IAO:0000115` is the description before
-//! `rdfs:comment`, `oboInOwl:hasExactSynonym` fills `synonyms`, and related, broad and
-//! narrow synonyms fill `related_synonyms`. Lookups go through a per-subject [`Index`],
-//! so reading grows with the triple count, not its square.
+//! `rdfs:comment`, and `oboInOwl:hasExactSynonym` fills `synonyms` (names, like the
+//! labels). `oboInOwl:hasRelatedSynonym` and `skos:altLabel` fill `related_synonyms`:
+//! never names here, but weaker synonym evidence in Meta Ontology Lean (MOL-99), so a
+//! value that repeats a name, label or exact synonym is dropped. `oboInOwl:hasBroadSynonym`
+//! and `oboInOwl:hasNarrowSynonym` are not equivalent terms (Meta Ontology Lean does not
+//! read them) and stay apart in `broad_synonyms` and `narrow_synonyms`. Any synonym is a
+//! literal or a node whose `rdfs:label` is the text. Lookups go through a per-subject
+//! [`Index`], so reading grows with the triple count, not its square.
 //!
 //! Rules kept in the schema: `owl:disjointWith` and `owl:AllDisjointClasses`
 //! (`disjoint_with`), `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to
@@ -891,9 +896,9 @@ pub(crate) fn schema_from_triples(
     let pref_label_of = |s: &str| pick_preferred_literal(&objects(s, &format!("{SKOS}prefLabel")));
     // A synonym is a literal, or a node (`[ a oio:Synonym ; rdfs:label "spleen" ]`) whose
     // label is the text.
-    let synonym_texts = |s: &str, preds: &[&str], out: &mut Vec<String>| {
+    let synonym_texts = |s: &str, preds: &[String], out: &mut Vec<String>| {
         for pred in preds {
-            for o in objects(s, &format!("{OBO_IN_OWL}{pred}")) {
+            for o in objects(s, pred) {
                 let text = match o {
                     Term::Literal { value, .. } => Some(value),
                     node => pick_preferred_literal(
@@ -912,17 +917,29 @@ pub(crate) fn schema_from_triples(
             }
         }
     };
+    let exact_preds = [format!("{OBO_IN_OWL}hasExactSynonym")];
+    let related_preds = [
+        format!("{OBO_IN_OWL}hasRelatedSynonym"),
+        format!("{SKOS}altLabel"),
+    ];
+    let broad_preds = [format!("{OBO_IN_OWL}hasBroadSynonym")];
+    let narrow_preds = [format!("{OBO_IN_OWL}hasNarrowSynonym")];
     // Exact synonyms are names of the term; related, broad and narrow ones are not.
     let synonyms_of = |s: &str| -> Vec<String> {
         let mut out = Vec::new();
-        synonym_texts(s, &OBO_EXACT_SYNONYMS, &mut out);
+        synonym_texts(s, &exact_preds, &mut out);
         out
     };
-    let related_synonyms_of = |s: &str| -> Vec<String> {
-        let exact = synonyms_of(s);
+    // The non-name synonyms of `s` read from `preds`, less any that repeats one of its
+    // names (`name`, its label, preferred label or an exact synonym).
+    let other_synonyms_of = |s: &str, name: &str, preds: &[String]| -> Vec<String> {
+        let mut names = synonyms_of(s);
+        names.extend(label_of(s));
+        names.extend(pref_label_of(s));
+        names.push(name.to_string());
         let mut out = Vec::new();
-        synonym_texts(s, &OBO_RELATED_SYNONYMS, &mut out);
-        out.retain(|r| !exact.contains(r));
+        synonym_texts(s, preds, &mut out);
+        out.retain(|r| !names.contains(r));
         out
     };
     // What names a term with a numbered IRI: its label, else its preferred label, else its
@@ -1015,6 +1032,9 @@ pub(crate) fn schema_from_triples(
                 },
             );
             let name = class_name(c);
+            let related_synonyms = other_synonyms_of(c, &name, &related_preds);
+            let broad_synonyms = other_synonyms_of(c, &name, &broad_preds);
+            let narrow_synonyms = other_synonyms_of(c, &name, &narrow_preds);
             EntityTypeDef {
                 label: label_text(c, &name),
                 name,
@@ -1022,7 +1042,9 @@ pub(crate) fn schema_from_triples(
                 properties,
                 keys: vec!["name".into()],
                 synonyms: synonyms_of(c),
-                related_synonyms: related_synonyms_of(c),
+                related_synonyms,
+                broad_synonyms,
+                narrow_synonyms,
                 iri: Some(c.clone()),
                 iri_source: None,
                 same_as: Vec::new(),
@@ -1277,11 +1299,6 @@ pub(crate) fn schema_from_triples(
 const OBO_DEFINITION: &str = "http://purl.obolibrary.org/obo/IAO_0000115";
 pub(crate) const OBO_IN_OWL: &str = "http://www.geneontology.org/formats/oboInOwl#";
 pub(crate) const SKOS: &str = "http://www.w3.org/2004/02/skos/core#";
-/// The oboInOwl synonyms that name a term, read into `synonyms`.
-const OBO_EXACT_SYNONYMS: [&str; 1] = ["hasExactSynonym"];
-/// The oboInOwl synonyms that do not name it, read into `related_synonyms`, in this order.
-const OBO_RELATED_SYNONYMS: [&str; 3] =
-    ["hasRelatedSynonym", "hasBroadSynonym", "hasNarrowSynonym"];
 
 /// An IRI whose local name is an opaque numbered id rather than a word: OBO
 /// (`.../obo/CL_0000000`, `MA_0000001`), `PREFIX_` ids such as `NCI_C12727`, and bare ids
@@ -2297,9 +2314,11 @@ obo:CL_0000001 a owl:Class ; rdfs:subClassOf obo:CL_0000000 .
         assert_eq!(names, ["Cell", "Cell_GO_0005623", "CL_0000001"]);
         let c = &s.entity_types[0];
         assert_eq!(c.description.as_deref(), Some("the definition"));
-        // An exact synonym names the term; a narrow one is only related.
+        // An exact synonym names the term; a narrow one is kept apart, not related.
         assert_eq!(c.synonyms, ["e"]);
-        assert_eq!(c.related_synonyms, ["n"]);
+        assert!(c.related_synonyms.is_empty());
+        assert_eq!(c.narrow_synonyms, ["n"]);
+        assert!(c.broad_synonyms.is_empty());
         assert_eq!(c.label.as_deref(), Some("cell"));
         assert_eq!(s.entity_types[2].subclass_of.as_deref(), Some("Cell"));
         assert!(is_obo_iri("http://purl.obolibrary.org/obo/BFO_0000050"));

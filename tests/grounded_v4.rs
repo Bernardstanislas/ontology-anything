@@ -84,6 +84,8 @@ fn open_schema() -> OntologySchema {
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             },
             EntityTypeDef {
@@ -99,6 +101,8 @@ fn open_schema() -> OntologySchema {
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             },
             EntityTypeDef {
@@ -114,6 +118,8 @@ fn open_schema() -> OntologySchema {
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             },
         ],

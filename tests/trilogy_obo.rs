@@ -1,8 +1,10 @@
 //! OBO Foundry ontologies (BFO, RO, CL-base...) as `--schema`: a class or relation with a
 //! numbered IRI (OBO `CL_0000084`, NCI `NCI_C12727`) goes by its `rdfs:label`, else its
 //! `skos:prefLabel`, else its first exact synonym; its `IAO:0000115` definition is its
-//! description, exact synonyms are its `synonyms` and related, broad and narrow ones its
-//! `related_synonyms`. The fixture is hand-written in the shape of those releases.
+//! description, exact synonyms are its `synonyms`, related ones its `related_synonyms`
+//! (weaker synonym evidence for Meta Ontology Lean, MOL-99), and broad and narrow ones its
+//! `broad_synonyms` and `narrow_synonyms` (not equivalent terms, which MOL does not read).
+//! The fixture is hand-written in the shape of those releases.
 //! Offline, no network.
 
 use ontology_engine::schema::load::{schema_from_text, SchemaFormat};
@@ -83,12 +85,12 @@ fn definitions_and_synonyms_are_read() {
         t.description.as_deref(),
         Some("A lymphocyte that carries a T cell receptor on its surface.")
     );
-    // Exact synonyms are names; related, broad and narrow ones are kept apart, each once.
+    // Exact synonyms are names; related, broad and narrow ones are kept apart from them
+    // and from each other, each once.
     assert_eq!(t.synonyms, ["T-cell", "T lymphocyte"]);
-    assert_eq!(
-        t.related_synonyms,
-        ["T-lymphocyte", "lymphocyte", "mature T cell"]
-    );
+    assert_eq!(t.related_synonyms, ["T-lymphocyte"]);
+    assert_eq!(t.broad_synonyms, ["lymphocyte"]);
+    assert_eq!(t.narrow_synonyms, ["mature T cell"]);
     // The label text the name was made from stays with the type.
     assert_eq!(t.label.as_deref(), Some("T cell"));
     // No definition: the label is the description, as before.

@@ -171,28 +171,32 @@ fn status_pos(
 }
 
 /// What else a type goes by, in the predicates Meta Ontology Lean and OBO tools read: the
-/// label text its name was made from as `skos:prefLabel`, exact synonyms as names
-/// (`oboInOwl:hasExactSynonym`) and related ones as `oboInOwl:hasRelatedSynonym`, never as
-/// a name predicate.
+/// label text its name was made from as `skos:prefLabel`, then each oboInOwl synonym
+/// predicate of [`crate::schema::EntityTypeDef::synonym_predicates`]. Exact synonyms are names; related
+/// ones (`oboInOwl:hasRelatedSynonym`, with any `skos:altLabel` read in) are weaker synonym
+/// evidence for Meta Ontology Lean (MOL-99) and never a name predicate; broad and narrow
+/// ones go out as `oboInOwl:hasBroadSynonym` / `oboInOwl:hasNarrowSynonym`, which Meta
+/// Ontology Lean does not read, so they never turn into a synonym match.
 fn name_pos(
     name: &str,
     label: Option<&str>,
-    exact: &[String],
-    related: &[String],
+    synonyms: &[(&str, &[String])],
 ) -> Vec<(String, Vec<String>)> {
-    let lits = |v: &[String]| v.iter().map(|x| literal(x)).collect::<Vec<_>>();
-    vec![
+    let mut pos = vec![(
+        "skos:prefLabel".into(),
+        label
+            .filter(|l| *l != name)
+            .map(literal)
+            .into_iter()
+            .collect(),
+    )];
+    pos.extend(synonyms.iter().map(|(p, v)| {
         (
-            "skos:prefLabel".into(),
-            label
-                .filter(|l| *l != name)
-                .map(literal)
-                .into_iter()
-                .collect(),
-        ),
-        ("oboInOwl:hasExactSynonym".into(), lits(exact)),
-        ("oboInOwl:hasRelatedSynonym".into(), lits(related)),
-    ]
+            format!("oboInOwl:{p}"),
+            v.iter().map(|x| literal(x)).collect::<Vec<_>>(),
+        )
+    }));
+    pos
 }
 
 /// Writes one subject block: `subject p1 o1 , o2 ;\n    p2 o3 .`
@@ -397,8 +401,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         pos.extend(name_pos(
             &et.name,
             et.label.as_deref(),
-            &et.synonyms,
-            &et.related_synonyms,
+            &et.synonym_predicates(),
         ));
         if let Some(d) = &et.description {
             pos.push(("rdfs:comment".into(), vec![literal(d)]));
@@ -543,7 +546,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             ("a".into(), types),
             ("rdfs:label".into(), vec![literal(&rt.name)]),
         ];
-        pos.extend(name_pos(&rt.name, rt.label.as_deref(), &[], &[]));
+        pos.extend(name_pos(&rt.name, rt.label.as_deref(), &[]));
         if !rt.disjoint_with.is_empty() {
             pos.push((
                 "owl:propertyDisjointWith".into(),

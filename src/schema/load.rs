@@ -597,6 +597,8 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
             disjoint_with,
             implied_name: false,
             related_synonyms: Vec::new(),
+            broad_synonyms: Vec::new(),
+            narrow_synonyms: Vec::new(),
             label: None,
         });
     }
