@@ -106,6 +106,8 @@ fn schema() -> OntologySchema {
         target: t.into(),
         properties: BTreeMap::new(),
         cardinality: None,
+        key_columns: Vec::new(),
+        key_name: None,
     };
     OntologySchema {
         entity_types: vec![ent("Person"), ent("Organization"), ent("Location")],

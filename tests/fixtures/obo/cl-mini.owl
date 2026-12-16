@@ -1,0 +1,86 @@
+<?xml version="1.0"?>
+<!-- Hand-written for tests/trilogy_obo.rs in the shape of the OBO Foundry's BFO and
+     CL-base RDF/XML releases (OBO IRIs, rdfs:label, IAO:0000115 definitions, oboInOwl
+     synonyms, an existential restriction and an annotated axiom). Not copied from them. -->
+<rdf:RDF xmlns="http://purl.obolibrary.org/obo/cl/cl-base.owl#"
+     xml:base="http://purl.obolibrary.org/obo/cl/cl-base.owl"
+     xmlns:obo="http://purl.obolibrary.org/obo/"
+     xmlns:owl="http://www.w3.org/2002/07/owl#"
+     xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+     xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+     xmlns:oboInOwl="http://www.geneontology.org/formats/oboInOwl#">
+    <owl:Ontology rdf:about="http://purl.obolibrary.org/obo/cl/cl-base.owl">
+        <owl:versionIRI rdf:resource="http://purl.obolibrary.org/obo/cl/releases/2026-11-13/cl-base.owl"/>
+    </owl:Ontology>
+
+    <owl:AnnotationProperty rdf:about="http://purl.obolibrary.org/obo/IAO_0000115">
+        <rdfs:label xml:lang="en">definition</rdfs:label>
+    </owl:AnnotationProperty>
+    <owl:AnnotationProperty rdf:about="http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"/>
+    <owl:AnnotationProperty rdf:about="http://www.geneontology.org/formats/oboInOwl#hasRelatedSynonym"/>
+
+    <owl:ObjectProperty rdf:about="http://purl.obolibrary.org/obo/BFO_0000050">
+        <obo:IAO_0000115>A relation that holds between a part and the whole it is part of.</obo:IAO_0000115>
+        <rdfs:comment>A comment the definition goes before.</rdfs:comment>
+        <rdfs:label xml:lang="en">part of</rdfs:label>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="http://purl.obolibrary.org/obo/RO_0002202">
+        <rdfs:domain rdf:resource="http://purl.obolibrary.org/obo/BFO_0000040"/>
+        <rdfs:range rdf:resource="http://purl.obolibrary.org/obo/BFO_0000040"/>
+        <rdfs:label xml:lang="en">develops from</rdfs:label>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="http://purl.obolibrary.org/obo/RO_0009999">
+        <rdfs:label>part of</rdfs:label>
+    </owl:ObjectProperty>
+
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/BFO_0000040">
+        <obo:IAO_0000115>An independent continuant that is spatially extended.</obo:IAO_0000115>
+        <rdfs:label xml:lang="en">material entity</rdfs:label>
+    </owl:Class>
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/CL_0000000">
+        <rdfs:subClassOf rdf:resource="http://purl.obolibrary.org/obo/BFO_0000040"/>
+        <obo:IAO_0000115>The smallest living unit of an organism, closed by its own membrane.</obo:IAO_0000115>
+        <rdfs:comment>Comments lose to the definition.</rdfs:comment>
+        <oboInOwl:hasExactSynonym>cell in vivo</oboInOwl:hasExactSynonym>
+        <rdfs:label xml:lang="en">cell</rdfs:label>
+    </owl:Class>
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/CL_0000084">
+        <rdfs:subClassOf rdf:resource="http://purl.obolibrary.org/obo/CL_0000000"/>
+        <rdfs:subClassOf>
+            <owl:Restriction>
+                <owl:onProperty rdf:resource="http://purl.obolibrary.org/obo/BFO_0000050"/>
+                <owl:someValuesFrom rdf:resource="http://purl.obolibrary.org/obo/UBERON_0002390"/>
+            </owl:Restriction>
+        </rdfs:subClassOf>
+        <obo:IAO_0000115>A lymphocyte that carries a T cell receptor on its surface.</obo:IAO_0000115>
+        <oboInOwl:hasExactSynonym>T-cell</oboInOwl:hasExactSynonym>
+        <oboInOwl:hasExactSynonym>T lymphocyte</oboInOwl:hasExactSynonym>
+        <oboInOwl:hasRelatedSynonym>T-lymphocyte</oboInOwl:hasRelatedSynonym>
+        <oboInOwl:hasBroadSynonym>lymphocyte</oboInOwl:hasBroadSynonym>
+        <oboInOwl:hasNarrowSynonym>mature T cell</oboInOwl:hasNarrowSynonym>
+        <oboInOwl:hasExactSynonym>T-cell</oboInOwl:hasExactSynonym>
+        <oboInOwl:id>CL:0000084</oboInOwl:id>
+        <rdfs:label xml:lang="en">T cell</rdfs:label>
+    </owl:Class>
+    <owl:Axiom>
+        <owl:annotatedSource rdf:resource="http://purl.obolibrary.org/obo/CL_0000084"/>
+        <owl:annotatedProperty rdf:resource="http://purl.obolibrary.org/obo/IAO_0000115"/>
+        <owl:annotatedTarget>A lymphocyte that carries a T cell receptor on its surface.</owl:annotatedTarget>
+        <oboInOwl:hasDbXref>PMID:12345</oboInOwl:hasDbXref>
+    </owl:Axiom>
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/GO_0005623">
+        <rdfs:subClassOf rdf:resource="http://purl.obolibrary.org/obo/BFO_0000040"/>
+        <rdfs:label xml:lang="en">cell</rdfs:label>
+    </owl:Class>
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/UBERON_0002390">
+        <rdfs:label xml:lang="en">hematopoietic system</rdfs:label>
+        <rdfs:label xml:lang="fr">système hématopoïétique</rdfs:label>
+    </owl:Class>
+    <owl:Class rdf:about="http://purl.obolibrary.org/obo/CL_0000001">
+        <rdfs:subClassOf rdf:resource="http://purl.obolibrary.org/obo/CL_0000000"/>
+        <rdfs:comment>No label: the class keeps its OBO id as its name.</rdfs:comment>
+    </owl:Class>
+    <owl:Class rdf:about="http://example.org/lab#Sample">
+        <rdfs:label>tissue sample</rdfs:label>
+    </owl:Class>
+</rdf:RDF>

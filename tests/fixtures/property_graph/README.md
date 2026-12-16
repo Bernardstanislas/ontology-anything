@@ -16,6 +16,10 @@ name to column name), the names the same input gets in the `auto_ontology_mcp` o
 `source_type`, `target_type`, and `source_id` / `target_id` when that end is in
 `entities` (an end that was itself held has a name and type but no id). `name`
 (`"A -> B"`) and the other keys stay as they were.
+A relation type from a foreign key over several columns carries `key_columns`
+(`[{"source": "a", "target": "x"}, ...]`, in the key's order) and `key_name`
+(auto-ontology-mcp's `lines(a, b) → pairs(x, y)`). Like the other optional rule keys
+under `schema`, they appear only when the schema states such a key, so the version stays.
 Meta Ontology Lean keeps a copy of `example.json` as its contract.
 `tests/property_graph_contract.rs` fails when the output's shape (every key path and
 value type) or schema drifts from it. A new key raises the minor version; renaming or

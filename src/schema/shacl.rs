@@ -499,6 +499,8 @@ fn read_block(
                 same_as: Vec::new(),
                 subclass_of: None,
                 disjoint_with: Vec::new(),
+                key_columns: Vec::new(),
+                key_name: None,
             });
             rel = Some(rts.len() - 1);
         }

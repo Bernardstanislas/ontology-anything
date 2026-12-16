@@ -10,6 +10,11 @@
 //! - `FOREIGN KEY (col) REFERENCES t` or `col ... REFERENCES t` -> a `many_to_one` relation
 //!   type named after the column, as auto-ontology-mcp exports are read
 //!   (`employer_id` -> `EMPLOYER`).
+//! - `[CONSTRAINT c] FOREIGN KEY (a, b) REFERENCES t [(x, y)]` -> one `many_to_one` relation
+//!   type with every column pair in `key_columns` (the referenced columns default to `t`'s
+//!   PRIMARY KEY in order), named `C`, else after `t`, and keyed `src(a, b) → t(x, y)` as
+//!   auto-ontology-mcp names it. `UNIQUE (a, b)` -> one `unique` constraint whose
+//!   `params.properties` lists the columns.
 //! - `CHECK (col IN ('a', 'b'))`, MySQL `ENUM('a', 'b')` and PostgreSQL
 //!   `CREATE TYPE t AS ENUM (...)` -> `enum_values`.
 //! - `COMMENT ON TABLE / COLUMN` -> descriptions; `ALTER TABLE ... ADD [CONSTRAINT]` with the
@@ -21,7 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::turtle::upper_snake;
-use super::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint};
+use super::{
+    EntityTypeDef, KeyColumn, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -176,7 +183,19 @@ struct Table {
     parent: Option<String>,
     /// (column, referenced table)
     fks: Vec<(String, String)>,
+    /// Foreign keys over more than one column.
+    composite_fks: Vec<CompositeFk>,
     description: Option<String>,
+}
+
+/// `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES target [(target_cols)]` with two or
+/// more columns; `target_cols` is empty when the statement leaves them to the target's
+/// PRIMARY KEY.
+struct CompositeFk {
+    name: Option<String>,
+    cols: Vec<String>,
+    target: String,
+    target_cols: Vec<String>,
 }
 
 struct Reader {
@@ -425,14 +444,19 @@ impl Reader {
             return;
         };
         let ent = entity_name(&self.tables[t].name);
-        if cols.len() == 1 {
-            self.constraints.push(SchemaConstraint {
+        match cols.len() {
+            0 => self.not_read("UNIQUE without columns", ent),
+            1 => self.constraints.push(SchemaConstraint {
                 kind: "unique".into(),
                 target: format!("{ent}.{}", cols[0]),
                 params: serde_json::Value::Null,
-            });
-        } else {
-            self.not_read("composite UNIQUE", format!("{ent}({})", cols.join(", ")));
+            }),
+            // One rule over the columns together, not one per column.
+            _ => self.constraints.push(SchemaConstraint {
+                kind: "unique".into(),
+                target: ent,
+                params: serde_json::json!({ "properties": cols }),
+            }),
         }
     }
 
@@ -471,7 +495,9 @@ impl Reader {
         let table = self.tables[t].name.clone();
         let ent = entity_name(&table);
         let mut el = el;
+        let mut constraint_name = None;
         if first.is_kw("CONSTRAINT") {
+            constraint_name = el.get(1).and_then(Tok::ident);
             el = &el[2.min(el.len())..];
         }
         let Some(first) = el.first() else { return };
@@ -484,14 +510,26 @@ impl Reader {
         if first.is_kw("FOREIGN") {
             let cols = group(el, 2).map(|(g, _)| idents(g)).unwrap_or_default();
             if let Some(r) = find_kw(el, "REFERENCES") {
-                if let Some((target, _)) = qualified(el, r + 1) {
-                    if cols.len() == 1 {
-                        self.tables[t].fks.push((cols[0].clone(), target));
-                    } else {
-                        self.not_read(
-                            "composite FOREIGN KEY",
-                            format!("{ent}({})", cols.join(", ")),
-                        );
+                if let Some((target, after)) = qualified(el, r + 1) {
+                    let target_cols = group(el, after).map(|(g, _)| idents(g)).unwrap_or_default();
+                    match cols.len() {
+                        0 => self.not_read("FOREIGN KEY without columns", ent.clone()),
+                        1 => self.tables[t].fks.push((cols[0].clone(), target)),
+                        _ if !target_cols.is_empty() && target_cols.len() != cols.len() => self
+                            .not_read(
+                                "FOREIGN KEY with column lists of different lengths",
+                                format!(
+                                    "{ent}({}) -> {target}({})",
+                                    cols.join(", "),
+                                    target_cols.join(", ")
+                                ),
+                            ),
+                        _ => self.tables[t].composite_fks.push(CompositeFk {
+                            name: constraint_name,
+                            cols,
+                            target,
+                            target_cols,
+                        }),
                     }
                 }
                 self.ref_actions(&ent, el);
@@ -782,13 +820,19 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
     let mut relation_types: Vec<RelationTypeDef> = Vec::new();
     let mut used_rel_names: HashSet<String> = HashSet::new();
     let mut fk_rel_names: HashMap<(String, String), String> = HashMap::new();
+    let mut composite_rels: HashSet<String> = HashSet::new();
+    let mut late_unread: Vec<(&str, String)> = Vec::new();
     for t in &r.tables {
         let ent = entity_name(&t.name);
         // A foreign key column is the relation, not a property (unless it is a key).
         let mut properties: BTreeMap<String, PropertyDef> = t
             .columns
             .iter()
-            .filter(|(c, _)| t.keys.contains(c) || !t.fks.iter().any(|(f, _)| f == c))
+            .filter(|(c, _)| {
+                t.keys.contains(c)
+                    || !(t.fks.iter().any(|(f, _)| f == c)
+                        || t.composite_fks.iter().any(|k| k.cols.contains(c)))
+            })
             .cloned()
             .collect();
         let mut keys = t.keys.clone();
@@ -888,14 +932,111 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
                 same_as: Vec::new(),
                 subclass_of: None,
                 disjoint_with: Vec::new(),
+                key_columns: Vec::new(),
+                key_name: None,
             });
         }
+        // One relation type per multi-column key: one join on every pair.
+        for fk in &t.composite_fks {
+            let target_table = r
+                .tables
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(&fk.target));
+            let target_name = match target_table {
+                Some(x) => entity_name(&x.name),
+                None => {
+                    debug_unknown(&ent, &fk.cols.join(", "), &fk.target);
+                    "*".into()
+                }
+            };
+            let target_cols = if fk.target_cols.is_empty() {
+                target_table.map(|x| x.keys.clone()).unwrap_or_default()
+            } else {
+                fk.target_cols.clone()
+            };
+            let label = format!("{ent}({}) -> {}", fk.cols.join(", "), fk.target);
+            if target_cols.len() != fk.cols.len() {
+                late_unread.push((
+                    "FOREIGN KEY whose referenced table has no PRIMARY KEY of that many columns",
+                    label,
+                ));
+                continue;
+            }
+            let base_rel = upper_snake(fk.name.as_deref().unwrap_or(&fk.target));
+            let mut rel_name = base_rel.clone();
+            if !used_rel_names.insert(rel_name.clone()) {
+                let prefixed = format!("{}_{}", relation_name(&t.name), base_rel);
+                rel_name = prefixed.clone();
+                let mut n = 2usize;
+                while !used_rel_names.insert(rel_name.clone()) {
+                    rel_name = format!("{prefixed}_{n}");
+                    n += 1;
+                }
+            }
+            for col in &fk.cols {
+                fk_rel_names
+                    .entry((ent.clone(), col.clone()))
+                    .or_insert_with(|| rel_name.clone());
+            }
+            composite_rels.insert(rel_name.clone());
+            let key_columns: Vec<KeyColumn> = fk
+                .cols
+                .iter()
+                .zip(&target_cols)
+                .map(|(s, d)| KeyColumn {
+                    source: s.clone(),
+                    target: d.clone(),
+                })
+                .collect();
+            let key_name = super::key_name(
+                &t.name,
+                target_table.map_or(fk.target.as_str(), |x| x.name.as_str()),
+                &key_columns,
+            );
+            tracing::debug!(relation = %rel_name, key = %key_name, "composite foreign key read as one relation");
+            relation_types.push(RelationTypeDef {
+                name: rel_name,
+                description: None,
+                source: ent.clone(),
+                target: target_name,
+                properties: BTreeMap::new(),
+                cardinality: Some("many_to_one".into()),
+                iri: None,
+                iri_source: None,
+                same_as: Vec::new(),
+                subclass_of: None,
+                disjoint_with: Vec::new(),
+                key_columns,
+                key_name: Some(key_name),
+            });
+        }
+    }
+    for (kind, target) in late_unread {
+        r.not_read(kind, target);
     }
     required_links_to_counts(&mut r.constraints, &relation_types, |ent, col| {
         fk_rel_names
             .get(&(ent.to_string(), col.to_string()))
             .cloned()
     });
+    // Each NOT NULL column of one key says the same "at least one link": keep it once.
+    if !composite_rels.is_empty() {
+        let mut seen: Vec<SchemaConstraint> = Vec::new();
+        r.constraints.retain(|c| {
+            let on_key = c.kind == "relation_count"
+                && c.params["relation"]
+                    .as_str()
+                    .is_some_and(|n| composite_rels.contains(n));
+            if !on_key {
+                return true;
+            }
+            if seen.contains(c) {
+                return false;
+            }
+            seen.push(c.clone());
+            true
+        });
+    }
     let mut warnings = r
         .unread
         .into_iter()

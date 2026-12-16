@@ -466,6 +466,8 @@ mod tests {
                     target: "Location".into(),
                     properties: Default::default(),
                     cardinality: None,
+                    key_columns: Vec::new(),
+                    key_name: None,
                 },
                 RelationTypeDef {
                     iri: None,
@@ -479,6 +481,8 @@ mod tests {
                     target: "Location".into(),
                     properties: Default::default(),
                     cardinality: None,
+                    key_columns: Vec::new(),
+                    key_name: None,
                 },
             ],
             constraints: vec![],
