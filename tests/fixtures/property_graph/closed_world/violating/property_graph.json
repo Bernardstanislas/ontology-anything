@@ -1,0 +1,42 @@
+{
+ "schema": {
+  "entity_types": [
+   {
+    "name": "Employee",
+    "keys": [
+     "name"
+    ],
+    "properties": {
+     "name": {
+      "type": "string",
+      "required": true
+     },
+     "email": {
+      "type": "string",
+      "required": true
+     }
+    }
+   }
+  ],
+  "relation_types": [],
+  "constraints": []
+ },
+ "entities": [
+  {
+   "id": "e1",
+   "type": "Employee",
+   "properties": {
+    "name": "Ann Park",
+    "email": "ann@staff.test"
+   }
+  },
+  {
+   "id": "e2",
+   "type": "Employee",
+   "properties": {
+    "name": "Ben Cho"
+   }
+  }
+ ],
+ "relations": []
+}

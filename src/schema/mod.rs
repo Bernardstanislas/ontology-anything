@@ -136,11 +136,69 @@ pub struct KnownEntity {
     pub keys: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// `superseded` or `retracted` for an item of auto-ontology-mcp's `retired_entities`
+    /// (AOM-231): an old version of a stored record, never matched as a current entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<crate::ir::FactStatus>,
+    /// The current record that replaced a retired item. When its name differs, the
+    /// retired name becomes an alias of that record's known entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<KnownSuccessor>,
+    /// Why the store retracted the record (retired items only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
+    /// When the retired version stopped holding (retired items only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+}
+
+/// The record a retired known entity was superseded by: `{name, keys}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KnownSuccessor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Value>,
+}
+
+impl KnownEntity {
+    /// A current entity, not a retired version from `retired_entities`.
+    pub fn is_current(&self) -> bool {
+        self.status.is_none()
+    }
+}
+
+/// auto-ontology-mcp's `retired_entities` as [`KnownEntity`] items that keep their status.
+/// An item without a retired status counts as `superseded`: it is listed as retired.
+fn retired_known_entities(v: Value) -> std::result::Result<Vec<KnownEntity>, String> {
+    let Value::Array(items) = v else {
+        return match v {
+            Value::Null => Ok(Vec::new()),
+            _ => Err("known entities: `retired_entities` must be a list".into()),
+        };
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut item)| {
+            if let Some(m) = item.as_object_mut() {
+                let retired = matches!(
+                    m.get("status").and_then(Value::as_str),
+                    Some("superseded" | "retracted")
+                );
+                if !retired {
+                    m.insert("status".into(), json!("superseded"));
+                }
+            }
+            serde_json::from_value(item)
+                .map_err(|e| format!("known entities: retired_entities[{i}]: {e}"))
+        })
+        .collect()
 }
 
 /// Extracts a known-entities list from a parsed JSON/YAML value: a list of [`KnownEntity`],
 /// an object holding it under `known_entities` or `entities`, or an `export_ontology`
 /// tool reply (`{"format": "json"|"yaml", "document": "..."}`) whose `document` holds one.
+/// An export's `retired_entities` come after the current items with their `status` set.
 pub fn known_entities_from_value(v: Value) -> std::result::Result<Vec<KnownEntity>, String> {
     let list = match v {
         Value::Null => return Ok(Vec::new()),
@@ -148,6 +206,13 @@ pub fn known_entities_from_value(v: Value) -> std::result::Result<Vec<KnownEntit
             if let Some(inner) = m.remove("known_entities") {
                 if inner.is_object() {
                     return known_entities_from_value(inner);
+                }
+                // Retired rows of an auto-ontology-mcp export (AOM-231) follow the current
+                // ones and keep their status.
+                if let Some(retired) = m.remove("retired_entities") {
+                    let mut out = known_entities_from_value(inner)?;
+                    out.extend(retired_known_entities(retired)?);
+                    return Ok(out);
                 }
                 inner
             } else if let Some(list) = m.remove("entities") {

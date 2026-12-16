@@ -1,0 +1,9 @@
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <http://shop.test/> .
+
+ex:alice a ex:Customer ; ex:email "alice@shop.test" .
+ex:bob a ex:Customer ; ex:email "bob@shop.test" .
+ex:carol a ex:Customer ; ex:email "carol@shop.test" .
+ex:widget a ex:Product .
+ex:o1 a ex:Order ; ex:customer ex:alice ; ex:status "paid" ; ex:total "12.50"^^xsd:decimal .
+ex:o2 a ex:Order ; ex:customer ex:carol ; ex:status "open" ; ex:total "10.00"^^xsd:decimal .

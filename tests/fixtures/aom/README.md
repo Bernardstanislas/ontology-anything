@@ -1,13 +1,15 @@
 # auto-ontology-mcp contract fixtures
 
 Copied from [auto-ontology-mcp](https://github.com/gogoymh/auto-ontology-mcp) at main
-(commit `3db7a228f61dc38184f47e58b2e24c4c324595a1`, AOM-225: facts keep their history as
-`superseded` / `retracted`). `tests/aom_contract.rs` checks the `auto_ontology_mcp` output
-against them.
+(commit `a6b38a2ee013bac732f054260760cc844bf385d9`, AOM-231: superseded and retracted facts
+keep their rows through the round trip). `tests/aom_contract.rs` checks the
+`auto_ontology_mcp` output against them.
 
 - `tool_schemas.json`: the JSON Schema of the arguments of `define_entity`, `add_records`,
-  `save_concept`, `save_passages`, `save_glossary` and `ingest_ontology_anything`, as the
-  FastMCP server lists them (`build_server().list_tools()`, each tool's `parameters`).
+  `save_concept`, `save_passages`, `save_glossary`, `ingest_ontology_anything` and
+  `export_ontology`, as the FastMCP server lists them (`build_server().list_tools()`, each
+  tool's `parameters`). From `3db7a228` to `a6b38a2` only `export_ontology` changed (new
+  `records` option, `retired_entities` in the `known_entities` text); it was added here.
 - `export_ontology.json`: an `export_ontology(format="json")` document from a knowledge
   store holding `Organization`, `Project` (with `owner: ref:Organization`) and `Person`
   (with `employer: ref:Organization` and `leads: ref:Project`) plus one concept. The
@@ -24,6 +26,39 @@ against them.
   `set_relationship` `persons.name` = `employees.name`.
 
 Both have the datasource URL replaced with a placeholder.
+
+- `store_export_retired.json`: `export_ontology(format="json", known_entities=true)` at
+  `a6b38a2` from the store of auto-ontology-mcp's
+  `test_known_entities_keep_their_shape_after_a_fact_is_superseded` (Company `Acme`, CEO
+  Alice superseded by Bob), plus `Beta Corp` superseded by a renamed `Beta Holdings` and
+  `Gamma` retracted with a reason. `known_entities` lists the two current rows and
+  `retired_entities` the three retired ones with `status` and `superseded_by`. The
+  datasource URL is replaced with a placeholder. `tests/known_entities.rs`
+  (`retired_entities_stay_apart`) reads it. Made with this script, run like `dump.py`
+  below with the scratch home as its argument:
+
+```python
+import json, sys
+from dataclasses import replace
+from pathlib import Path
+from auto_ontology_mcp.config import Settings
+from auto_ontology_mcp.service import OntologyService
+home = Path(sys.argv[1])
+svc = OntologyService(replace(Settings.from_env(), home=home, store_path=home / "ontology.db",
+                              token=None, vault=None, semantic_search=False))
+k = svc.knowledge
+k.define_entity("Company", [{"name": "name", "type": "text", "required": True},
+                            {"name": "ceo", "type": "text"}], keys=["name"])
+old = k.add_records("Company", [{"name": "Acme", "ceo": "Alice"}])["inserted"][0]
+k.edit_records("Company", "supersede", [old], values={"ceo": "Bob"})
+beta = k.add_records("Company", [{"name": "Beta Corp", "ceo": "Bea"}])["inserted"][0]
+k.edit_records("Company", "supersede", [beta], values={"name": "Beta Holdings"})
+gamma = k.add_records("Company", [{"name": "Gamma", "ceo": "Carol"}])["inserted"][0]
+k.edit_records("Company", "retract", [gamma],
+               values={"reason": "the filing named the wrong company", "valid_until": "2026-01-31"})
+doc = json.loads(svc.export_ontology("knowledge", "json", known_entities=True)["document"])
+print(json.dumps(doc, indent=2, ensure_ascii=False))
+```
 
 - `export_with_rules.json`: hand-written, not exported. An `export_ontology` document whose
   Terms, columns, root `constraints`, `relationships` and `term_relations` state every rule
@@ -47,6 +82,7 @@ names = {
     "save_passages",
     "save_glossary",
     "ingest_ontology_anything",
+    "export_ontology",
 }
 print(json.dumps({t.name: t.parameters for t in tools if t.name in names}, indent=2, sort_keys=True))
 ```

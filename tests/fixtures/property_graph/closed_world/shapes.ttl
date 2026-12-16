@@ -1,0 +1,15 @@
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <http://shop.test/> .
+
+# What the shop's data must keep. A shape is a constraint: it never infers a
+# class or a value, so a missing email or an order placed by a product shows up.
+ex:CustomerShape a sh:NodeShape ;
+  sh:targetClass ex:Customer ;
+  sh:property [ sh:path ex:email ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] .
+
+ex:OrderShape a sh:NodeShape ;
+  sh:targetClass ex:Order ;
+  sh:property [ sh:path ex:customer ; sh:minCount 1 ; sh:maxCount 1 ; sh:class ex:Customer ] ;
+  sh:property [ sh:path ex:status ; sh:in ( "open" "paid" "cancelled" ) ] ;
+  sh:property [ sh:path ex:total ; sh:datatype xsd:decimal ] .
