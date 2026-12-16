@@ -336,6 +336,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
             EntityTypeDef {
                 iri: None,
@@ -348,6 +349,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
         ],
         relation_types: vec![RelationTypeDef {

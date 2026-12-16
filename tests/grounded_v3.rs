@@ -240,6 +240,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 keys: vec!["name".into()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
             EntityTypeDef {
                 iri: None,
@@ -252,6 +253,7 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 keys: vec!["name".into()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
         ],
         relation_types: vec![RelationTypeDef {

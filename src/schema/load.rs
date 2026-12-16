@@ -281,8 +281,8 @@ pub fn schema_from_text(
 
 /// True when `v` is a `meta-ontology concepts` / `export --to ontology-anything` JSON
 /// document: either the combined `concepts.json` (wrapping `ontology_anything_schema`) or
-/// the standalone `schema.json` (`entity_types` whose entries use `attributes` or top-level
-/// `name` + `version` metadata).
+/// the standalone `schema.json` (`entity_types` whose entries use `attributes` or
+/// `key_attributes`, or top-level `name` + `version` metadata).
 pub fn is_meta_ontology_schema(v: &Value) -> bool {
     let Some(m) = v.as_object() else {
         return false;
@@ -295,10 +295,9 @@ pub fn is_meta_ontology_schema(v: &Value) -> bool {
     let Some(ets) = m.get("entity_types").and_then(Value::as_array) else {
         return false;
     };
-    if ets
-        .iter()
-        .any(|e| e.get("attributes").is_some_and(Value::is_array))
-    {
+    if ets.iter().any(|e| {
+        e.get("attributes").is_some_and(Value::is_array) || e.get("key_attributes").is_some()
+    }) {
         return true;
     }
     m.get("name").is_some_and(Value::is_string) && m.get("version").is_some_and(Value::is_string)
@@ -470,16 +469,24 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
             } else {
                 std::collections::BTreeMap::new()
             };
-        let mut keys: Vec<String> = et
-            .get("keys")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names_in = |field: &str| -> Vec<String> {
+            et.get(field)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Meta Ontology Lean reads `key_attributes` where `keys` says nothing.
+        let mut keys = names_in("keys");
+        if keys.is_empty() {
+            keys = names_in("key_attributes");
+        }
 
         if let Some(attrs) = et.get("attributes").and_then(Value::as_array) {
             for (ai, attr) in attrs.iter().enumerate() {
@@ -579,6 +586,7 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
             same_as,
             subclass_of,
             disjoint_with,
+            implied_name: false,
         });
     }
 

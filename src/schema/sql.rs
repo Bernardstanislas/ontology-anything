@@ -842,6 +842,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             same_as: Vec::new(),
             subclass_of: parent,
             disjoint_with,
+            implied_name: false,
         });
         for (col, target) in &t.fks {
             let target_ent = r
@@ -964,6 +965,122 @@ fn is_history_token(tok: &str) -> bool {
     matches!(tok, "hist" | "history")
 }
 
+/// Columns any lookup table has, whatever it lists. `customer_type` and `product_type`,
+/// both `(id, code, name)`, are two lookups of one design, not two copies of one table.
+const GENERIC_COLUMNS: &[&str] = &[
+    "id",
+    "key",
+    "uuid",
+    "code",
+    "name",
+    "label",
+    "title",
+    "value",
+    "description",
+    "desc",
+    "descr",
+    "note",
+    "notes",
+    "comment",
+    "comments",
+    "abbreviation",
+    "short_name",
+    "long_name",
+    "display_name",
+    "sort",
+    "sort_order",
+    "display_order",
+    "ordinal",
+    "position",
+    "seq",
+    "status",
+    "state",
+    "type",
+    "active",
+    "is_active",
+    "enabled",
+    "is_enabled",
+    "is_default",
+    "deleted",
+    "is_deleted",
+    "valid_from",
+    "valid_to",
+    "created",
+    "created_at",
+    "created_on",
+    "created_by",
+    "created_date",
+    "create_date",
+    "updated",
+    "updated_at",
+    "updated_on",
+    "updated_by",
+    "updated_date",
+    "update_date",
+    "modified_at",
+    "modified_by",
+    "deleted_at",
+    "version",
+];
+
+/// Prefixes that say "another copy" by themselves (`v2_`, `old_`, `stg_`). Between two of
+/// them equal columns are evidence enough; between two business words (`customer_`,
+/// `product_`) the tables have to show what they hold.
+fn is_copy_prefix(prefix: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "old", "new", "legacy", "prev", "previous", "current", "stg", "staging", "raw", "dev",
+        "qa", "uat", "prd", "prod", "bak", "bkp", "backup", "tmp", "temp", "archive", "mig",
+        "copy",
+    ];
+    let digits = prefix.strip_prefix('v').unwrap_or(prefix);
+    WORDS.contains(&prefix) || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a column spells out the prefix of the other family: `product_type_id` in
+/// `customer_orders` means `product_type`, whatever its own family has of that name.
+fn names_family(column: &str, prefix: &str) -> bool {
+    column
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == prefix)
+}
+
+/// The twins of one prefix pair that share a column saying what they hold. Lookup columns
+/// do not, nor does a column that more than half of three or more twins have (`parent_id`,
+/// `use_yn`): that is the house style of a set of tables, not the content of one.
+fn telling_twins(
+    (p1, p2): &(String, String),
+    twins: &BTreeMap<String, (usize, usize)>,
+    col_sets: &[HashSet<String>],
+) -> BTreeSet<String> {
+    if is_copy_prefix(p1) && is_copy_prefix(p2) {
+        return twins.keys().cloned().collect();
+    }
+    let shared: Vec<(&String, Vec<&str>)> = twins
+        .iter()
+        .map(|(base, (a, b))| {
+            // `type_code` in a `type` table is its `code`.
+            let own = format!("{base}_");
+            let columns: BTreeSet<&str> = col_sets[*a]
+                .intersection(&col_sets[*b])
+                .map(|c| c.strip_prefix(&own).unwrap_or(c))
+                .filter(|c| !GENERIC_COLUMNS.contains(c))
+                .collect();
+            (base, columns.into_iter().collect())
+        })
+        .collect();
+    let mut spread: HashMap<&str, usize> = HashMap::new();
+    for column in shared.iter().flat_map(|(_, columns)| columns) {
+        *spread.entry(column).or_default() += 1;
+    }
+    let house_style = |c: &str| twins.len() > 2 && spread[c] * 2 > twins.len();
+    shared
+        .iter()
+        .filter(|(_, columns)| columns.iter().any(|c| !house_style(c)))
+        .map(|(base, _)| (*base).clone())
+        .collect()
+}
+
 /// Splits a SQL table name on `_` into `(prefix, base)` in lowercase, returning `None`
 /// if there is no underscore, either side is empty, or any `_`-separated token is a
 /// history marker (`hist` / `history`).
@@ -1032,7 +1149,8 @@ fn detect_table_family_warnings(tables: &[Table]) -> Vec<String> {
     }
 
     // Count shared bases with high column or mirrored-FK similarity for each prefix pair.
-    let mut pair_bases: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut pair_bases: BTreeMap<(String, String), BTreeMap<String, (usize, usize)>> =
+        BTreeMap::new();
     for (base, entries) in &by_base {
         if entries.len() < 2 {
             continue;
@@ -1053,7 +1171,10 @@ fn detect_table_family_warnings(tables: &[Table]) -> Vec<String> {
                     } else {
                         (p2.clone(), p1.clone())
                     };
-                    pair_bases.entry(key).or_default().insert(base.clone());
+                    pair_bases
+                        .entry(key)
+                        .or_default()
+                        .insert(base.clone(), (idx1, idx2));
                 }
             }
         }
@@ -1061,7 +1182,34 @@ fn detect_table_family_warnings(tables: &[Table]) -> Vec<String> {
 
     let confirmed_pairs: Vec<((String, String), BTreeSet<String>)> = pair_bases
         .into_iter()
-        .filter(|(_, bases)| bases.len() >= FAMILY_MIN_PAIR_EVIDENCE)
+        .filter(|(pair, twins)| {
+            if twins.len() < FAMILY_MIN_PAIR_EVIDENCE {
+                return false;
+            }
+            let telling = telling_twins(pair, twins, &col_sets);
+            // A foreign key both copies have between twins, one of which tells what it holds.
+            let mirrored: usize = twins
+                .iter()
+                .map(|(base, (a, b))| {
+                    fk_sigs[*a]
+                        .intersection(&fk_sigs[*b])
+                        .filter(|(_, target)| {
+                            twins.contains_key(target)
+                                && (telling.contains(base) || telling.contains(target))
+                        })
+                        .count()
+                })
+                .sum();
+            let family = telling.len() + mirrored >= FAMILY_MIN_PAIR_EVIDENCE;
+            if !family {
+                tracing::info!(
+                    pairs = twins.len(),
+                    "same-named tables share only lookup columns; not a table family"
+                );
+            }
+            family
+        })
+        .map(|(pair, twins)| (pair, twins.into_keys().collect()))
         .collect();
     if confirmed_pairs.is_empty() {
         return Vec::new();
@@ -1133,7 +1281,7 @@ fn detect_table_family_warnings(tables: &[Table]) -> Vec<String> {
             let Some(&dst_comp) = prefix_component.get(dst_prefix) else {
                 continue;
             };
-            if src_comp == dst_comp && src_prefix != dst_prefix {
+            if src_comp == dst_comp && src_prefix != dst_prefix && !names_family(col, dst_prefix) {
                 warnings.push(format!(
                     "SQL DDL schema: cross-family foreign key {}.{} -> {} ({} -> {})",
                     t.name, col, target, src_prefix, dst_prefix
@@ -1275,5 +1423,98 @@ CREATE TABLE items_history (id INT PRIMARY KEY, order_id INT, sku TEXT);
                     || w.contains("cross-family foreign key")),
             "history tables must not trigger table family warnings: {warnings:#?}"
         );
+    }
+
+    fn family_warnings(tables: &[(String, &str)]) -> Vec<String> {
+        let sql: String = tables
+            .iter()
+            .map(|(name, columns)| format!("CREATE TABLE {name} ({columns});\n"))
+            .collect();
+        let (_, warnings) = schema_from_sql_with_warnings(&sql).unwrap();
+        warnings
+            .into_iter()
+            .filter(|w| w.contains("prefix families") || w.contains("cross-family"))
+            .collect()
+    }
+
+    fn copies<'a>(prefixes: &[&str], tables: &[(&str, &'a str)]) -> Vec<(String, &'a str)> {
+        prefixes
+            .iter()
+            .flat_map(|p| tables.iter().map(move |(b, c)| (format!("{p}_{b}"), *c)))
+            .collect()
+    }
+
+    #[test]
+    fn lookup_tables_sharing_a_suffix_are_not_a_family() {
+        for columns in [
+            "id INT PRIMARY KEY, code TEXT, name TEXT",
+            "id INT PRIMARY KEY, code TEXT, name TEXT, description TEXT, sort_order INT, is_active INT, created_at DATE, updated_at DATE",
+            "id INT PRIMARY KEY, code TEXT, name TEXT, parent_id INT, level INT",
+            "id INT PRIMARY KEY, code TEXT, name TEXT, use_yn TEXT, reg_dt DATE",
+            "id INT PRIMARY KEY, code TEXT, name_en TEXT, name_ko TEXT, color TEXT, tenant_id INT",
+        ] {
+            let mut tables = copies(
+                &["customer", "product"],
+                &[("type", columns), ("status", columns), ("category", columns)],
+            );
+            tables.push((
+                "customer_orders".into(),
+                "id INT PRIMARY KEY, customer_type_id INT REFERENCES customer_type(id), product_type_id INT REFERENCES product_type(id), amount INT",
+            ));
+            assert_eq!(family_warnings(&tables), [""; 0], "{columns}");
+        }
+    }
+
+    #[test]
+    fn copies_are_still_a_family() {
+        // Business prefixes whose tables show what they hold.
+        let w = family_warnings(&copies(
+            &["SEOUL", "BUSAN"],
+            &[
+                ("ROOMS", "id INT, tenant_id INT, capacity INT, floor INT"),
+                ("BOOKINGS", "id INT, tenant_id INT, room_id INT, guest TEXT"),
+                ("SITES", "id INT, tenant_id INT, city TEXT, address TEXT"),
+            ],
+        ));
+        assert!(
+            w.len() == 1 && w[0].contains("(busan, seoul; 3 shared tables"),
+            "{w:?}"
+        );
+        // Prefixes that say copy need no more than equal columns.
+        let lookup = "id INT, code TEXT, name TEXT";
+        let w = family_warnings(&copies(
+            &["OLD", "NEW"],
+            &[("TYPE", lookup), ("STATUS", lookup), ("CATEGORY", lookup)],
+        ));
+        assert!(
+            w.len() == 1 && w[0].contains("(new, old; 3 shared tables"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn a_column_naming_the_other_family_is_no_crossing() {
+        let mut tables = copies(
+            &["old", "new"],
+            &[
+                ("rooms", "id INT PRIMARY KEY, capacity INT"),
+                ("sites", "id INT PRIMARY KEY, city TEXT"),
+            ],
+        );
+        tables.push((
+            "old_bookings".into(),
+            "id INT PRIMARY KEY, guest TEXT, nights INT, paid INT, room_id INT REFERENCES new_rooms(id), new_rooms_id INT REFERENCES new_rooms(id)",
+        ));
+        tables.push((
+            "new_bookings".into(),
+            "id INT PRIMARY KEY, guest TEXT, nights INT, paid INT, room_id INT REFERENCES new_rooms(id)",
+        ));
+        let w = family_warnings(&tables);
+        assert!(
+            w.iter()
+                .any(|w| w.contains("old_bookings.room_id -> new_rooms")),
+            "{w:?}"
+        );
+        assert!(!w.iter().any(|w| w.contains("new_rooms_id")), "{w:?}");
     }
 }

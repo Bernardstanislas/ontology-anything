@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::ir::identity::name_form;
 use crate::ir::{Entity, Relation};
 use crate::schema::{
     Cardinality, ConstraintKind, EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef,
@@ -638,6 +639,38 @@ fn check_constraint(
                         )
                     };
                     out.push(violation("relation", &r.id, "CONSTRAINT_IRREFLEXIVE", msg));
+                }
+            }
+        }
+        ConstraintKind::DifferentFrom => {
+            let members = c.members();
+            let forms: Vec<String> = members.iter().map(|m| name_form(m)).collect();
+            for e in entities
+                .iter()
+                .filter(|e| schema.is_a(&e.entity_type, ty) || schema.is_a(ty, &e.entity_type))
+            {
+                let names: HashSet<String> = e
+                    .display_name()
+                    .iter()
+                    .chain(&e.aliases)
+                    .map(|n| name_form(n))
+                    .collect();
+                let hit: Vec<&str> = members
+                    .iter()
+                    .zip(&forms)
+                    .filter(|(_, f)| names.contains(*f))
+                    .map(|(m, _)| *m)
+                    .collect();
+                if hit.len() > 1 {
+                    out.push(violation(
+                        "entity",
+                        &e.id,
+                        "CONSTRAINT_DIFFERENT_FROM",
+                        format!(
+                            "entity '{}' of type '{}' is named {hit:?}, which '{ty}' declares to be different",
+                            e.id, e.entity_type
+                        ),
+                    ));
                 }
             }
         }

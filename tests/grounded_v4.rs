@@ -82,6 +82,7 @@ fn open_schema() -> OntologySchema {
                 keys: vec!["name".into()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
             EntityTypeDef {
                 iri: None,
@@ -94,6 +95,7 @@ fn open_schema() -> OntologySchema {
                 keys: vec!["name".into()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
             EntityTypeDef {
                 iri: None,
@@ -106,6 +108,7 @@ fn open_schema() -> OntologySchema {
                 keys: vec!["name".into()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
         ],
         relation_types: vec![

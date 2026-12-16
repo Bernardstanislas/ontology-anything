@@ -437,6 +437,7 @@ mod tests {
                     keys: vec![],
                     synonyms: vec![],
                     disjoint_with: Vec::new(),
+                    implied_name: false,
                 },
                 EntityTypeDef {
                     iri: None,
@@ -449,6 +450,7 @@ mod tests {
                     keys: vec![],
                     synonyms: vec![],
                     disjoint_with: Vec::new(),
+                    implied_name: false,
                 },
             ],
             relation_types: vec![

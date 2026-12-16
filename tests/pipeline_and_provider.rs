@@ -139,6 +139,7 @@ fn strict_schema() -> OntologySchema {
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
             EntityTypeDef {
                 iri: None,
@@ -151,6 +152,7 @@ fn strict_schema() -> OntologySchema {
                 keys: vec!["name".to_string()],
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             },
         ],
         relation_types: vec![RelationTypeDef {

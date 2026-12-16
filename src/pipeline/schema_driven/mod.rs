@@ -494,16 +494,74 @@ fn snap_enum(allowed: &[String], raw: &str) -> Option<String> {
     allowed.iter().find(|a| fold(a) == f).cloned()
 }
 
-fn parse_number(s: &str) -> Option<f64> {
+/// True when `sep` only groups digits: `1,200`, `1,234,567`, and with commas the Indian
+/// `12,34,567`. A leading zero (`0,125`) is never a group.
+fn is_grouped(digits: &str, sep: char) -> bool {
+    let groups: Vec<&str> = digits.split(sep).collect();
+    let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+        return false;
+    };
+    if groups.len() < 2 || first.is_empty() || first.starts_with('0') || last.len() != 3 {
+        return false;
+    }
+    let inner = &groups[1..groups.len() - 1];
+    (first.len() <= 3 && inner.iter().all(|g| g.len() == 3))
+        || (sep == ',' && first.len() <= 2 && inner.iter().all(|g| g.len() == 2))
+}
+
+/// Reads a number written with either decimal mark, and tells whether its spelling proves a
+/// decimal comma (`2,5`, `1.200,50`, `1.234.567`). `decimal_comma` settles the spellings
+/// that fit both marks: `1,200` and `1.200` are 1.2 and 1200 when set, else 1200 and 1.2.
+/// `None` for what reads as a number neither way (`1,2,3`).
+fn read_number(s: &str, decimal_comma: bool) -> Option<(f64, bool)> {
     let cleaned: String = s
         .trim()
         .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E'))
         .collect();
-    if cleaned.is_empty() || !s.chars().any(|c| c.is_ascii_digit()) {
+    let (mantissa, exponent) = cleaned.split_at(cleaned.find(['e', 'E']).unwrap_or(cleaned.len()));
+    let body = mantissa.trim_start_matches(['+', '-']);
+    let sign = &mantissa[..mantissa.len() - body.len()];
+    // Punctuation after the number (`In 2024,`) is no part of it.
+    let body = body.trim_end_matches(['.', ',']);
+    if !body.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    cleaned.parse::<f64>().ok()
+    let ungrouped = |whole: &str| whole.replace(['.', ','], "");
+    let (number, proves_comma) = match (body.matches('.').count(), body.matches(',').count()) {
+        (0, 0) => (body.to_string(), false),
+        (1, 0) if decimal_comma && is_grouped(body, '.') => (ungrouped(body), false),
+        (1, 0) => (body.to_string(), false),
+        (0, 1) if is_grouped(body, ',') && !decimal_comma => (ungrouped(body), false),
+        (0, 1) => (body.replace(',', "."), !is_grouped(body, ',')),
+        (_, 0) if is_grouped(body, '.') => (ungrouped(body), true),
+        (0, _) if is_grouped(body, ',') => (ungrouped(body), false),
+        (_, 0) | (0, _) => return None,
+        _ => {
+            // Both marks: the last one is the decimal mark, the other one groups.
+            let at = body.rfind(['.', ','])?;
+            let (whole, fraction) = (&body[..at], &body[at + 1..]);
+            let comma = body[at..].starts_with(',');
+            if !is_grouped(whole, if comma { '.' } else { ',' }) {
+                return None;
+            }
+            (format!("{}.{fraction}", ungrouped(whole)), comma)
+        }
+    };
+    let value = format!("{sign}{number}{exponent}").parse::<f64>().ok()?;
+    Some((value, proves_comma))
+}
+
+fn parse_number(s: &str) -> Option<f64> {
+    read_number(s, false).map(|(n, _)| n)
+}
+
+/// True when some value of a column proves a decimal comma, so the column's `1,200` and
+/// `1.200` are read that way too.
+fn decimal_comma_column<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    values
+        .into_iter()
+        .any(|v| read_number(v, false).is_some_and(|(_, proves)| proves))
 }
 
 fn normalize_date(s: &str) -> String {
@@ -3360,6 +3418,7 @@ pub async fn extract(
                 },
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
+                implied_name: false,
             });
         }
         for (name, (s, t)) in &run.discovered_relations {
@@ -3608,6 +3667,47 @@ mod tests {
             coerce(json!("x"), &prop("array", false, None)),
             Some(json!(["x"]))
         );
+    }
+
+    #[test]
+    fn numbers_keep_their_value_under_either_decimal_mark() {
+        for (text, want) in [
+            ("1,5", Some(1.5)),
+            ("2,5", Some(2.5)),
+            ("1.200,50", Some(1200.5)),
+            ("1.234.567", Some(1_234_567.0)),
+            ("1.234.567,8", Some(1_234_567.8)),
+            ("1,200", Some(1200.0)),
+            ("1,200.50", Some(1200.5)),
+            ("1,234,567", Some(1_234_567.0)),
+            ("12,34,567", Some(1_234_567.0)),
+            ("1.200", Some(1.2)),
+            ("0,125", Some(0.125)),
+            ("1200,50", Some(1200.5)),
+            ("-1,5 %", Some(-1.5)),
+            ("€ 1.200,50", Some(1200.5)),
+            ("$1,200.50", Some(1200.5)),
+            ("1 200,5", Some(1200.5)),
+            ("1.5e3", Some(1500.0)),
+            ("2024,", Some(2024.0)),
+            ("1,2,3", None),
+            ("1.2.3", None),
+            ("1,2.3,4", None),
+            ("12,00.5", None),
+            ("n/a", None),
+        ] {
+            assert_eq!(parse_number(text), want, "{text}");
+        }
+        for (text, want) in [
+            ("1,200", 1.2),
+            ("1.200", 1200.0),
+            ("1.5", 1.5),
+            ("1,200.50", 1200.5),
+        ] {
+            assert_eq!(read_number(text, true).unwrap().0, want, "{text}");
+        }
+        assert!(decimal_comma_column(["1,200", "2,5", "15"]));
+        assert!(!decimal_comma_column(["1,200", "1.200", "15"]));
     }
 
     #[test]

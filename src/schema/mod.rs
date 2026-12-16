@@ -589,6 +589,11 @@ pub struct EntityTypeDef {
     /// Entity types no entity of this type can also be (`owl:disjointWith`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disjoint_with: Vec<String>,
+    /// The reader added `name` to `properties`; the schema file declares no such property.
+    /// Never written out: `property_graph` in strict mode uses it to leave out a `name`
+    /// made from the key.
+    #[serde(skip)]
+    pub implied_name: bool,
 }
 
 #[derive(Deserialize)]
@@ -631,6 +636,7 @@ impl From<EntityTypeDefIn> for EntityTypeDef {
             same_as: d.same_as,
             subclass_of: d.subclass_of,
             disjoint_with: d.disjoint_with,
+            implied_name: false,
         }
     }
 }
@@ -1202,6 +1208,19 @@ impl OntologySchema {
                     }
                 }
             }
+            ConstraintKind::DifferentFrom => {
+                if !is_entity {
+                    return bad("target must be an entity type".into());
+                }
+                let names = c.members();
+                let distinct: HashSet<String> = names
+                    .iter()
+                    .map(|n| crate::ir::identity::name_form(n))
+                    .collect();
+                if names.len() < 2 || distinct.len() < names.len() || distinct.contains("") {
+                    return bad("params.members must list at least two different names".into());
+                }
+            }
             ConstraintKind::Unique | ConstraintKind::Required => {}
         }
         Ok(())
@@ -1415,10 +1434,13 @@ pub enum ConstraintKind {
     /// Entities of type `target` have `params.min..=params.max` edges of `params.relation`
     /// (`params.direction`: `out` (default) or `in`).
     RelationCount,
+    /// The entities of type `target` named in `params.members` are all different
+    /// (`owl:AllDifferent`): never merged, and no entity carries two of the names.
+    DifferentFrom,
 }
 
 impl ConstraintKind {
-    pub const NAMES: [&'static str; 8] = [
+    pub const NAMES: [&'static str; 9] = [
         "unique",
         "required",
         "enum",
@@ -1427,6 +1449,7 @@ impl ConstraintKind {
         "cardinality",
         "irreflexive",
         "relation_count",
+        "different_from",
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -1439,6 +1462,7 @@ impl ConstraintKind {
             "cardinality" => Self::Cardinality,
             "irreflexive" | "no_self_loop" => Self::Irreflexive,
             "relation_count" | "min_relations" | "max_relations" => Self::RelationCount,
+            "different_from" | "all_different" => Self::DifferentFrom,
             _ => return None,
         })
     }
@@ -1451,6 +1475,15 @@ impl SchemaConstraint {
             Some((t, p)) if !p.trim().is_empty() => (t.trim(), Some(p.trim())),
             _ => (self.target.trim(), None),
         }
+    }
+
+    /// The names a `different_from` constraint keeps apart.
+    pub fn members(&self) -> Vec<&str> {
+        self.params
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
     }
 
     /// The constrained property: `params.property`, else the `.prop` part of the target.

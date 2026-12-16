@@ -44,6 +44,7 @@ fn schema() -> OntologySchema {
         keys: vec!["name".into()],
         synonyms: syn.iter().map(|s| s.to_string()).collect(),
         disjoint_with: Vec::new(),
+        implied_name: false,
     };
     let rel = |name: &str, s: &str, t: &str| RelationTypeDef {
         iri: None,

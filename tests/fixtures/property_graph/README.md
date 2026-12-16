@@ -52,7 +52,8 @@ auto-ontology-mcp store export it round-trips through is `../aom/store_export_gr
 `owl-rules.ttl` is an OWL schema in Turtle that states every rule `--schema` keeps
 (`rdfs:subClassOf`, `owl:AllDisjointClasses`, cardinality restrictions,
 `owl:FunctionalProperty` / `owl:InverseFunctionalProperty`, `owl:oneOf`, `owl:hasKey`,
-a QUDT unit, `owl:IrreflexiveProperty`, the class IRIs, `owl:equivalentClass` and
+a QUDT unit, `owl:IrreflexiveProperty`, `owl:differentFrom` / `owl:AllDifferent`
+when the individuals share a class, the class IRIs, `owl:equivalentClass` and
 `owl:equivalentProperty`), plus `owl:inverseOf` and a SHACL shape, which it cannot hold
 and reports. Rule keys under `schema` (`disjoint_with`, a property's `unit`) appear only
 when the input schema states them, so they leave `example.json` and the version as they

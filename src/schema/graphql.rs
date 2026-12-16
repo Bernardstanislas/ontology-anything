@@ -799,6 +799,7 @@ pub fn schema_from_graphql_with_warnings(
             same_as: Vec::new(),
             subclass_of,
             disjoint_with: Vec::new(),
+            implied_name: false,
         });
     }
 
@@ -822,6 +823,7 @@ pub fn schema_from_graphql_with_warnings(
                 same_as: Vec::new(),
                 subclass_of: None,
                 disjoint_with: Vec::new(),
+                implied_name: false,
             });
         }
         for member in &u.members {

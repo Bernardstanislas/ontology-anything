@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::pipeline::grounded_v2::csv;
 use crate::pipeline::grounded_v2::structured::{
     self, Cell, HeaderMapping, ParsedStructured, StructuredKind, Table,
 };
@@ -126,13 +127,8 @@ pub fn detect_and_parse_extended(text: &str, mime: &str) -> Option<ParsedExtende
 // Fast byte-slice streaming CSV/TSV/JSONL/XML/HTML/TOML row emitter
 // ---------------------------------------------------------------------------
 
-/// A lightweight borrowed/small row cell for streaming extraction without allocating a full `Table`.
-#[derive(Debug, Clone)]
-pub struct StreamCell {
-    pub value: String,
-    pub char_start: usize,
-    pub char_end: usize,
-}
+/// The row cell of the streaming paths, which never allocate a full [`Table`].
+pub use crate::pipeline::grounded_v2::structured::Cell as StreamCell;
 
 /// Streams simple YAML sequence-of-mappings (`- key: val\n  key2: val2`) line-by-line
 /// without allocating `serde_yaml::Value` or `Vec<char>`.
@@ -338,170 +334,36 @@ pub fn try_stream_jsonl_ordered(
     (rows_emitted > 0).then_some((headers, mapping, rows_emitted))
 }
 
-/// Checks if `text` can be streamed directly (CSV/TSV, JSONL, XML, HTML, TOML) with
-/// zero-LLM header mapping, returning headers + row callback support.
+/// Streams a declared CSV/TSV whose headers all map without a model, one row at a time.
+/// Rows are repaired as in [`csv::CsvRows`]; `None` when most do not fit the header, which
+/// a probe call (with an `on_row` that does nothing) tells before any row is used.
 pub fn try_stream_csv(
     text: &str,
     mime: &str,
     schema: &OntologySchema,
     mut on_row: impl FnMut(&[Option<StreamCell>]),
 ) -> Option<(Vec<String>, HeaderMapping, usize)> {
-    let mime_l = mime.to_ascii_lowercase();
-    if !(mime_l.contains("csv") || mime_l.contains("tab-separated")) {
+    if !csv::is_declared(mime) {
         return None;
     }
-    let first_line = text.lines().find(|l| !l.trim().is_empty())?;
-    let delim = detect_delim(first_line);
-    let headers = split_csv_line_values(first_line, delim);
-    if headers.len() < 2 {
+    let mut rows = csv::CsvRows::open(text)?;
+    if rows.headers.len() < 2 {
         return None;
     }
-    let mapping = structured::deterministic_mapping(&headers, schema);
+    let mapping = structured::deterministic_mapping(&rows.headers, schema);
     if mapping.columns.iter().any(|c| c.is_none())
         || !structured::ambiguous_pairs(&mapping, schema).is_empty()
     {
         // Needs LLM header mapping; fall back to full table path.
         return None;
     }
-
-    let width = headers.len();
-    let mut row_buf: Vec<Option<StreamCell>> = Vec::with_capacity(width);
+    let mut row: Vec<Option<StreamCell>> = Vec::with_capacity(rows.headers.len());
     let mut rows_emitted = 0usize;
-    let mut char_offset = 0usize;
-    let mut skipped_header = false;
-
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line_chars = line.chars().count();
-        let next_offset = char_offset + raw_line.chars().count() + 1;
-        if line.trim().is_empty() {
-            char_offset = next_offset;
-            continue;
-        }
-        if !skipped_header {
-            skipped_header = true;
-            char_offset = next_offset;
-            continue;
-        }
-        // Only handle simple single-line rows in fast streaming path; if unbalanced quotes, bail out.
-        if line.bytes().filter(|&b| b == b'"').count() % 2 != 0 {
-            return None;
-        }
-        row_buf.clear();
-        parse_csv_line_cells(line, delim, char_offset, &mut row_buf);
-        if row_buf.len() == width {
-            on_row(&row_buf);
-            rows_emitted += 1;
-        }
-        char_offset = next_offset;
-        let _ = line_chars;
+    while rows.next_row(&mut row) {
+        on_row(&row);
+        rows_emitted += 1;
     }
-    Some((headers, mapping, rows_emitted))
-}
-
-fn detect_delim(first_line: &str) -> u8 {
-    let mut best = (b',', 0usize);
-    for d in *b",;\t|" {
-        let mut n = 0;
-        let mut in_q = false;
-        for b in first_line.bytes() {
-            if b == b'"' {
-                in_q = !in_q;
-            } else if b == d && !in_q {
-                n += 1;
-            }
-        }
-        if n > best.1 {
-            best = (d, n);
-        }
-    }
-    best.0
-}
-
-fn split_csv_line_values(line: &str, delim: u8) -> Vec<String> {
-    let mut out = Vec::new();
-    parse_csv_line_cells(line, delim, 0, &mut out);
-    out.into_iter()
-        .map(|c| c.map(|x| x.value).unwrap_or_default())
-        .collect()
-}
-
-fn parse_csv_line_cells(
-    line: &str,
-    delim: u8,
-    base_char: usize,
-    out: &mut Vec<Option<StreamCell>>,
-) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut cur_char = base_char;
-    while i <= bytes.len() {
-        let mut field = String::new();
-        let mut in_q = false;
-        let mut quoted = false;
-        let mut fstart_char = cur_char;
-        if i < bytes.len() && bytes[i] == b'"' {
-            in_q = true;
-            quoted = true;
-            i += 1;
-            cur_char += 1;
-            fstart_char = cur_char;
-        }
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_q {
-                if b == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        field.push('"');
-                        i += 2;
-                        cur_char += 2;
-                        continue;
-                    }
-                    in_q = false;
-                    i += 1;
-                    cur_char += 1;
-                    continue;
-                }
-                let ch = line[i..].chars().next().unwrap();
-                field.push(ch);
-                i += ch.len_utf8();
-                cur_char += 1;
-            } else if b == delim {
-                i += 1;
-                cur_char += 1;
-                break;
-            } else {
-                let ch = line[i..].chars().next().unwrap();
-                if !quoted {
-                    field.push(ch);
-                }
-                i += ch.len_utf8();
-                cur_char += 1;
-            }
-        }
-        let lead_bytes = field.len() - field.trim_start().len();
-        let lead_chars = field[..lead_bytes].chars().count();
-        let trimmed = field.trim();
-        if trimmed.is_empty() {
-            out.push(None);
-        } else {
-            let cs = fstart_char + lead_chars;
-            let ce = cs + trimmed.chars().count();
-            out.push(Some(StreamCell {
-                value: trimmed.to_string(),
-                char_start: cs,
-                char_end: ce,
-            }));
-        }
-        if i >= bytes.len() {
-            if bytes.last() == Some(&delim)
-                && out.len() == line.bytes().filter(|&x| x == delim).count()
-            {
-                out.push(None);
-            }
-            break;
-        }
-    }
+    rows.fits().then_some((rows.headers, mapping, rows_emitted))
 }
 
 // ---------------------------------------------------------------------------
