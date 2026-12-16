@@ -145,6 +145,12 @@ fn owl_turtle_rules_are_kept_in_property_graph() {
     );
     // owl:minCardinality 1 on a datatype property.
     assert_eq!(employee["properties"]["email"]["required"], true);
+    // The SHACL shape in the same file adds its rule to the OWL class.
+    assert!(has_constraint(
+        &v,
+        json!({"kind": "pattern", "target": "Employee.email",
+               "params": {"pattern": "^[^@]+@[^@]+$"}})
+    ));
     assert_eq!(
         named(&v, "relation_types", "MEMBER_OF")["cardinality"],
         "many_to_one"
@@ -191,14 +197,14 @@ fn rules_the_schema_cannot_read_are_warned_on_stderr_and_in_meta() {
     let out = run(OWL_RULES, "hybrid", &[]);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let ws = warnings(&json_of(&out));
-    for unread in ["owl:inverseOf", "sh:NodeShape", "sh:targetClass"] {
+    for unread in ["owl:inverseOf", "sh:closed not read (1): EmployeeShape"] {
         assert!(
             ws.iter().any(|w| w.contains(unread)),
             "meta.warnings lacks {unread}: {ws:#?}"
         );
         assert!(stderr.contains(unread), "stderr lacks {unread}: {stderr}");
     }
-    // Every OWL rule the file states and the schema holds is not reported.
+    // Every OWL rule and SHACL shape the file states and the schema holds is not reported.
     for read in [
         "disjoint",
         "equivalent",
@@ -207,6 +213,10 @@ fn rules_the_schema_cannot_read_are_warned_on_stderr_and_in_meta() {
         "Restriction",
         "Irreflexive",
         "InverseFunctional",
+        "sh:NodeShape",
+        "sh:targetClass",
+        "sh:property",
+        "sh:pattern",
     ] {
         assert!(
             !ws.iter().any(|w| w.contains(read)),

@@ -1,0 +1,46 @@
+# HR domain rules as a data governance team keeps them: SHACL shapes only, no OWL.
+# Read by `--schema` into Person, Company and WORKS_FOR with their rules; the sh:or and
+# the sh:sparql rule have no place in the schema and are reported in meta.warnings.
+@prefix ex: <http://example.org/hr#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:PersonShape a sh:NodeShape ;
+    sh:targetClass ex:Person ;
+    sh:description "Someone on the payroll" ;
+    sh:property [
+        sh:path ex:name ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ;
+        sh:name "name" ; sh:description "Full legal name"
+    ] , [
+        sh:path ex:email ; sh:datatype xsd:string ;
+        sh:pattern "^[^@\\s]+@[^@\\s]+\\.[a-z]+$" ; sh:flags "i"
+    ] , [
+        sh:path ex:age ; sh:datatype xsd:integer ; sh:minInclusive 0 ; sh:maxInclusive 150
+    ] , [
+        sh:path ex:status ; sh:datatype xsd:string ; sh:in ( "active" "on_leave" "terminated" )
+    ] , [
+        sh:path ex:worksFor ; sh:class ex:Company ; sh:maxCount 1 ;
+        sh:description "Current employer"
+    ] , [
+        sh:path ex:phone ;
+        sh:or ( [ sh:datatype xsd:string ] [ sh:datatype xsd:integer ] )
+    ] ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:message "A person cannot manage themselves" ;
+        sh:select "SELECT $this WHERE { $this ex:manages $this }"
+    ] .
+
+ex:CompanyShape a sh:NodeShape ;
+    sh:targetClass ex:Company ;
+    sh:property [
+        sh:path ex:name ; sh:datatype xsd:string ; sh:minCount 1
+    ] , [
+        sh:path ex:ticker ; sh:datatype xsd:string ;
+        sh:minLength 1 ; sh:maxLength 5 ; sh:pattern "^[A-Z]+$"
+    ] , [
+        sh:path ex:revenue ; sh:datatype xsd:decimal ; sh:minExclusive 0
+    ] , [
+        sh:path [ sh:inversePath ex:worksFor ] ; sh:class ex:Person ; sh:minCount 1 ;
+        sh:name "employees"
+    ] .

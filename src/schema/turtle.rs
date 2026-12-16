@@ -16,10 +16,17 @@
 //! `owl:differentFrom` and `owl:AllDifferent` (`different_from`, when the individuals
 //! share one known class), and cardinality / `someValuesFrom` restrictions a class is a
 //! subclass of (`constraints`).
+//! SHACL shapes (`sh:NodeShape` with `sh:targetClass`, or a class that is its own shape)
+//! are read too, by [`super::shacl`]: `sh:property` blocks become typed properties,
+//! relations, `required`, `enum_values`, cardinality and `range` / `pattern` /
+//! `relation_count` constraints, merged with the OWL definitions of the same file (OWL
+//! wins a clash, which is warned).
 //! Other OWL rules (`owl:inverseOf`, classes defined by an `owl:Restriction`, other
-//! property characteristics...) and SHACL shapes cannot be expressed in the schema:
-//! [`schema_from_turtle_with_warnings`] names each kind, its count and its targets, and
-//! the CLI puts them in `meta.warnings` and on stderr. Other triples are skipped.
+//! property characteristics...) and SHACL rules the schema cannot hold (`sh:or`,
+//! `sh:xone`, `sh:and`, `sh:not`, `sh:sparql`, `sh:qualifiedValueShape`, `sh:closed`...)
+//! cannot be expressed in the schema: [`schema_from_turtle_with_warnings`] names each
+//! kind, its count and its targets, and the CLI puts them in `meta.warnings` and on
+//! stderr. Other triples are skipped.
 //!
 //! The parser covers the Turtle grammar such files use: `@prefix` / `PREFIX`, `@base`,
 //! `a`, `;` and `,` lists, `[ ]` blank nodes, `( )` lists, and literals with a language
@@ -35,7 +42,7 @@ pub(crate) const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub(crate) const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 pub(crate) const OWL: &str = "http://www.w3.org/2002/07/owl#";
 pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const SH: &str = "http://www.w3.org/ns/shacl#";
+pub(crate) const SH: &str = "http://www.w3.org/ns/shacl#";
 
 use std::hash::{Hash, Hasher};
 
@@ -536,7 +543,7 @@ pub(crate) fn upper_snake(s: &str) -> String {
     out.trim_end_matches('_').to_string()
 }
 
-fn xsd_type(iri: &str) -> Option<&'static str> {
+pub(crate) fn xsd_type(iri: &str) -> Option<&'static str> {
     let l = iri.strip_prefix(XSD)?;
     Some(match l {
         "integer" | "int" | "long" | "short" | "nonNegativeInteger" | "positiveInteger" => {
@@ -715,20 +722,12 @@ fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec
                     add(format!("owl:{l}"), name(s));
                 }
             }
-            if let Some(l) = match o {
-                Term::Iri(i) => i.strip_prefix(SH),
-                _ => None,
-            } {
-                add(format!("sh:{l}"), name(s));
-            }
         } else if let Some(l) = owl_local(p) {
             if !OWL_READ.contains(&l.as_str()) && !OWL_RESTRICTION_PARTS.contains(&l.as_str()) {
                 add(format!("owl:{l}"), format!("{} {l} {}", name(s), name(o)));
             }
-        } else if let Some(l) = p.strip_prefix(SH) {
-            // SHACL shapes are rules too; the schema has no place for them.
-            add(format!("sh:{l}"), format!("{} {l} {}", name(s), name(o)));
         }
+        // SHACL rules are reported by `shacl::read_shapes`.
     }
     kinds
         .into_iter()
@@ -826,6 +825,12 @@ pub(crate) fn schema_from_triples(
         .filter(|s| types_of(s).iter().any(|t| class_kinds.contains(t)))
         .cloned()
         .collect();
+    // Classes SHACL shapes target or point to, for a file that has shapes only.
+    for c in super::shacl::shape_classes(&triples) {
+        if !classes.contains(&c) {
+            classes.push(c);
+        }
+    }
     // Classes only named as a parent, domain or range still count.
     for (_, pr, o) in &triples {
         if [
@@ -1028,7 +1033,7 @@ pub(crate) fn schema_from_triples(
     }
     if entity_types.is_empty() {
         return Err(format!(
-            "the {format} file declares no owl:Class or rdfs:Class"
+            "the {format} file declares no owl:Class, rdfs:Class or sh:NodeShape target"
         ));
     }
     let mut constraints = Vec::new();
@@ -1039,14 +1044,31 @@ pub(crate) fn schema_from_triples(
         &mut constraints,
         &mut read,
     );
-    let warnings = unread_owl_rules(&triples, &read);
+    let mut warnings = unread_owl_rules(&triples, &read);
+    let owl_not_read = warnings.len();
+    let shacl = super::shacl::read_shapes(
+        &triples,
+        &mut entity_types,
+        &mut relation_types,
+        &mut constraints,
+    );
+    if shacl.shapes > 0 {
+        info!(
+            shapes = shacl.shapes,
+            constraints_mapped = shacl.mapped,
+            rules_not_read = shacl.not_read,
+            format,
+            "SHACL shapes read"
+        );
+    }
+    warnings.extend(shacl.warnings);
     info!(
         classes = entity_types.len(),
         relations = relation_types.len(),
         datatype_properties_skipped = skipped,
         owl_rules_read = read.len(),
         constraints = constraints.len(),
-        owl_rules_not_read = warnings.len(),
+        owl_rules_not_read = owl_not_read,
         triples = triples.len(),
         format,
         "schema read from RDF triples"
@@ -1071,7 +1093,7 @@ pub(crate) fn schema_from_triples(
 }
 
 /// Members of the RDF list that starts at `head`, in order.
-fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
+pub(crate) fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
     let (first, rest, nil) = (
         format!("{RDF}first"),
         format!("{RDF}rest"),

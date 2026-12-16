@@ -30,4 +30,6 @@ ex:mentors a owl:ObjectProperty , owl:IrreflexiveProperty ; rdfs:domain ex:Emplo
     owl:equivalentProperty <https://schema.org/mentor> .
 ex:manages a owl:ObjectProperty ; rdfs:domain ex:Employee ; rdfs:range ex:Product ; owl:inverseOf ex:managedBy .
 
-ex:EmployeeShape a sh:NodeShape ; sh:targetClass ex:Employee .
+ex:EmployeeShape a sh:NodeShape ; sh:targetClass ex:Employee ;
+    sh:property [ sh:path ex:email ; sh:pattern "^[^@]+@[^@]+$" ] ;
+    sh:closed true .
