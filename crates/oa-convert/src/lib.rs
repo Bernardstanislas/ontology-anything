@@ -29,6 +29,7 @@ mod geo;
 pub mod graph;
 mod html;
 mod hwp;
+pub mod mail;
 mod mbox;
 mod msg;
 mod notebook;
@@ -57,6 +58,10 @@ pub use html::{html_to_blocks, html_to_markdown};
 #[doc(hidden)]
 pub use pdf::baseline_pages as pdf_baseline_pages;
 pub use structured::{Kind, Lang};
+
+#[cfg(test)]
+#[path = "../tests/fixtures/mod.rs"]
+mod test_fixtures;
 
 /// Document formats this crate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

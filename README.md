@@ -202,9 +202,9 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 | | XLS (Excel 97-2003 and 5/95) | Sheet and cell range, the same as XLSX: one CSV table per sheet, dates in ISO 8601, cached formula results, and text in the workbook's code page (CP949 included) |
 | | HWP, HWPX | Paragraph and the outline heading above it. Multi-row tables go through the table parser with zero model calls. |
 | | EPUB | Chapter |
-| | EML | Header block, body (UTF-8, EUC-KR/CP949, Shift_JIS, GBK, Latin-1), or attachment list |
-| | MSG (Outlook) | Same as EML: header block (sender, To and Cc recipients, sent time, subject), body (plain text, else HTML as text), or attachment list |
-| | MBOX | File, line and timestamp. Email threads (`In-Reply-To`), senders, recipients, CC and attachments with zero model calls. |
+| | EML | The `From`, `To` and `Cc` header line of each person, body (UTF-8, EUC-KR/CP949, Shift_JIS, GBK, Latin-1), and each attachment as a file of its own (`deal.eml/orders.csv`, then that file's lines or cells). People, the message, replies and attachments come with zero model calls, so `--offline` works without a schema. |
+| | MSG (Outlook) | Same as EML: header block (sender, To and Cc recipients, sent time, subject), body (plain text, else HTML as text), and each attachment's bytes read as a file of its own; an embedded message is read as a forwarded mail |
+| | MBOX | File, header line and timestamp. Email threads (`In-Reply-To`), senders, recipients, CC and attachments (read as files of their own, like EML) with zero model calls. |
 | | ODT, ODP, RTF | Paragraph, slide, speaker notes and the heading above them. Tables go through the table parser. |
 | Archives | ZIP, TAR, TAR.GZ / TGZ (nested up to 3 levels) | Path of the file inside the archive, then that file's own locator. At most 10,000 entries and 512 MB unpacked; entries compressed more than 250:1, `../` paths and absolute paths are skipped. |
 | Compressed files | `.gz`, `.zst`, `.bz2`, `.xz` holding one file (`orders.csv.gz`, `events.jsonl.zst`, `dump.json.bz2`, `sitemap.xml.xz`) | The inner file's own locator: lines and offsets count in the decompressed text, so they match the plain file. Read as the name without the compression extension (else the gzip header's name, else its bytes); the same size, 250:1 ratio and 3-level limits as archives. |
