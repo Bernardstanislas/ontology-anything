@@ -545,6 +545,8 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 target: t.to_string(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             });
         }
     }

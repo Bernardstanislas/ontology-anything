@@ -784,6 +784,34 @@ fn check_constraint(
     let (ty, _) = c.split_target();
     let prop = c.property();
     match kind {
+        ConstraintKind::Unique if c.properties().len() >= 2 => {
+            // `UNIQUE (a, b)`: the values together; a row missing one of them is not compared.
+            let props = c.properties();
+            let mut seen: HashMap<Vec<String>, &str> = HashMap::new();
+            for (k, id, item) in items_of(schema, ty, entities, relations) {
+                let Some(key) = props
+                    .iter()
+                    .map(|p| item.get(*p).filter(|v| !v.is_null()).map(unique_key))
+                    .collect::<Option<Vec<String>>>()
+                else {
+                    continue;
+                };
+                if let Some(first) = seen.get(&key) {
+                    out.push(violation(
+                        k,
+                        id,
+                        "CONSTRAINT_UNIQUE",
+                        format!(
+                            "'{ty}({})' values ({}) are also used by '{first}'",
+                            props.join(", "),
+                            key.join(", ")
+                        ),
+                    ));
+                } else {
+                    seen.insert(key, id);
+                }
+            }
+        }
         ConstraintKind::Unique => {
             let Some(p) = prop else { return };
             let mut seen: HashMap<String, &str> = HashMap::new();

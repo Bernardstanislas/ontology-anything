@@ -988,6 +988,8 @@ fn relation_def(
         same_as: Vec::new(),
         subclass_of: None,
         disjoint_with: Vec::new(),
+        key_columns: Vec::new(),
+        key_name: None,
     }
 }
 

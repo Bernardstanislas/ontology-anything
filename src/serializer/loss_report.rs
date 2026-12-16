@@ -1065,19 +1065,31 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
                 .filter(|r| !r.disjoint_with.is_empty())
                 .count(),
             ["propertyDisjointWith", "\"disjoint_with\""],
-            "owl:propertyDisjointWith",
+            "owl:propertyDisjointWith axioms",
         ),
         (
             "property_chain",
             constraint_count(ConstraintKind::PropertyChain),
             ["propertyChainAxiom", "\"property_chain\""],
-            "owl:propertyChainAxiom",
+            "owl:propertyChainAxiom axioms",
         ),
         (
             "asymmetric",
             constraint_count(ConstraintKind::Asymmetric),
             ["AsymmetricProperty", "\"asymmetric\""],
-            "owl:AsymmetricProperty",
+            "owl:AsymmetricProperty axioms",
+        ),
+        // A foreign key over several columns: `key_columns` in the schema, or the
+        // `foreign_key` rule `auto_ontology_mcp` keeps on the source Term.
+        (
+            "composite_keys",
+            ir.schema
+                .relation_types
+                .iter()
+                .filter(|r| !r.key_columns.is_empty())
+                .count(),
+            ["\"key_columns\"", "\"foreign_key\""],
+            "the column pairs of multi-column foreign keys",
         ),
     ];
     for (feature, count, marks, axiom) in relation_rules {
@@ -1091,7 +1103,7 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
                 feature: feature.into(),
                 count,
                 severity: "warning".into(),
-                reason: format!("{fmt} format does not carry {axiom} axioms"),
+                reason: format!("{fmt} format does not carry {axiom}"),
             });
         }
     }

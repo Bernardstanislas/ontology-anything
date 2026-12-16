@@ -413,6 +413,8 @@ mod tests {
                 target: "Location".into(),
                 properties: Default::default(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             }],
             constraints: vec![],
         }
@@ -525,6 +527,8 @@ mod tests {
             target: "Location".into(),
             properties: Default::default(),
             cardinality: None,
+            key_columns: Vec::new(),
+            key_name: None,
         });
         let r = apply(
             &mut ir,

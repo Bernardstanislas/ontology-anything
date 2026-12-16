@@ -207,6 +207,8 @@ mod tests {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: Vec::new(),
+            key_columns: Vec::new(),
+            key_name: None,
         }];
         assert_eq!(link_iris(&mut s), 4);
         let iri = |i: usize| s.entity_types[i].iri.clone();

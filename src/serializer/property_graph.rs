@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::auto_ontology_mcp::{store_names, StoreNames};
+use super::auto_ontology_mcp::{relation_key_name, store_names, StoreNames};
 use crate::ir::{Entity, ExtractionMeta, HeldFact, OntologyIR, ProposedExtensions, Relation};
 use crate::schema::{EntityTypeDef, OntologySchema, RelationTypeDef, SchemaConstraint, SchemaMode};
 
@@ -53,7 +53,7 @@ struct EntityTypeOut<'a> {
 #[derive(Serialize)]
 struct SchemaOut<'a> {
     entity_types: Vec<EntityTypeOut<'a>>,
-    relation_types: &'a [RelationTypeDef],
+    relation_types: Cow<'a, [RelationTypeDef]>,
     constraints: &'a [SchemaConstraint],
 }
 
@@ -69,9 +69,34 @@ fn schema_out<'a>(schema: &'a OntologySchema, names: &'a [StoreNames]) -> Schema
                 auto_ontology_mcp: by_type.get(def.name.as_str()).copied(),
             })
             .collect(),
-        relation_types: &schema.relation_types,
+        relation_types: keyed_relations(&schema.relation_types, names),
         constraints: &schema.constraints,
     }
+}
+
+/// The relation types, each multi-column key named as auto-ontology-mcp names it
+/// (`key_name`) when the schema gave its pairs but no name.
+fn keyed_relations<'a>(
+    rels: &'a [RelationTypeDef],
+    names: &[StoreNames],
+) -> Cow<'a, [RelationTypeDef]> {
+    if !rels
+        .iter()
+        .any(|r| !r.key_columns.is_empty() && r.key_name.is_none())
+    {
+        return Cow::Borrowed(rels);
+    }
+    Cow::Owned(
+        rels.iter()
+            .map(|r| {
+                let mut r = r.clone();
+                if r.key_name.is_none() {
+                    r.key_name = relation_key_name(&r, names);
+                }
+                r
+            })
+            .collect(),
+    )
 }
 
 /// Text of a scalar property, so a key stored as a number matches a `name` stored as text.

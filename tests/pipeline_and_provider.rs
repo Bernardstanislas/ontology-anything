@@ -167,6 +167,8 @@ fn strict_schema() -> OntologySchema {
             target: "Project".to_string(),
             properties: BTreeMap::new(),
             cardinality: None,
+            key_columns: Vec::new(),
+            key_name: None,
         }],
         constraints: vec![],
     }

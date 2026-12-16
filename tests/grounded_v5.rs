@@ -139,6 +139,8 @@ fn open_schema() -> OntologySchema {
                 target: "Location".into(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -152,6 +154,8 @@ fn open_schema() -> OntologySchema {
                 target: "Location".into(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -165,6 +169,8 @@ fn open_schema() -> OntologySchema {
                 target: "Location".into(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -178,6 +184,8 @@ fn open_schema() -> OntologySchema {
                 target: "Organization".into(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             },
         ],
         constraints: vec![],

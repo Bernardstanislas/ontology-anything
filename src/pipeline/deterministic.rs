@@ -50,6 +50,8 @@ fn relation_def(name: &str, source: &str, target: &str) -> RelationTypeDef {
         same_as: Vec::new(),
         subclass_of: None,
         disjoint_with: Vec::new(),
+        key_columns: Vec::new(),
+        key_name: None,
     }
 }
 
