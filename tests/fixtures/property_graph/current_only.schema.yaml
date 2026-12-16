@@ -1,0 +1,13 @@
+# One order has one customer (`many_to_one`): a reader that ignores `status` sees two
+# customers on order A-17 and a withdrawn order B-02.
+entity_types:
+  - name: Order
+    keys: [name]
+    properties:
+      name: { type: string, required: true }
+  - name: Customer
+    keys: [name]
+    properties:
+      name: { type: string, required: true }
+relation_types:
+  - { name: PLACED_BY, source: Order, target: Customer, cardinality: many_to_one, description: The customer who placed an order }

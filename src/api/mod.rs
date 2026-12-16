@@ -351,6 +351,9 @@ impl OntologyEngine {
             model_key.push_str("+on_conflict=");
             model_key.push_str(on_conflict.as_str());
         }
+        if options.current_only {
+            model_key.push_str("+current_only");
+        }
         if let Some(create_missing_refs) = options.create_missing_refs {
             model_key.push_str("+create_missing_refs=");
             model_key.push_str(if create_missing_refs { "true" } else { "false" });
@@ -1352,6 +1355,23 @@ fn prepare(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> crate:
     // A relation or entity version that ended where a newer one of its key starts is
     // superseded, whatever strategy read it.
     crate::pipeline::fact_status::settle(&mut ir);
+    if options.current_only {
+        if options.output_format == crate::schema::OutputFormat::PropertyGraph {
+            crate::pipeline::fact_status::keep_current(&mut ir);
+        } else {
+            warn!(
+                format = options.output_format.as_str(),
+                "current_only ignored: it applies to property_graph only"
+            );
+            let note = format!(
+                "current_only applies to property_graph only; {} keeps superseded and retracted facts",
+                options.output_format.as_str()
+            );
+            if !ir.meta.warnings.contains(&note) {
+                ir.meta.warnings.push(note);
+            }
+        }
+    }
     crate::schema::vocab::link_iris(&mut ir.schema);
     for w in &options.schema_warnings {
         if !ir.meta.warnings.contains(w) {

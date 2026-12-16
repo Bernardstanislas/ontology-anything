@@ -10,12 +10,13 @@ ontology-anything extract tests/fixtures/property_graph/team.csv \
 ```
 
 `meta.contract` is `ontology-anything-property-graph` and `meta.contract_version` is
-`1.2`. 1.1 adds `schema.entity_types[].auto_ontology_mcp` (`table` and `columns`, property
+`1.3`. 1.1 adds `schema.entity_types[].auto_ontology_mcp` (`table` and `columns`, property
 name to column name), the names the same input gets in the `auto_ontology_mcp` output.
 1.2 adds both ends to every `held[]` relation: `source_name`, `target_name`,
 `source_type`, `target_type`, and `source_id` / `target_id` when that end is in
 `entities` (an end that was itself held has a name and type but no id). `name`
-(`"A -> B"`) and the other keys stay as they were.
+(`"A -> B"`) and the other keys stay as they were. 1.3 adds `status` (`superseded` or
+`retracted`) and `retracted_reason` to a fact the source corrected or withdrew.
 A relation type from a foreign key over several columns carries `key_columns`
 (`[{"source": "a", "target": "x"}, ...]`, in the key's order) and `key_name`
 (auto-ontology-mcp's `lines(a, b) → pairs(x, y)`). Like the other optional rule keys
@@ -67,6 +68,12 @@ auto-ontology-mcp store export it round-trips through is `../aom/store_export_gr
   ticagrelor` when they are hidden. It also types the prescriber as a `Patient`, so
   `PRESCRIBED` is held as an ordinary `schema_violation`. `tests/direction_check.rs`
   runs it with and without `--check-direction`.
+- `current_only.txt`, `current_only.schema.yaml`, `current_only_plugin.py`: an offline
+  strategy that reads order A-17's `PLACED_BY` (`many_to_one`) to Ann Park as `superseded`
+  by the edge to Ben Cho, and order B-02 as `retracted` with an edge to Carl Diaz.
+  `tests/property_graph_contract.rs` (`current_only_*`) checks that `--current-only` leaves
+  out the Ann Park edge, B-02 and its edge, keeps the rest unchanged and counts the three
+  in `meta.warnings`; without the flag all of them stay.
 
 `owl-rules.ttl` is an OWL schema in Turtle that states every rule `--schema` keeps
 (`rdfs:subClassOf`, `owl:AllDisjointClasses`, cardinality restrictions,
@@ -80,7 +87,8 @@ are. `tests/schema_rules.rs` also runs `held.txt` in `--mode open` beside `stric
 mode withholds the schema, so `TAKES` comes out in the document's direction.
 
 `closed_world/` holds Meta Ontology Lean's closed-world fixtures at `222794eceea112f98627254abd3db0e642a3e94c`
-(MOL-93, read SHACL shapes and check constraints in closed world), copied byte for byte:
+(MOL-93, read SHACL shapes and check constraints in closed world; unchanged at `918be7a`,
+MOL-96), copied byte for byte:
 `shapes.ttl`, `data.ttl` and `property_graph.json` from `Tests/data/closed-world-ok/ontologies/`
 (`shop/shapes.ttl`, `shop/data.ttl`, `staff/property_graph.json`), and `violating/data.ttl` and
 `violating/property_graph.json` from `Tests/data/closed-world/ontologies/`, where Bob has no
@@ -88,5 +96,11 @@ email, Carol has two, order `o2` points at a product with status `lost` and tota
 and Ben Cho has no email. Both folders
 share the same `shapes.ttl`. `tests/property_graph_contract.rs` (`mol_closed_world_fixtures`)
 reads the shapes with `--schema` and checks that both staff documents use only key paths
-`example.json` has. MOL's reader ignores `status`, so a superseded edge counts there as a
-current one.
+`example.json` has. Since MOL-96 the Lean kernel proves a source's whole break list when the
+source has at most 300 facts, facts × (shapes + 1) at most 2,500 and at most 100 breaks;
+`mol_kernel_budget_*` counts the staff document the way MOL's `oaClosedWorld` does (6 facts,
+2 shapes, no break; the violating copy has 5 facts and 1 break) and checks it fits.
+MOL's reader ignores `status`, so a superseded edge counts there as a current one: run with
+`--current-only` to leave retired facts out. `stable_order_*` checks that two runs write
+`entities` and `relations` byte for byte the same, since MOL names a break by its fact's
+position.

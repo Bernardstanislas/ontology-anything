@@ -246,6 +246,10 @@ struct ExtractArgs {
     /// The output itself is unchanged
     #[arg(long)]
     loss_report: bool,
+    /// property_graph only: leave out superseded and retracted facts and the relations
+    /// that end at a left-out entity; the counts go to meta.warnings
+    #[arg(long)]
+    current_only: bool,
     /// Log progress to stderr
     #[arg(short, long)]
     verbose: bool,
@@ -573,6 +577,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
             .verification_policy
             .map(CliVerificationPolicy::into_policy),
         loss_report: args.loss_report,
+        current_only: args.current_only,
         ..Default::default()
     };
 
@@ -1126,6 +1131,21 @@ async fn extract_dir_merged(
     let verification_level = options.verification_level.take();
     let verification_policy = options.verification_policy;
     let user_schema = options.ontology_schema.clone();
+    // Each file is read as a property graph; `current_only` is for the `-f` output, so a
+    // file keeps its retired facts unless that output is a property graph.
+    let ignored_current_only = (options.current_only
+        && target_format != OutputFormat::PropertyGraph)
+        .then(|| {
+            warn!(
+                format = target_format.as_str(),
+                "current_only ignored: it applies to property_graph only"
+            );
+            options.current_only = false;
+            format!(
+                "current_only applies to property_graph only; {} keeps superseded and retracted facts",
+                target_format.as_str()
+            )
+        });
     options.output_format = OutputFormat::PropertyGraph;
     // The report is for the merged graph in the `-f` format, not for each file.
     options.loss_report = false;
@@ -1243,7 +1263,7 @@ async fn extract_dir_merged(
     }
     ontology_engine::ir::resolve_held_ends(&mut merged);
     ontology_engine::schema::vocab::link_iris(&mut merged.schema);
-    for w in &schema_warnings {
+    for w in schema_warnings.iter().chain(&ignored_current_only) {
         if !merged.meta.warnings.contains(w) {
             merged.meta.warnings.push(w.clone());
         }
