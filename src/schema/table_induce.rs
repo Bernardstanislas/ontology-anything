@@ -202,17 +202,17 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
             let Some(tables) = read_tables(&text, &p.input.detected_mime) else {
                 continue;
             };
-            let many = tables.len() > 1;
-            // Tables borrow the part's text; a part with several tables shares it.
-            let text_ref: &str = match &text {
-                Cow::Borrowed(s) => s,
-                Cow::Owned(_) => "",
-            };
+            let n_tables = tables.len();
+            let many = n_tables > 1;
+            // Tables borrow the part's text; text joined from overlapping chunks is
+            // copied for all but the last table, which takes it.
+            let mut text = Some(text);
             for (k, (headers, body)) in tables.into_iter().enumerate() {
-                let text = if text_ref.is_empty() {
-                    Cow::Owned(text.to_string())
-                } else {
-                    Cow::Borrowed(text_ref)
+                let text = match text.as_ref() {
+                    Some(Cow::Borrowed(s)) => Cow::Borrowed(*s),
+                    Some(Cow::Owned(_)) if k + 1 == n_tables => text.take().unwrap_or_default(),
+                    Some(Cow::Owned(o)) => Cow::Owned(o.clone()),
+                    None => Cow::Borrowed(""),
                 };
                 sources.push(Source {
                     text,
@@ -341,6 +341,15 @@ fn parse_cell(s: &str) -> Option<(u32, u32)> {
 }
 
 impl Source<'_> {
+    /// About how many rows the table has (at least as many as it has, for a CSV whose
+    /// quoted cells span lines), to size the fact lists once instead of growing them.
+    fn row_hint(&self) -> usize {
+        match &self.body {
+            Body::Csv => self.text.bytes().filter(|&b| b == b'\n').count() + 1,
+            Body::Parsed(t) => t.rows.len(),
+        }
+    }
+
     /// Streams the rows; `f` returns false to stop. Returns the CSV repair warning.
     fn each_row(&self, mut f: impl FnMut(&[Option<Cell>]) -> bool) -> Option<String> {
         match &self.body {
@@ -743,27 +752,66 @@ pub(crate) fn typed(v: &str, dt: Datatype) -> Option<Value> {
     }
 }
 
+/// The facts read so far. Ids are found by a hash of the id pointing at the fact, not by
+/// a copy of every id: a table of a hundred thousand rows would hold each id twice.
 #[derive(Default)]
 struct Facts {
     entities: Vec<Entity>,
-    index: HashMap<String, usize>,
+    index: HashMap<u64, usize>,
     relations: Vec<Relation>,
-    seen: HashSet<String>,
+    seen: HashMap<u64, usize>,
+    /// Entity and relation ids whose hash an earlier, different id already had
+    /// (practically never).
+    spill_entities: HashSet<String>,
+    spill_relations: HashSet<String>,
+}
+
+fn id_hash(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
 }
 
 impl Facts {
+    fn has_entity(&self, id: &str) -> bool {
+        match self.index.get(&id_hash(id)) {
+            Some(&i) if self.entities[i].id == id => true,
+            Some(_) => self.spill_entities.contains(id),
+            None => false,
+        }
+    }
+
     fn add_entity(&mut self, e: Entity) -> String {
         let id = e.id.clone();
-        if !self.index.contains_key(&id) {
-            self.index.insert(id.clone(), self.entities.len());
-            self.entities.push(e);
+        let h = id_hash(&id);
+        match self.index.get(&h) {
+            None => {
+                self.index.insert(h, self.entities.len());
+                self.entities.push(e);
+            }
+            Some(&i) if self.entities[i].id == id => {}
+            Some(_) => {
+                if self.spill_entities.insert(id.clone()) {
+                    self.entities.push(e);
+                }
+            }
         }
         id
     }
 
     fn add_relation(&mut self, ty: &str, s: &str, t: &str, prov: Provenance) {
         let id = stable_relation_id(ty, s, t);
-        if self.seen.insert(id.clone()) {
+        let h = id_hash(&id);
+        let new = match self.seen.get(&h) {
+            None => {
+                self.seen.insert(h, self.relations.len());
+                true
+            }
+            Some(&i) if self.relations[i].id == id => false,
+            Some(_) => self.spill_relations.insert(id.clone()),
+        };
+        if new {
             self.relations.push(Relation {
                 lineage: Default::default(),
                 status: None,
@@ -832,6 +880,20 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
     info!(tables = sources.len(), "table schema induction started");
     let plans = plan_tables(sources);
     let mut facts = Facts::default();
+    // Sized once from the row count: growing lists of a hundred thousand facts step by
+    // step leaves every smaller copy behind in the allocator's cache.
+    // A dimension adds at most `MAX_DIMENSION_VALUES` entities besides the rows.
+    let (rows, links) = sources.iter().zip(&plans).fold((0, 0), |(r, l), (s, p)| {
+        let n = s.row_hint();
+        (
+            r + n + p.dims.len() * MAX_DIMENSION_VALUES,
+            l + n * (p.dims.len() + p.fks.len()),
+        )
+    });
+    facts.entities.reserve(rows);
+    facts.index.reserve(rows);
+    facts.relations.reserve(links);
+    facts.seen.reserve(links);
     let mut notes: Vec<String> = Vec::new();
     let mut key_maps: Vec<HashMap<(usize, String), String>> =
         (0..sources.len()).map(|_| HashMap::new()).collect();
@@ -903,25 +965,30 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 if value.is_empty() {
                     continue;
                 }
-                let doc = src.doc_at(&idx, c.char_start, line, *i);
-                let mut props = BTreeMap::new();
-                props.insert("name".to_string(), Value::String(value.to_string()));
-                let dim_id = facts.add_entity(Entity {
-                    lineage: Default::default(),
-                    status: None,
-                    retracted_reason: None,
-                    id: stable_entity_id(ty, value),
-                    entity_type: ty.clone(),
-                    properties: props,
-                    aliases: Vec::new(),
-                    provenance: vec![provenance(
-                        idx.slice(c.char_start, c.char_end),
-                        c.char_start,
-                        c.char_end,
-                        doc,
-                    )],
-                    confidence: Some(1.0),
-                });
+                // A dimension value repeats on many rows: its entity is built once, at
+                // its first row, and later rows only link to it.
+                let dim_id = stable_entity_id(ty, value);
+                if !facts.has_entity(&dim_id) {
+                    let doc = src.doc_at(&idx, c.char_start, line, *i);
+                    let mut props = BTreeMap::new();
+                    props.insert("name".to_string(), Value::String(value.to_string()));
+                    facts.add_entity(Entity {
+                        lineage: Default::default(),
+                        status: None,
+                        retracted_reason: None,
+                        id: dim_id.clone(),
+                        entity_type: ty.clone(),
+                        properties: props,
+                        aliases: Vec::new(),
+                        provenance: vec![provenance(
+                            idx.slice(c.char_start, c.char_end),
+                            c.char_start,
+                            c.char_end,
+                            doc,
+                        )],
+                        confidence: Some(1.0),
+                    });
+                }
                 let prov = link_provenance(src, &idx, name_cell, c, line, *i);
                 facts.add_relation(rel, &row_id, &dim_id, prov);
             }

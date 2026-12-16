@@ -275,7 +275,7 @@ pub fn serialize(ir: &OntologyIR) -> String {
         let (l, ev) = provenance_data(&mut out, "n_", &e.provenance);
         written.0 += l;
         written.1 += ev;
-        lineage_data(&mut out, "n_", e.lineage.as_ref());
+        lineage_data(&mut out, "n_", e.lineage.as_deref());
         for (name, k) in &nkeys {
             if let Some(v) = e.properties.get(*name).filter(|v| !v.is_null()) {
                 data(&mut out, "      ", &k.id, &data_text(v, k.kind));
@@ -315,7 +315,7 @@ pub fn serialize(ir: &OntologyIR) -> String {
         let (l, ev) = provenance_data(&mut out, "e_", &r.provenance);
         written.0 += l;
         written.1 += ev;
-        lineage_data(&mut out, "e_", r.lineage.as_ref());
+        lineage_data(&mut out, "e_", r.lineage.as_deref());
         for (name, k) in &ekeys {
             if let Some(v) = r.properties.get(*name).filter(|v| !v.is_null()) {
                 data(&mut out, "      ", &k.id, &data_text(v, k.kind));

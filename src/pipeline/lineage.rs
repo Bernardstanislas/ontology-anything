@@ -61,8 +61,14 @@ impl LineageStamp {
 
     pub fn build(&self, prov: &[Provenance]) -> FactLineage {
         let mut l = self.base.clone();
-        l.accepted_by = accepted_by(prov, self.deterministic, self.decision).into();
+        l.accepted_by = self.accepted_by(prov).into();
         l
+    }
+
+    /// What `accepted_by` says for a fact with provenance `prov`: the only part of a
+    /// stamped lineage that differs from fact to fact.
+    pub fn accepted_by(&self, prov: &[Provenance]) -> &'static str {
+        accepted_by(prov, self.deterministic, self.decision)
     }
 }
 
@@ -79,12 +85,12 @@ pub fn stamp(
     let s = LineageStamp::for_ir(ir, source_blake3, strategy, used, deterministic);
     for e in &mut ir.entities {
         if e.lineage.is_none() {
-            e.lineage = Some(s.build(&e.provenance));
+            e.lineage = Some(Box::new(s.build(&e.provenance)));
         }
     }
     for r in &mut ir.relations {
         if r.lineage.is_none() {
-            r.lineage = Some(s.build(&r.provenance));
+            r.lineage = Some(Box::new(s.build(&r.provenance)));
         }
     }
 }

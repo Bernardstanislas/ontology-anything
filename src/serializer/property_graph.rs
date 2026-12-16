@@ -267,6 +267,35 @@ pub fn to_vec(ir: &OntologyIR) -> Vec<u8> {
     serde_json::to_vec(&g).unwrap_or_default()
 }
 
+/// Bytes `v` takes as compact JSON, counted without keeping them.
+fn json_len<T: Serialize>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
+}
+
+/// About how many bytes `items` take as a JSON array, from up to 64 evenly spread items.
+fn sampled_len<T>(items: &[T], len: impl Fn(&T) -> usize) -> usize {
+    const SAMPLE: usize = 64;
+    if items.is_empty() {
+        return 2;
+    }
+    let k = items.len().min(SAMPLE);
+    let step = items.len() / k;
+    let sampled: usize = (0..k).map(|j| len(&items[j * step])).sum();
+    sampled / k * items.len() + items.len() + 2
+}
+
 /// Consumes `ir` and writes JSON progressively while dropping `entities` and `relations`
 /// as soon as each section is serialized, avoiding peak heap coexistence of full IR + JSON.
 pub fn to_vec_consuming(ir: OntologyIR) -> Vec<u8> {
@@ -280,64 +309,264 @@ pub fn to_vec_consuming_with_lineage(
     lineage: Option<&crate::pipeline::lineage::LineageStamp>,
 ) -> Vec<u8> {
     strip_implied_names(&mut ir);
-    let est = ir.entities.len() * 180 + ir.relations.len() * 160 + 1024;
-    let mut out = Vec::with_capacity(est);
+    // Sized once from a sample of the facts as they will be written: a buffer that grows
+    // by doubling copies itself, and each smaller copy stays resident a while.
+    let stamped = |l: &Option<Box<crate::ir::FactLineage>>, prov: &[crate::ir::Provenance]| match (
+        l, lineage,
+    ) {
+        (None, Some(stamp)) => Some(stamp.build(prov)),
+        _ => None,
+    };
+    let est = sampled_len(&ir.entities, |e| match stamped(&e.lineage, &e.provenance) {
+        Some(l) => json_len(&Entity {
+            lineage: Some(Box::new(l)),
+            ..e.clone()
+        }),
+        None => json_len(e),
+    }) + sampled_len(&ir.relations, |r| {
+        match stamped(&r.lineage, &r.provenance) {
+            Some(l) => json_len(&Relation {
+                lineage: Some(Box::new(l)),
+                ..r.clone()
+            }),
+            None => json_len(r),
+        }
+    }) + 4096;
+    let mut out = Vec::with_capacity(est + est / 16);
+    // Writing into a `Vec` cannot fail.
+    let _ = write_stripped(ir, lineage, &mut out);
+    out
+}
+
+/// Writes the same document as [`to_vec_consuming_with_lineage`] into `out` while
+/// consuming `ir`, so a caller writing to a file never holds the whole document: each
+/// fact is dropped once written.
+pub fn write_consuming_with_lineage<W: std::io::Write + ?Sized>(
+    mut ir: OntologyIR,
+    lineage: Option<&crate::pipeline::lineage::LineageStamp>,
+    out: &mut W,
+) -> std::io::Result<()> {
+    strip_implied_names(&mut ir);
+    write_stripped(ir, lineage, out)
+}
+
+/// Writes facts that get their lineage from a [`LineageStamp`] while they are written.
+/// Stamped lineages differ only in `accepted_by`, so each one is serialized once and
+/// appended to a fact whose last key it is (no `status`, no `retracted_reason`): the same
+/// bytes as stamping the fact and serializing it, without a copy of the lineage per fact.
+///
+/// [`LineageStamp`]: crate::pipeline::lineage::LineageStamp
+struct Stamper<'a> {
+    stamp: Option<&'a crate::pipeline::lineage::LineageStamp>,
+    by_check: Vec<(&'static str, Vec<u8>)>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> Stamper<'a> {
+    fn new(stamp: Option<&'a crate::pipeline::lineage::LineageStamp>) -> Self {
+        Self {
+            stamp,
+            by_check: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The serialized lineage of a fact with provenance `prov`.
+    fn lineage(&mut self, prov: &[crate::ir::Provenance]) -> Option<&[u8]> {
+        let stamp = self.stamp?;
+        let check = stamp.accepted_by(prov);
+        let at = match self.by_check.iter().position(|(c, _)| *c == check) {
+            Some(at) => at,
+            None => {
+                let json = serde_json::to_vec(&stamp.build(prov)).ok()?;
+                self.by_check.push((check, json));
+                self.by_check.len() - 1
+            }
+        };
+        Some(&self.by_check[at].1)
+    }
+
+    /// Writes `fact`, stamping it when it has no lineage. `lineage_last` is true when
+    /// lineage would be its last key: no `status`, no `retracted_reason`.
+    fn write<T: Serialize, W: std::io::Write + ?Sized>(
+        &mut self,
+        out: &mut W,
+        fact: &mut T,
+        lineage_last: bool,
+        prov: impl Fn(&T) -> &[crate::ir::Provenance],
+        set: impl FnOnce(&mut T, crate::ir::FactLineage),
+        has_lineage: bool,
+    ) -> std::io::Result<()> {
+        let Some(stamp) = self.stamp.filter(|_| !has_lineage) else {
+            return serde_json::to_writer(&mut *out, fact).map_err(Into::into);
+        };
+        if !lineage_last {
+            set(fact, stamp.build(prov(fact)));
+            return serde_json::to_writer(&mut *out, fact).map_err(Into::into);
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, fact)?;
+        let res = match (scratch.pop(), self.lineage(prov(fact))) {
+            (Some(b'}'), Some(lineage)) => {
+                out.write_all(&scratch)?;
+                if scratch.len() > 1 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(b"\"lineage\":")?;
+                out.write_all(lineage)?;
+                out.write_all(b"}")
+            }
+            _ => {
+                set(fact, stamp.build(prov(fact)));
+                serde_json::to_writer(&mut *out, fact).map_err(Into::into)
+            }
+        };
+        self.scratch = scratch;
+        res
+    }
+}
+
+fn write_stripped<W: std::io::Write + ?Sized>(
+    mut ir: OntologyIR,
+    lineage: Option<&crate::pipeline::lineage::LineageStamp>,
+    out: &mut W,
+) -> std::io::Result<()> {
     // Names come from the records' properties, so read them before the records go.
     let names = store_names(&ir);
-    out.push(b'{');
-
-    out.extend_from_slice(b"\"entities\":[");
+    let mut stamper = Stamper::new(lineage);
+    out.write_all(b"{\"entities\":[")?;
     for (i, mut e) in std::mem::take(&mut ir.entities).into_iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out.write_all(b",")?;
         }
-        if e.lineage.is_none() {
-            if let Some(stamp) = lineage {
-                e.lineage = Some(stamp.build(&e.provenance));
-            }
-        }
-        let _ = serde_json::to_writer(&mut out, &e);
+        let last = e.status.is_none() && e.retracted_reason.is_none();
+        let has = e.lineage.is_some();
+        stamper.write(
+            out,
+            &mut e,
+            last,
+            |e: &Entity| &e.provenance,
+            |e, l| e.lineage = Some(Box::new(l)),
+            has,
+        )?;
     }
-    out.push(b']');
+    out.write_all(b"]")?;
 
     if !ir.held.is_empty() {
-        out.extend_from_slice(b",\"held\":[");
+        out.write_all(b",\"held\":[")?;
         for (i, h) in std::mem::take(&mut ir.held).into_iter().enumerate() {
             if i > 0 {
-                out.push(b',');
+                out.write_all(b",")?;
             }
-            let _ = serde_json::to_writer(&mut out, &h);
+            serde_json::to_writer(&mut *out, &h)?;
         }
-        out.push(b']');
+        out.write_all(b"]")?;
     }
 
-    out.extend_from_slice(b",\"meta\":");
-    let _ = serde_json::to_writer(&mut out, &meta(&ir.meta));
+    out.write_all(b",\"meta\":")?;
+    serde_json::to_writer(&mut *out, &meta(&ir.meta))?;
 
     let show_proposed =
         ir.meta.schema_mode == SchemaMode::Hybrid || !ir.proposed_extensions.is_empty();
     if show_proposed {
-        out.extend_from_slice(b",\"proposed_extensions\":");
-        let _ = serde_json::to_writer(&mut out, &ir.proposed_extensions);
+        out.write_all(b",\"proposed_extensions\":")?;
+        serde_json::to_writer(&mut *out, &ir.proposed_extensions)?;
     }
 
-    out.extend_from_slice(b",\"relations\":[");
+    out.write_all(b",\"relations\":[")?;
     for (i, mut r) in std::mem::take(&mut ir.relations).into_iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out.write_all(b",")?;
         }
-        if r.lineage.is_none() {
-            if let Some(stamp) = lineage {
-                r.lineage = Some(stamp.build(&r.provenance));
-            }
-        }
-        let _ = serde_json::to_writer(&mut out, &r);
+        let last = r.status.is_none() && r.retracted_reason.is_none();
+        let has = r.lineage.is_some();
+        stamper.write(
+            out,
+            &mut r,
+            last,
+            |r: &Relation| &r.provenance,
+            |r, l| r.lineage = Some(Box::new(l)),
+            has,
+        )?;
     }
-    out.push(b']');
+    out.write_all(b"]")?;
 
-    out.extend_from_slice(b",\"schema\":");
-    let _ = serde_json::to_writer(&mut out, &schema_out(&ir.schema, &names));
+    out.write_all(b",\"schema\":")?;
+    serde_json::to_writer(&mut *out, &schema_out(&ir.schema, &names))?;
+    out.write_all(b"}")
+}
 
-    out.push(b'}');
-    out
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::lineage::{self, LineageStamp};
+
+    fn ir() -> OntologyIR {
+        let fact = |id: &str, verified: bool, extra: serde_json::Value| {
+            let mut v = json!({
+                "id": id, "type": "Person", "properties": {"name": id},
+                "provenance": [{"modality": "text", "evidence": id, "verified": verified}],
+                "confidence": 0.9
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let rel = |id: &str, extra: serde_json::Value| {
+            let mut v = json!({
+                "id": id, "type": "KNOWS", "source_id": "a", "target_id": "b",
+                "properties": {}, "provenance": [{"modality": "text", "verified": true}]
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        serde_json::from_value(json!({
+            "meta": {"input_modality": "text", "schema_mode": "auto", "extraction_strategy": "t",
+                     "cache_hit": false, "provider": "t", "model_used": "m", "elapsed_ms": 3},
+            "schema": {"entity_types": [{"name": "Person"}], "relation_types": []},
+            "entities": [
+                fact("a", true, json!({})),
+                fact("b", false, json!({})),
+                fact("c", true, json!({"status": "superseded"})),
+                fact("d", false, json!({"status": "retracted", "retracted_reason": "withdrawn"})),
+                fact("e", true, json!({"lineage": {"source_blake3": "x", "strategy": "s", "accepted_by": "fuzzy"}})),
+                json!({"id": "f", "type": "Person"})
+            ],
+            "relations": [
+                rel("r1", json!({})),
+                rel("r2", json!({"status": "superseded"})),
+                rel("r3", json!({"lineage": {"source_blake3": "y", "strategy": "s", "accepted_by": "model"}}))
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// Lineage serialized once per check and appended gives the bytes of a fact stamped
+    /// and serialized whole, for facts with and without status, and with their own lineage.
+    #[test]
+    fn lazily_stamped_lineage_writes_the_bytes_of_a_stamped_fact() {
+        for deterministic in [false, true] {
+            let ir = ir();
+            let used = || (vec!["model-a".to_string()], false);
+            let stamp = LineageStamp::for_ir(&ir, "abc123", "grounded_v17", used(), deterministic);
+            let lazy = to_vec_consuming_with_lineage(ir.clone(), Some(&stamp));
+            let mut eager = ir;
+            lineage::stamp(&mut eager, "abc123", "grounded_v17", used(), deterministic);
+            let eager = to_vec_consuming(eager);
+            assert_eq!(
+                String::from_utf8(lazy).unwrap(),
+                String::from_utf8(eager).unwrap()
+            );
+            let mut streamed = Vec::new();
+            write_consuming_with_lineage(self::tests::ir(), Some(&stamp), &mut streamed).unwrap();
+            assert_eq!(
+                streamed,
+                to_vec_consuming_with_lineage(self::tests::ir(), Some(&stamp))
+            );
+        }
+    }
 }

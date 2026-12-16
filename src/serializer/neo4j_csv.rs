@@ -267,7 +267,7 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
                     .unwrap_or_default(),
             ),
         ];
-        row.extend(lineage_cells(e.lineage.as_ref()));
+        row.extend(lineage_cells(e.lineage.as_deref()));
         row.extend(
             cols.iter()
                 .map(|(k, kind)| cell(e.properties.get(*k), *kind)),
@@ -325,7 +325,7 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
                     .unwrap_or_default(),
             ),
         ];
-        row.extend(lineage_cells(r.lineage.as_ref()));
+        row.extend(lineage_cells(r.lineage.as_deref()));
         row.extend(
             rcols
                 .iter()

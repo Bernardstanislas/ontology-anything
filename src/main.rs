@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use ontology_engine::api::grpc::GrpcOntologyService;
 use ontology_engine::api::http;
-use ontology_engine::api::OntologyEngine;
+use ontology_engine::api::{OntologyEngine, OutputSink, SharedSink};
 use ontology_engine::cli;
 use ontology_engine::config::EngineConfig;
 use ontology_engine::pipeline::plugin::{looks_like_path, PluginStrategyConfig};
@@ -20,6 +20,7 @@ use ontology_engine::schema::{
     AomOnConflict, ExecutionMode, ExtractionOptions, OutputFormat, ProviderOptions, SchemaMode,
     VerificationLevel, VerificationPolicy,
 };
+use ontology_engine::serializer::json_bytes::{self, MetaEdit, Summary};
 
 #[derive(Parser)]
 #[command(
@@ -620,18 +621,20 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         {
             url_options.source_uri = Some(input.clone());
         }
-        let mut json = extract_one(
+        let sink = stream_sink(&args);
+        let mut res = extract_one(
             &engine,
-            &dl.bytes,
+            bytes::Bytes::from(dl.bytes),
             dl.filename,
             content_type,
             url_options,
             &args,
+            sink.as_ref(),
         )
         .await?;
-        print_loss_report(&mut json, None);
-        write_json(&args, &json)?;
-        return Ok(exit_for(&[json]));
+        print_loss_report(&mut res, None);
+        write_result(&args, &res, sink.as_ref())?;
+        return Ok(exit_for(&[res.summary]));
     }
     if args.file.is_dir() {
         if args.merge {
@@ -661,22 +664,112 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         .content_type
         .clone()
         .or_else(|| cli::content_type_for(&args.file).map(str::to_string));
-    let mut json = extract_one(&engine, &data, filename, content_type, options, &args).await?;
-    print_loss_report(&mut json, None);
-    write_json(&args, &json)?;
-    Ok(exit_for(&[json]))
+    let sink = stream_sink(&args);
+    let mut res = extract_one(
+        &engine,
+        bytes::Bytes::from(data),
+        filename,
+        content_type,
+        options,
+        &args,
+        sink.as_ref(),
+    )
+    .await?;
+    print_loss_report(&mut res, None);
+    write_result(&args, &res, sink.as_ref())?;
+    Ok(exit_for(&[res.summary]))
+}
+
+/// JSON is indented when asked for, or when printed to a terminal.
+fn pretty_output(args: &ExtractArgs) -> bool {
+    args.pretty || (args.output.is_none() && std::io::stdout().is_terminal())
+}
+
+/// A property graph written compactly is streamed into its destination while it is
+/// serialized, so a large table is never held twice (as facts and as a document).
+fn stream_sink(args: &ExtractArgs) -> Option<SharedSink> {
+    if args.format.output() != OutputFormat::PropertyGraph
+        || args.loss_report
+        || pretty_output(args)
+    {
+        return None;
+    }
+    let writer: Box<dyn Write + Send> = match &args.output {
+        Some(path) => Box::new(LazyFile {
+            path: path.clone(),
+            file: None,
+        }),
+        None => Box::new(std::io::stdout()),
+    };
+    Some(OutputSink::shared(writer))
+}
+
+/// A file created at its first write: a run that fails before writing its result leaves
+/// an existing file as it was.
+struct LazyFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Write for LazyFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            let file = std::fs::File::create(&self.path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot write {}: {e}", self.path.display()),
+                )
+            })?;
+            self.file = Some(file);
+        }
+        self.file.as_mut().map_or(Ok(0), |f| f.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |f| f.flush())
+    }
+}
+
+/// Finishes a result streamed into `sink` with its closing newline, or writes one the
+/// engine handed back as bytes.
+fn write_result(args: &ExtractArgs, res: &Extracted, sink: Option<&SharedSink>) -> AnyResult<()> {
+    match sink.filter(|_| res.streamed) {
+        Some(sink) => {
+            let mut sink = sink.lock().map_err(|_| "output sink poisoned")?;
+            sink.write_all(b"\n")?;
+            sink.flush()?;
+            info!(output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), streamed = true, "output written");
+            Ok(())
+        }
+        None => write_json(args, &res.bytes),
+    }
+}
+
+/// One result as the engine serialized it, and what the CLI reads of it (counts and
+/// `meta` flags), so the document is written as it is and never parsed into a tree.
+struct Extracted {
+    bytes: bytes::Bytes,
+    summary: Summary,
+    /// The result went straight to the output sink; `bytes` is empty.
+    streamed: bool,
 }
 
 /// Takes `meta.loss_report` out of a result (so the output stays what it is without
 /// `--loss-report`) and prints it to stderr as one JSON line, with the file it is for.
-fn print_loss_report(json: &mut serde_json::Value, file: Option<&str>) {
-    let Some(report) = json
-        .get_mut("meta")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|m| m.remove("loss_report"))
+fn print_loss_report(res: &mut Extracted, file: Option<&str>) {
+    if !res.summary.has_loss_report {
+        return;
+    }
+    let Some(report) = json_bytes::meta_field(&res.bytes, "loss_report")
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok())
     else {
         return;
     };
+    if let Some(rest) = json_bytes::edit_meta(&res.bytes, &[MetaEdit::Remove("loss_report")], false)
+    {
+        res.bytes = rest.into();
+    }
+    res.summary.has_loss_report = false;
     write_loss_report(report, file);
 }
 
@@ -699,28 +792,16 @@ fn write_loss_report(report: serde_json::Value, file: Option<&str>) {
 /// Exit status when part of an input could not be extracted (`meta.partial`).
 const EXIT_PARTIAL: u8 = 3;
 
-fn is_partial(json: &serde_json::Value) -> bool {
-    json.pointer("/meta/partial")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
-
 /// Success, or [`EXIT_PARTIAL`] with a note on stderr when any result is partial: the
 /// output was written, but parts of the input are missing from it (see `meta.warnings`
 /// and the `chunk_failed` held facts).
-fn exit_for(results: &[serde_json::Value]) -> ExitCode {
-    let partial = results.iter().filter(|j| is_partial(j)).count();
+fn exit_for(results: &[Summary]) -> ExitCode {
+    let partial = results.iter().filter(|s| s.partial).count();
     if partial == 0 {
         return ExitCode::SUCCESS;
     }
-    for j in results.iter().filter(|j| is_partial(j)) {
-        for w in j
-            .pointer("/meta/warnings")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-        {
+    for s in results.iter().filter(|s| s.partial) {
+        for w in &s.warnings {
             eprintln!("warning: {w}");
         }
     }
@@ -787,12 +868,13 @@ fn verifiers(json: bool) -> AnyResult<ExitCode> {
 
 async fn extract_one(
     engine: &Arc<OntologyEngine>,
-    data: &[u8],
+    data: bytes::Bytes,
     filename: String,
     content_type: Option<String>,
     options: ExtractionOptions,
     args: &ExtractArgs,
-) -> AnyResult<serde_json::Value> {
+    sink: Option<&SharedSink>,
+) -> AnyResult<Extracted> {
     info!(
         file = %filename,
         bytes = data.len(),
@@ -801,22 +883,45 @@ async fn extract_one(
         offline = args.offline,
         "extract started"
     );
-    let json = engine
-        .extract_sync(data, filename.clone(), content_type, options)
-        .await?;
-    let count = |k: &str| {
-        json.get(k)
-            .and_then(|v| v.as_array())
-            .map_or(0, |a| a.len())
+    // The engine's bytes are kept as they are; only counts and `meta` are read from them.
+    let bytes = match sink {
+        Some(sink) => {
+            let res = engine
+                .extract_sync_json_into(data, filename.clone(), content_type, options, sink.clone())
+                .await;
+            // A failed write is reported as the I/O error it is.
+            if let Some(e) = sink.lock().ok().and_then(|mut s| s.take_error()) {
+                return Err(e.into());
+            }
+            res?
+        }
+        None => {
+            engine
+                .extract_sync_json_bytes(data, filename.clone(), content_type, options)
+                .await?
+        }
     };
-    info!(file = %filename, entities = count("entities"), relations = count("relations"), "extract finished");
-    Ok(json)
+    let written = sink.and_then(|s| s.lock().ok()?.take_written());
+    let streamed = written.is_some();
+    let summary = written.unwrap_or_else(|| json_bytes::summarize(&bytes));
+    info!(file = %filename, entities = summary.entities, relations = summary.relations, bytes = bytes.len(), streamed, "extract finished");
+    Ok(Extracted {
+        bytes,
+        summary,
+        streamed,
+    })
 }
 
-fn write_json(args: &ExtractArgs, json: &serde_json::Value) -> AnyResult<()> {
+/// Writes a result: the text of a text format, the files of a multi-file format, or the
+/// JSON document as the engine serialized it (re-indented only for `--pretty`).
+fn write_json(args: &ExtractArgs, json: &[u8]) -> AnyResult<()> {
     let format = args.format.output();
-    if format.is_text() {
-        if let Some((_, content)) = ontology_engine::serializer::envelope_content(json) {
+    let envelope = format
+        .is_text()
+        .then(|| json_bytes::Envelope::read(json))
+        .flatten();
+    if let Some(envelope) = &envelope {
+        if let Some((_, content)) = envelope.text() {
             match &args.output {
                 Some(path) => std::fs::write(path, content)
                     .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
@@ -825,24 +930,33 @@ fn write_json(args: &ExtractArgs, json: &serde_json::Value) -> AnyResult<()> {
             info!(format = format.as_str(), bytes = content.len(), output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), "output written");
             return Ok(());
         }
-        if let (Some(dir), Some(files)) = (
-            &args.output,
-            json.get("files").and_then(serde_json::Value::as_object),
-        ) {
+        if let (Some(dir), Some(files)) = (&args.output, envelope.files.as_ref()) {
             return write_files(dir, files);
         }
     }
-    let pretty = args.pretty || (args.output.is_none() && std::io::stdout().is_terminal());
-    let mut bytes = if pretty {
-        serde_json::to_vec_pretty(json)?
+    let pretty = pretty_output(args);
+    let pretty_bytes;
+    let bytes: &[u8] = if pretty {
+        info!(
+            bytes = json.len(),
+            "pretty output: result re-indented through a JSON tree"
+        );
+        let v: serde_json::Value = serde_json::from_slice(json)?;
+        pretty_bytes = serde_json::to_vec_pretty(&v)?;
+        &pretty_bytes
     } else {
-        serde_json::to_vec(json)?
+        json
     };
-    bytes.push(b'\n');
+    let write = |w: &mut dyn Write| -> std::io::Result<()> {
+        w.write_all(bytes)?;
+        w.write_all(b"\n")?;
+        w.flush()
+    };
     match &args.output {
-        Some(path) => std::fs::write(path, &bytes)
+        Some(path) => std::fs::File::create(path)
+            .and_then(|mut f| write(&mut f))
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
-        None => std::io::stdout().lock().write_all(&bytes)?,
+        None => write(&mut std::io::stdout().lock())?,
     }
     info!(output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), "output written");
     Ok(())
@@ -911,39 +1025,44 @@ async fn extract_dir(
                     .unwrap_or_default();
                 extract_one(
                     engine,
-                    &data,
+                    bytes::Bytes::from(data),
                     name,
                     Some(content_type),
                     options.clone(),
                     args,
+                    None,
                 )
                 .await
                 .map_err(|e| e.to_string())
             }
         };
-        let row = match line {
-            Ok(mut json) => {
-                print_loss_report(&mut json, Some(&rel));
+        match line {
+            Ok(mut res) => {
+                print_loss_report(&mut res, Some(&rel));
                 ok += 1;
-                if is_partial(&json) {
+                if res.summary.partial {
                     partial += 1;
                 }
                 if reuse_schema {
-                    if let Some(s) = schema_of(&json) {
+                    if let Some(s) = schema_of(&res) {
                         info!(file = %rel, entity_types = s.entity_types.len(), relation_types = s.relation_types.len(), "schema of the first file reused for the rest of the folder");
                         options.ontology_schema = Some(s);
                         reuse_schema = false;
                     }
                 }
-                serde_json::json!({ "file": rel, "ontology": json })
+                // `{"file": .., "ontology": ..}` around the engine's bytes as they are.
+                out.write_all(b"{\"file\":")?;
+                serde_json::to_writer(&mut out, &rel)?;
+                out.write_all(b",\"ontology\":")?;
+                out.write_all(&json_bytes::one_line(&res.bytes))?;
+                out.write_all(b"}")?;
             }
             Err(e) => {
                 failed += 1;
                 warn!(file = %rel, error = %e, "file failed");
-                serde_json::json!({ "file": rel, "error": e })
+                serde_json::to_writer(&mut out, &serde_json::json!({ "file": rel, "error": e }))?;
             }
-        };
-        serde_json::to_writer(&mut out, &row)?;
+        }
         out.write_all(b"\n")?;
     }
     out.flush()?;
@@ -1045,26 +1164,27 @@ async fn extract_dir_merged(
                     .unwrap_or_default();
                 extract_one(
                     engine,
-                    &data,
+                    bytes::Bytes::from(data),
                     name,
                     Some(content_type),
                     options.clone(),
                     args,
+                    None,
                 )
                 .await
                 .map_err(|e| e.to_string())
             }
         };
         match res {
-            Ok(json) => {
+            Ok(res) => {
                 if reuse_schema {
-                    if let Some(s) = schema_of(&json) {
+                    if let Some(s) = schema_of(&res) {
                         info!(file = %rel, entity_types = s.entity_types.len(), relation_types = s.relation_types.len(), "schema of the first file reused for the rest of the folder");
                         options.ontology_schema = Some(s);
                         reuse_schema = false;
                     }
                 }
-                match serde_json::from_value::<ontology_engine::ir::OntologyIR>(json) {
+                match serde_json::from_slice::<ontology_engine::ir::OntologyIR>(&res.bytes) {
                     Ok(mut ir) => {
                         ok += 1;
                         stamp_relative_file(&mut ir, &rel);
@@ -1148,8 +1268,9 @@ async fn extract_dir_merged(
         base_iri.as_deref(),
         aom_options,
     );
-    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
     if let Some(ir) = snapshot {
+        // The report checks what the written output kept, so it reads the output back.
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
         let report = ontology_engine::serializer::loss_report::compute_loss_report(
             &ir,
             target_format,
@@ -1157,7 +1278,8 @@ async fn extract_dir_merged(
         );
         write_loss_report(serde_json::to_value(&report)?, None);
     }
-    write_json(args, &json)?;
+    write_json(args, &bytes)?;
+    let summary = json_bytes::summarize(&bytes);
     info!(
         folder = %args.file.display(),
         ok,
@@ -1166,21 +1288,22 @@ async fn extract_dir_merged(
         format = target_format.as_str(),
         "merged folder extract finished"
     );
-    Ok(exit_for(&[json]))
+    Ok(exit_for(&[summary]))
 }
 
 /// The schema an output used (property graph and JSON-LD both carry it), when valid.
-fn schema_of(json: &serde_json::Value) -> Option<ontology_engine::schema::OntologySchema> {
+fn schema_of(res: &Extracted) -> Option<ontology_engine::schema::OntologySchema> {
     // Types read from code, chats or maps without a model say nothing about prose files.
-    if json
-        .pointer("/meta/route")
-        .and_then(serde_json::Value::as_str)
-        == Some("deterministic")
-    {
+    if res.summary.route.as_deref() == Some("deterministic") {
         return None;
     }
-    let s: ontology_engine::schema::OntologySchema =
-        serde_json::from_value(json.get("schema")?.clone()).ok()?;
+    #[derive(serde::Deserialize)]
+    struct SchemaOnly {
+        schema: Option<ontology_engine::schema::OntologySchema>,
+    }
+    let s = serde_json::from_slice::<SchemaOnly>(&res.bytes)
+        .ok()?
+        .schema?;
     s.validate().is_ok().then_some(s)
 }
 

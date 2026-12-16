@@ -2768,12 +2768,12 @@ fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
         aliases: vec![],
         provenance: vec![Provenance::empty(Modality::Text)],
         confidence: Some(0.95),
-        lineage: Some(FactLineage {
+        lineage: Some(Box::new(FactLineage {
             accepted_by: "exact".into(),
             strategy: "grounded_v17".into(),
             models: vec!["mock".into()],
             source_blake3: "deadbeef".into(),
-        }),
+        })),
         status: None,
         retracted_reason: None,
     };

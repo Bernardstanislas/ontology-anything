@@ -235,3 +235,27 @@ impl EngineMetrics {
         )
     }
 }
+
+/// Peak resident memory of this process so far, in bytes (0 where the platform does not
+/// say). Logged with each extraction's stage times so memory regressions show in logs.
+pub fn peak_rss_bytes() -> u64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage writes into a zeroed, correctly sized struct.
+        let ru = unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+            ru
+        };
+        let v = ru.ru_maxrss.max(0) as u64;
+        if cfg!(target_os = "macos") {
+            v
+        } else {
+            v * 1024
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}

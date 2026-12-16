@@ -218,38 +218,44 @@ pub fn preprocess_text(
     let overlap_ratio = cfg.text_overlap_ratio.clamp(0.0, 0.4);
     let overlap_chars = ((max_chars as f32) * overlap_ratio) as usize;
 
-    let char_indices: Vec<(usize, char)> = text.char_indices().collect();
-    let total_chars = char_indices.len();
-
+    // Only one chunk's worth of `(byte, char)` pairs is held at a time: a pair per
+    // character of the whole text is 16 bytes a character, several times the input.
+    let mut window: Vec<(usize, char)> = Vec::with_capacity(max_chars + 1);
     let mut chunks = Vec::new();
     let mut start_char = 0usize;
+    let mut byte_start = 0usize;
     let mut chunk_id = 0usize;
 
-    while start_char < total_chars {
-        let mut end_char = (start_char + max_chars).min(total_chars);
+    loop {
+        window.clear();
+        window.extend(
+            text[byte_start..]
+                .char_indices()
+                .take(max_chars + 1)
+                .map(|(i, c)| (byte_start + i, c)),
+        );
+        // More than `max_chars` characters left: this chunk does not reach the end.
+        let more = window.len() > max_chars;
+        let mut end_rel = window.len().min(max_chars);
 
         // Prefer breaking at paragraph or sentence boundary if not at end of text
-        if end_char < total_chars {
-            let search_floor = start_char + (max_chars * 2 / 3);
+        if more {
+            let search_floor = max_chars * 2 / 3;
             let mut best_break = None;
-            for idx in (search_floor..end_char).rev() {
-                let c = char_indices[idx].1;
+            for idx in (search_floor..end_rel).rev() {
+                let c = window[idx].1;
                 if c == '\n' || c == '.' || c == '!' || c == '?' || c == '。' {
                     best_break = Some(idx + 1);
                     break;
                 }
             }
             if let Some(b) = best_break {
-                end_char = b;
+                end_rel = b;
             }
         }
 
-        let byte_start = char_indices[start_char].0;
-        let byte_end = if end_char < total_chars {
-            char_indices[end_char].0
-        } else {
-            text.len()
-        };
+        let end_char = start_char + end_rel;
+        let byte_end = if more { window[end_rel].0 } else { text.len() };
 
         let slice = &text[byte_start..byte_end];
         chunks.push(MultimodalChunk {
@@ -274,15 +280,17 @@ pub fn preprocess_text(
         });
 
         chunk_id += 1;
-        if end_char >= total_chars {
+        if !more {
             break;
         }
         let next_start = end_char.saturating_sub(overlap_chars);
-        start_char = if next_start <= start_char {
+        let next_start = if next_start <= start_char {
             end_char
         } else {
             next_start
         };
+        byte_start = window[next_start - start_char].0;
+        start_char = next_start;
     }
 
     Ok(PreprocessedInput {
@@ -291,4 +299,92 @@ pub fn preprocess_text(
         duration_ms: None,
         chunks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chunk spans as the chunker computed them before it kept only one window: a
+    /// `(byte, char)` pair for every character of the text.
+    fn reference(
+        text: &str,
+        max_chars: usize,
+        overlap_chars: usize,
+    ) -> Vec<(usize, usize, String)> {
+        let ci: Vec<(usize, char)> = text.char_indices().collect();
+        let total = ci.len();
+        let (mut out, mut start) = (Vec::new(), 0usize);
+        while start < total {
+            let mut end = (start + max_chars).min(total);
+            if end < total {
+                let floor = start + (max_chars * 2 / 3);
+                if let Some(idx) = (floor..end)
+                    .rev()
+                    .find(|&i| matches!(ci[i].1, '\n' | '.' | '!' | '?' | '。'))
+                {
+                    end = idx + 1;
+                }
+            }
+            let b0 = ci[start].0;
+            let b1 = if end < total { ci[end].0 } else { text.len() };
+            out.push((start, end, text[b0..b1].to_string()));
+            if end >= total {
+                break;
+            }
+            let next = end.saturating_sub(overlap_chars);
+            start = if next <= start { end } else { next };
+        }
+        out
+    }
+
+    #[test]
+    fn windowed_chunks_match_the_whole_text_reference() {
+        let mut texts = vec![
+            "a".to_string(),
+            "short text.".to_string(),
+            "x".repeat(200),
+            "x".repeat(201),
+            "x".repeat(1000),
+        ];
+        let mut mixed = String::new();
+        for i in 0..400 {
+            mixed.push_str(&format!("행 {i}, 도시 é{}。 ", i % 7));
+            if i % 9 == 0 {
+                mixed.push('\n');
+            }
+            if i % 13 == 0 {
+                mixed.push_str("Done! Next? ");
+            }
+        }
+        texts.push(mixed);
+        texts.push("order_id,city\n".to_string() + &"ORD-1,Seoul\n".repeat(300));
+        for text in &texts {
+            for (max, ratio) in [(200usize, 0.12f32), (200, 0.0), (250, 0.4), (3000, 0.12)] {
+                let cfg = PreprocessingConfig {
+                    text_chunk_chars: max,
+                    text_overlap_ratio: ratio,
+                    ..PreprocessingConfig::default()
+                };
+                let got = preprocess_text(text.as_bytes(), "text/plain".into(), &cfg).unwrap();
+                let got: Vec<(usize, usize, String)> = got
+                    .chunks
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            c.provenance.char_start.unwrap(),
+                            c.provenance.char_end.unwrap(),
+                            c.text.unwrap(),
+                        )
+                    })
+                    .collect();
+                let overlap = ((max as f32) * ratio) as usize;
+                assert_eq!(
+                    got,
+                    reference(text, max, overlap),
+                    "max {max} ratio {ratio}"
+                );
+            }
+        }
+    }
 }

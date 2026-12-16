@@ -258,34 +258,53 @@ pub fn prebuilt_ir(
                     }
                 }
             }
-            let types: BTreeMap<String, String> = entities
-                .iter()
-                .map(|e| (e.id.clone(), e.entity_type.clone()))
-                .collect();
+            // Borrowed, not copied: a table gives one entity per row.
+            let mut types: HashMap<&str, &str> = HashMap::with_capacity(entities.len());
+            types.extend(
+                entities
+                    .iter()
+                    .map(|e| (e.id.as_str(), e.entity_type.as_str())),
+            );
             let mut new_entity: Vec<String> = Vec::new();
-            for e in &entities {
-                if schema_entity(&schema, &e.entity_type).is_none()
-                    && !new_entity.contains(&e.entity_type)
-                {
-                    new_entity.push(e.entity_type.clone());
+            {
+                let mut checked: HashSet<&str> = HashSet::new();
+                for e in &entities {
+                    let ty = e.entity_type.as_str();
+                    if checked.insert(ty) && schema_entity(&schema, ty).is_none() {
+                        new_entity.push(ty.to_string());
+                    }
                 }
             }
+            // Each (relation type, source type, target type) is looked up in the schema
+            // once; new ones are listed in the order they first appear.
             let mut new_rel: Vec<(String, String, String)> = Vec::new();
-            let mut seen: HashSet<(String, String, String)> = HashSet::new();
-            for r in &mut relations {
-                let (Some(st), Some(tt)) = (
-                    types.get(r.source_id.as_str()),
-                    types.get(r.target_id.as_str()),
-                ) else {
-                    continue;
-                };
-                if let Some(canon) = schema_relation(&schema, &r.relation_type, st, tt) {
-                    r.relation_type = canon.to_string();
-                } else {
-                    let key = (r.relation_type.clone(), st.clone(), tt.clone());
-                    if seen.insert(key.clone()) {
-                        new_rel.push(key);
-                    }
+            let mut canon: Vec<Option<&str>> = Vec::with_capacity(relations.len());
+            {
+                let mut memo: HashMap<(&str, &str, &str), Option<&str>> = HashMap::new();
+                for r in &relations {
+                    let (Some(&st), Some(&tt)) = (
+                        types.get(r.source_id.as_str()),
+                        types.get(r.target_id.as_str()),
+                    ) else {
+                        canon.push(None);
+                        continue;
+                    };
+                    let key = (r.relation_type.as_str(), st, tt);
+                    let c = *memo.entry(key).or_insert_with(|| {
+                        let c = schema_relation(&schema, key.0, st, tt);
+                        if c.is_none() {
+                            new_rel.push((key.0.to_string(), st.to_string(), tt.to_string()));
+                        }
+                        c
+                    });
+                    canon.push(c);
+                }
+            }
+            drop(types);
+            for (r, c) in relations.iter_mut().zip(canon) {
+                match c {
+                    Some(c) if r.relation_type != c => r.relation_type = c.to_string(),
+                    _ => {}
                 }
             }
             if mode == SchemaMode::Hybrid && user.is_some() {

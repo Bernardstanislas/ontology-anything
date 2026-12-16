@@ -473,7 +473,7 @@ pub async fn apply(
                 rejected_entities.insert(e.id);
             }
             Some(_) => {
-                let l = e.lineage.get_or_insert_with(|| lineage.clone());
+                let l = e.lineage.get_or_insert_with(|| Box::new(lineage.clone()));
                 l.accepted_by = check.clone();
                 keep_e.push(e);
             }
@@ -505,7 +505,7 @@ pub async fn apply(
             continue;
         }
         if verdict.is_some() {
-            let l = r.lineage.get_or_insert_with(|| lineage.clone());
+            let l = r.lineage.get_or_insert_with(|| Box::new(lineage.clone()));
             l.accepted_by = check.clone();
         }
         keep_r.push(r);
@@ -538,7 +538,7 @@ pub async fn apply(
                     aliases: Vec::new(),
                     provenance: h.provenance.clone().into_iter().collect(),
                     confidence: h.confidence,
-                    lineage: Some(accepted_lineage.clone()),
+                    lineage: Some(Box::new(accepted_lineage.clone())),
                     status: None,
                     retracted_reason: None,
                 });
@@ -580,7 +580,7 @@ pub async fn apply(
                 properties: Default::default(),
                 provenance: h.provenance.clone().into_iter().collect(),
                 confidence: h.confidence,
-                lineage: Some(accepted_lineage.clone()),
+                lineage: Some(Box::new(accepted_lineage.clone())),
                 status: None,
                 retracted_reason: None,
             });

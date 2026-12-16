@@ -45,8 +45,10 @@ pub struct Provenance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
     /// Image region `[x, y, w, h]` that holds the evidence (OCR span), when known.
+    /// Boxed: most facts have none, and 12 bytes less puts a provenance in a smaller
+    /// allocation class (a table of a hundred thousand rows has as many provenances).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bbox: Option<[u32; 4]>,
+    pub bbox: Option<Box<[u32; 4]>>,
     /// `Some(true)` when the deterministic evidence verifier matched the quote against the
     /// source; `Some(false)` when it did not; `None` for strategies that do not verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,9 +275,10 @@ pub struct Entity {
     /// Calibrated probability (0..1) that this fact is supported by the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
-    /// Where the fact comes from and what let it through; set by the engine.
+    /// Where the fact comes from and what let it through; set by the engine. Boxed: a
+    /// fact without one (until it is written) takes 8 bytes for it, not 96.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage: Option<FactLineage>,
+    pub lineage: Option<Box<FactLineage>>,
     /// `superseded` when the source corrects or replaces this fact, `retracted` when it
     /// withdraws it; absent for a current fact. See [`crate::pipeline::fact_status`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,9 +355,10 @@ pub struct Relation {
     pub provenance: Vec<Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
-    /// Where the fact comes from and what let it through; set by the engine.
+    /// Where the fact comes from and what let it through; set by the engine. Boxed: a
+    /// fact without one (until it is written) takes 8 bytes for it, not 96.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage: Option<FactLineage>,
+    pub lineage: Option<Box<FactLineage>>,
     /// `superseded` when the source corrects or replaces this fact, `retracted` when it
     /// withdraws it; absent for a current fact. See [`crate::pipeline::fact_status`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +571,10 @@ fn norm_name(s: &str) -> String {
 /// types from the matched entity when the strategy did not set them. Run once on the
 /// finished result, after any step that renames ids.
 pub fn resolve_held_ends(ir: &mut OntologyIR) {
+    // Only held relations have ends; without one, no index of the entities is built.
+    if !ir.held.iter().any(|h| h.kind == "relation") {
+        return;
+    }
     let by_id: HashMap<&str, &Entity> = ir.entities.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut by_name: HashMap<String, Vec<&Entity>> = HashMap::new();
     for e in &ir.entities {
