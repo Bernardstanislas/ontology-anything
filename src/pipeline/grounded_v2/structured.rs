@@ -160,9 +160,19 @@ pub fn parse_csv(text: &str) -> Option<Table> {
     parse_undeclared(text).map(|(t, _)| t)
 }
 
-/// The warning for what reading a CSV/TSV table of `text` repaired or left out, as counts
-/// without any cell value. `None` when `text` is no such table or was read as written.
+/// The warning for what reading a table of `text` repaired or left out, as counts
+/// without any cell value: CSV/TSV repairs, and values nested in JSON, JSONL or YAML rows
+/// that a table cell cannot hold. `None` when `text` is no such table or was read as
+/// written.
 pub fn table_warning(text: &str, mime: &str) -> Option<String> {
+    match (csv_warning(text, mime), nested_warning(text, mime)) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The CSV/TSV part of [`table_warning`]: rows and headers repaired, as counts.
+pub fn csv_warning(text: &str, mime: &str) -> Option<String> {
     if csv::is_declared(mime) {
         return csv::declared_notes(text)?.warning();
     }
@@ -176,6 +186,72 @@ pub fn table_warning(text: &str, mime: &str) -> Option<String> {
     let is_csv = !looks_like_prose(text, &table)
         && detect_and_parse(text, mime).is_some_and(|p| p.kind == StructuredKind::Csv);
     is_csv.then_some(warning)
+}
+
+/// Counts, per dotted path, the arrays inside table rows and the nested values beside the
+/// tables of a root object: [`flatten`] makes cells of scalars and nested objects only.
+fn nested_warning(text: &str, mime: &str) -> Option<String> {
+    let kind = detect_and_parse(text, mime)?.kind;
+    let mut lost: BTreeMap<String, usize> = BTreeMap::new();
+    fn rows_in(prefix: &str, v: &Value, lost: &mut BTreeMap<String, usize>) {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    rows_in(&key, child, lost);
+                }
+            }
+            Value::Array(_) => *lost.entry(prefix.to_string()).or_default() += 1,
+            _ => {}
+        }
+    }
+    let root = |root: Value, lost: &mut BTreeMap<String, usize>| match root {
+        Value::Array(items) => items.iter().for_each(|it| rows_in("", it, lost)),
+        Value::Object(map) => {
+            let tables = map.values().any(
+                |v| matches!(v, Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_object)),
+            );
+            for (k, v) in &map {
+                match v {
+                    Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_object) => {
+                        for it in a {
+                            rows_in(k, it, lost);
+                        }
+                    }
+                    Value::Array(a) if a.is_empty() => {}
+                    Value::Array(_) => *lost.entry(k.clone()).or_default() += 1,
+                    Value::Object(_) if tables => *lost.entry(k.clone()).or_default() += 1,
+                    Value::Object(_) => rows_in(k, v, lost),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    };
+    match kind {
+        StructuredKind::Json => root(serde_json::from_str(text).ok()?, &mut lost),
+        StructuredKind::Yaml => root(serde_yaml::from_str(text).ok()?, &mut lost),
+        StructuredKind::Jsonl => {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                rows_in("", &serde_json::from_str::<Value>(line).ok()?, &mut lost);
+            }
+        }
+        _ => return None,
+    }
+    let total: usize = lost.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let list: Vec<String> = lost.iter().map(|(k, n)| format!("`{k}` {n}")).collect();
+    Some(format!(
+        "table: {total} nested value{} not read as cells ({})",
+        if total == 1 { "" } else { "s" },
+        list.join(", ")
+    ))
 }
 
 // ---------------------------------------------------------------------------

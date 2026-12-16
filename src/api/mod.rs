@@ -397,7 +397,31 @@ impl OntologyEngine {
             && options.schema_mode == crate::schema::SchemaMode::Auto
             && crate::schema::table_induce::table_only(&parts);
         if tables && provider.name() == crate::provider::offline::OFFLINE_PROVIDER {
-            info!(file = %filename, "offline: table schema induced without a model");
+            info!(file = %filename, "offline: table or nested-document schema induced without a model");
+            crate::schema::table_induce::induce_parts(&mut parts, &filename, None);
+            return self
+                .run_parts(
+                    parts,
+                    options,
+                    provider,
+                    strategy,
+                    verifier,
+                    filename,
+                    content_hash,
+                    cache_key,
+                )
+                .await;
+        }
+        // Offline with a schema: nested documents (JSON, YAML, TOML, XML) are read as a
+        // tree without a model and fitted to the schema (`strict` holds what does not fit,
+        // `hybrid` proposes it), as tables and code already are.
+        if !tables
+            && options.ontology_schema.is_some()
+            && provider.name() == crate::provider::offline::OFFLINE_PROVIDER
+            && parts.iter().any(crate::schema::tree_induce::is_nested_part)
+            && crate::schema::table_induce::table_only(&parts)
+        {
+            info!(file = %filename, "offline: nested document read without a model and fitted to the schema");
             crate::schema::table_induce::induce_parts(&mut parts, &filename, None);
             return self
                 .run_parts(
@@ -555,7 +579,7 @@ impl OntologyEngine {
                 &mut ir,
             )
             .await?;
-            ir.meta.warnings.extend(table_warning(&part));
+            ir.meta.warnings.extend(table_warning(&part, false));
             drop(part);
             let lazy_lineage = options.output_format == crate::schema::OutputFormat::PropertyGraph
                 && options.known_entities.is_empty()
@@ -667,7 +691,7 @@ impl OntologyEngine {
             if let Some(f) = &part.file {
                 name_file(&mut ir, f);
             }
-            ir.meta.warnings.extend(table_warning(&part));
+            ir.meta.warnings.extend(table_warning(&part, deterministic));
             if !part.warnings.is_empty() {
                 ir.meta.partial = true;
                 ir.meta.warnings.append(&mut part.warnings);
@@ -897,15 +921,27 @@ impl OntologyEngine {
     }
 }
 
-/// What reading the part's CSV/TSV table repaired or left out, the same for every strategy.
-/// A part of a larger input says which sheet or archived file it was.
-fn table_warning(part: &crate::preprocess::LocatedInput) -> Option<String> {
+/// What reading the part's table repaired or left out, the same for every strategy: CSV/TSV
+/// repairs, and (for a table a strategy read) nested values a cell cannot hold. Facts read
+/// without a model (`deterministic`) only get the CSV/TSV repairs: a nested document read
+/// as a tree keeps its nested values. A part of a larger input says which sheet or
+/// archived file it was.
+fn table_warning(part: &crate::preprocess::LocatedInput, deterministic: bool) -> Option<String> {
     if part.input.modality != crate::ir::Modality::Text || part.prebuilt.is_some() {
         return None;
     }
     let text = crate::pipeline::grounded_v5::borrow_full_text(&part.input);
-    let mut warning =
-        crate::pipeline::grounded_v2::structured::table_warning(&text, &part.input.detected_mime)?;
+    let mime = &part.input.detected_mime;
+    let mut warning = if deterministic {
+        let w = crate::pipeline::grounded_v2::structured::csv_warning(&text, mime)?;
+        // A nested document read as a tree was never split into CSV cells.
+        if crate::schema::tree_induce::is_tree_text(&text, mime) {
+            return None;
+        }
+        w
+    } else {
+        crate::pipeline::grounded_v2::structured::table_warning(&text, mime)?
+    };
     if let Some(sheet) = part
         .locator
         .as_ref()

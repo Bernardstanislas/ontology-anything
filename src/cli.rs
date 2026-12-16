@@ -172,7 +172,8 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 
 /// True when the file at `path` is read without a model, so `--offline` needs no
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
-/// is induced from the columns), source code, notebooks, chat exports, calendars,
+/// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
+/// tree), source code, notebooks, chat exports, calendars,
 /// contacts, GeoJSON, GPX and ZIP archives (whose prose files are skipped offline).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
@@ -215,7 +216,8 @@ pub fn reads_without_model(path: &Path) -> bool {
     }
 }
 
-/// True when the file holds only tables, whose schema is induced without a model.
+/// True when the file holds only tables or nested documents, whose schema is induced
+/// without a model.
 #[cfg(feature = "documents")]
 fn is_table_input(data: &[u8], ct: Option<&str>, path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());

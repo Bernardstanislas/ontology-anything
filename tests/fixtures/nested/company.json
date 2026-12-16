@@ -1,0 +1,28 @@
+{
+  "company": {
+    "name": "Acme",
+    "founded": 1999,
+    "public": false,
+    "headquarters": {
+      "city": "Berlin",
+      "opened": "2001-04-12"
+    },
+    "departments": [
+      {
+        "name": "Engineering",
+        "budget": 1250000.5,
+        "employees": [
+          {"name": "Alice", "role": "CTO", "manager": null},
+          {"name": "Bob", "role": "Engineer", "manager": "Alice"}
+        ]
+      },
+      {
+        "name": "Sales",
+        "budget": 400000,
+        "employees": [
+          {"name": "Carol", "role": "Account Executive", "manager": "Alice"}
+        ]
+      }
+    ]
+  }
+}
