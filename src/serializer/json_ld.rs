@@ -412,6 +412,35 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         graph.push(Value::Object(p));
     }
 
+    // Each `different_from` constraint is an `owl:AllDifferent`. Members are typed as the
+    // run's own class (not the public `iri`) and named with `rdfs:label`.
+    let mut individual = 0usize;
+    for (i, c) in ir.schema.constraints.iter().enumerate() {
+        if ConstraintKind::parse(&c.kind) != Some(ConstraintKind::DifferentFrom) {
+            continue;
+        }
+        let members = c.members();
+        if members.len() < 2 {
+            continue;
+        }
+        let mut refs = Vec::with_capacity(members.len());
+        for name in members {
+            individual += 1;
+            let id = format!("{}ind-{individual}", ns.vocab);
+            graph.push(json!({
+                "@id": id,
+                "@type": own_class(&c.target),
+                "rdfs:label": name,
+            }));
+            refs.push(json!({ "@id": id }));
+        }
+        graph.push(json!({
+            "@id": format!("_:ad{i}"),
+            "@type": "owl:AllDifferent",
+            "owl:distinctMembers": { "@list": refs },
+        }));
+    }
+
     let mut root = json!({
         "@context": Value::Object(context),
         "meta": ir.meta,

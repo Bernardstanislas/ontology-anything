@@ -19,7 +19,9 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
-use super::{fold, normalize_properties, SchemaIndex};
+use super::{
+    decimal_comma_column, fold, normalize_properties, parse_number, read_number, SchemaIndex,
+};
 use crate::ir::{Entity, Modality, Provenance, Relation};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
@@ -348,6 +350,24 @@ fn row_prov(text_chars: &[char], cells: &[&Cell]) -> Provenance {
     p
 }
 
+fn is_number(et: Option<&EntityTypeDef>, prop: &str) -> bool {
+    et.and_then(|d| d.properties.get(prop)).is_some_and(|p| {
+        matches!(
+            p.prop_type.to_lowercase().as_str(),
+            "number" | "float" | "integer" | "int"
+        )
+    })
+}
+
+/// The cell's text, or its number when the column writes a decimal comma.
+fn cell_value(c: &Cell, decimal_comma: bool) -> Value {
+    let number = decimal_comma.then(|| read_number(&c.value, true)).flatten();
+    match number {
+        Some((n, _)) => serde_json::json!(n),
+        None => Value::String(c.value.clone()),
+    }
+}
+
 struct Builder<'a> {
     idx: &'a SchemaIndex<'a>,
     mode: SchemaMode,
@@ -404,6 +424,28 @@ impl Builder<'_> {
         let def = self.idx.entity_type(row_ty);
         let keys: Vec<String> = def.map(|d| d.keys.clone()).unwrap_or_default();
         let (mut rows, mut totals) = (0usize, 0usize);
+        // Columns of numbers written with a decimal comma.
+        let commas: Vec<bool> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let numeric = match col {
+                    Col::Prop(p) => is_number(def, p),
+                    Col::EntityProp { owner_col, prop } => match &cols[*owner_col] {
+                        Col::Entity { ty, .. } => is_number(self.idx.entity_type(ty), prop),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                numeric
+                    && decimal_comma_column(
+                        t.rows
+                            .iter()
+                            .filter_map(|r| r.get(i)?.as_ref())
+                            .map(|c| c.value.as_str()),
+                    )
+            })
+            .collect();
         for row in &t.rows {
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
             let label = row.iter().flatten().next();
@@ -431,7 +473,7 @@ impl Builder<'_> {
                         raw.insert("name".into(), Value::String(c.value.clone()));
                     }
                     Col::Prop(p) => {
-                        raw.insert(p.clone(), Value::String(c.value.clone()));
+                        raw.insert(p.clone(), cell_value(c, commas[i]));
                     }
                     Col::Extra(k) if !k.is_empty() => {
                         raw.insert(k.clone(), Value::String(c.value.clone()));
@@ -460,12 +502,12 @@ impl Builder<'_> {
                     continue;
                 };
                 // Collect wide-row properties owned by this referenced entity column.
-                let mut extra_props: Vec<(&str, &Cell)> = Vec::new();
+                let mut extra_props: Vec<(&str, &Cell, bool)> = Vec::new();
                 for (j, other_col) in cols.iter().enumerate() {
                     if let Col::EntityProp { owner_col, prop } = other_col {
                         if *owner_col == i {
                             if let Some(pc) = cell(j) {
-                                extra_props.push((prop.as_str(), pc));
+                                extra_props.push((prop.as_str(), pc, commas[j]));
                             }
                         }
                     }
@@ -481,8 +523,8 @@ impl Builder<'_> {
                         }
                     }
                     let mut ref_cells: Vec<&Cell> = vec![c];
-                    for (prop, pc) in extra_props {
-                        ref_raw.insert(prop.to_string(), Value::String(pc.value.clone()));
+                    for (prop, pc, comma) in extra_props {
+                        ref_raw.insert(prop.to_string(), cell_value(pc, comma));
                         ref_cells.push(pc);
                     }
                     let mut ref_prov = cell_prov(c);
@@ -589,6 +631,12 @@ impl Builder<'_> {
             });
             let (mut cells, mut totals) = (0usize, 0usize);
             let mut labels: HashMap<String, String> = HashMap::new();
+            let comma = decimal_comma_column(
+                t.rows
+                    .iter()
+                    .flat_map(|r| r.iter().skip(1).flatten())
+                    .map(|c| c.value.as_str()),
+            );
             for row in &t.rows {
                 let Some(Some(lc)) = row.first() else {
                     continue;
@@ -605,7 +653,7 @@ impl Builder<'_> {
                     let mut raw = Map::new();
                     raw.insert(label_p.clone(), Value::String(lc.value.clone()));
                     raw.insert(col_p.clone(), Value::String(h.clone()));
-                    raw.insert(value_p.clone(), Value::String(vc.value.clone()));
+                    raw.insert(value_p.clone(), cell_value(vc, comma));
                     raw.insert(
                         "name".into(),
                         Value::String(format!("{} {}", lc.value, h.trim())),
@@ -657,12 +705,8 @@ fn is_pivot(t: &Table) -> bool {
     for row in &t.rows {
         for c in row.iter().skip(1).flatten() {
             all += 1;
-            let v: String = c
-                .value
-                .chars()
-                .filter(|c| !matches!(c, ',' | '$' | '%' | ' '))
-                .collect();
-            if v.parse::<f64>().is_ok() {
+            let words = c.value.chars().any(char::is_alphabetic);
+            if !words && parse_number(&c.value).is_some() {
                 num += 1;
             }
         }

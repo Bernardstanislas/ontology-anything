@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::auto_ontology_mcp::{store_names, StoreNames};
@@ -73,7 +74,122 @@ fn schema_out<'a>(schema: &'a OntologySchema, names: &'a [StoreNames]) -> Schema
     }
 }
 
+/// Text of a scalar property, so a key stored as a number matches a `name` stored as text.
+fn scalar_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn type_named<'a>(schema: &'a OntologySchema, name: &str) -> Option<&'a EntityTypeDef> {
+    schema.entity_types.iter().find(|e| e.name == name)
+}
+
+/// True when `ty` or an ancestor declares `name` itself, rather than receiving the
+/// synthetic property the OWL reader adds.
+fn declares_name(schema: &OntologySchema, ty: &str) -> bool {
+    let mut cur = Some(ty);
+    for _ in 0..=schema.entity_types.len() {
+        let Some(t) = cur else { return false };
+        let Some(et) = type_named(schema, t) else {
+            return false;
+        };
+        if et.properties.contains_key("name") && !et.implied_name {
+            return true;
+        }
+        cur = et.subclass_of.as_deref();
+    }
+    false
+}
+
+fn ancestor_declares_name(schema: &OntologySchema, ty: &str) -> bool {
+    let Some(start) = type_named(schema, ty) else {
+        return false;
+    };
+    start
+        .subclass_of
+        .as_deref()
+        .is_some_and(|p| declares_name(schema, p))
+}
+
+fn keys_of(schema: &OntologySchema, ty: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut cur = Some(ty);
+    for _ in 0..=schema.entity_types.len() {
+        let Some(t) = cur else { break };
+        let Some(et) = type_named(schema, t) else {
+            break;
+        };
+        for k in &et.keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        cur = et.subclass_of.as_deref();
+    }
+    keys
+}
+
+/// Drops a `name` the strict `property_graph` reader would not find in the source file:
+/// the type never declares `name`, and the value is the text of another key. The IR the
+/// caller still holds is left as it is; merge and record titles keep using it.
+fn strip_implied_names(ir: &mut OntologyIR) {
+    if ir.meta.schema_mode != SchemaMode::Strict {
+        return;
+    }
+    if !ir.schema.entity_types.iter().any(|e| e.implied_name) {
+        return;
+    }
+    for e in &mut ir.entities {
+        if declares_name(&ir.schema, &e.entity_type) {
+            continue;
+        }
+        let Some(name) = e.properties.get("name").and_then(scalar_text) else {
+            continue;
+        };
+        let made_from_key = keys_of(&ir.schema, &e.entity_type).iter().any(|k| {
+            k != "name"
+                && e.properties.get(k).and_then(scalar_text).as_deref() == Some(name.as_str())
+        });
+        if made_from_key {
+            e.properties.remove("name");
+        }
+    }
+    let drop_name: Vec<String> = ir
+        .schema
+        .entity_types
+        .iter()
+        .filter(|et| {
+            et.implied_name
+                && !ancestor_declares_name(&ir.schema, &et.name)
+                && et.keys.iter().any(|k| k != "name")
+        })
+        .map(|et| et.name.clone())
+        .collect();
+    for et in &mut ir.schema.entity_types {
+        if drop_name.iter().any(|n| n == &et.name) {
+            et.properties.remove("name");
+        }
+    }
+}
+
+fn publish(ir: &OntologyIR) -> Cow<'_, OntologyIR> {
+    if ir.meta.schema_mode != SchemaMode::Strict
+        || !ir.schema.entity_types.iter().any(|e| e.implied_name)
+    {
+        return Cow::Borrowed(ir);
+    }
+    let mut owned = ir.clone();
+    strip_implied_names(&mut owned);
+    Cow::Owned(owned)
+}
+
 pub fn serialize(ir: &OntologyIR) -> Value {
+    let published = publish(ir);
+    let ir = published.as_ref();
     let names = store_names(ir);
     let mut root = json!({
         "meta": meta(&ir.meta),
@@ -108,6 +224,8 @@ struct Graph<'a> {
 }
 
 pub fn to_vec(ir: &OntologyIR) -> Vec<u8> {
+    let published = publish(ir);
+    let ir = published.as_ref();
     let show_proposed =
         ir.meta.schema_mode == SchemaMode::Hybrid || !ir.proposed_extensions.is_empty();
     let names = store_names(ir);
@@ -134,6 +252,7 @@ pub fn to_vec_consuming_with_lineage(
     mut ir: OntologyIR,
     lineage: Option<&crate::pipeline::lineage::LineageStamp>,
 ) -> Vec<u8> {
+    strip_implied_names(&mut ir);
     let est = ir.entities.len() * 180 + ir.relations.len() * 160 + 1024;
     let mut out = Vec::with_capacity(est);
     // Names come from the records' properties, so read them before the records go.

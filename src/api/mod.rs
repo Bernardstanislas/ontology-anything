@@ -461,6 +461,7 @@ impl OntologyEngine {
                 &mut ir,
             )
             .await?;
+            ir.meta.warnings.extend(table_warning(&part));
             drop(part);
             let lazy_lineage = options.output_format == crate::schema::OutputFormat::PropertyGraph
                 && options.known_entities.is_empty()
@@ -570,6 +571,7 @@ impl OntologyEngine {
             if let Some(f) = &part.file {
                 name_file(&mut ir, f);
             }
+            ir.meta.warnings.extend(table_warning(&part));
             if !part.warnings.is_empty() {
                 ir.meta.partial = true;
                 ir.meta.warnings.append(&mut part.warnings);
@@ -778,6 +780,30 @@ impl OntologyEngine {
     }
 }
 
+/// What reading the part's CSV/TSV table repaired or left out, the same for every strategy.
+/// A part of a larger input says which sheet or archived file it was.
+fn table_warning(part: &crate::preprocess::LocatedInput) -> Option<String> {
+    if part.input.modality != crate::ir::Modality::Text || part.prebuilt.is_some() {
+        return None;
+    }
+    let text = crate::pipeline::grounded_v5::borrow_full_text(&part.input);
+    let mut warning =
+        crate::pipeline::grounded_v2::structured::table_warning(&text, &part.input.detected_mime)?;
+    if let Some(sheet) = part
+        .locator
+        .as_ref()
+        .and_then(|l| l.spans.first())
+        .and_then(|(_, _, loc)| loc.sheet.as_deref())
+    {
+        warning.push_str(&format!(" (sheet {sheet})"));
+    }
+    if let Some(file) = &part.file {
+        warning = format!("{file}: {warning}");
+    }
+    warn!("{warning}");
+    Some(warning)
+}
+
 /// What every result goes through after its strategy: the evidence verifier, layered
 /// verification (`L0`..`L4`), and the source's hash, the same for every strategy and every part.
 struct Post<'a> {
@@ -832,6 +858,24 @@ fn finish_with_lineage(
 ) -> Bytes {
     if !options.known_entities.is_empty() {
         crate::ir::known::apply_known_entities(&mut ir, &options.known_entities);
+    }
+    // A known-entity rename can put two individuals one class declares different onto one
+    // entity. Say so after that rename. The entity stays; only a schema that states the
+    // rule pays for the check.
+    if ir.schema.constraints.iter().any(|c| {
+        crate::schema::ConstraintKind::parse(&c.kind)
+            == Some(crate::schema::ConstraintKind::DifferentFrom)
+    }) {
+        for v in crate::pipeline::validator::validate_graph(
+            &ir.schema,
+            ir.meta.schema_mode,
+            &ir.entities,
+            &ir.relations,
+        ) {
+            if v.code == "CONSTRAINT_DIFFERENT_FROM" && !ir.meta.warnings.contains(&v.message) {
+                ir.meta.warnings.push(v.message);
+            }
+        }
     }
     // After known entities, which may rename ids: ends point at the ids written out.
     crate::ir::resolve_held_ends(&mut ir);

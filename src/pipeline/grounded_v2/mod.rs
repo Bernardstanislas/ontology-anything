@@ -12,6 +12,7 @@
 //! Every candidate passes the deterministic verifier or lands in `held` with a reason.
 
 pub mod compact;
+pub mod csv;
 pub mod dedupe;
 pub mod structured;
 pub mod verify;

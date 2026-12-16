@@ -223,6 +223,10 @@ fn extract(schema: &Path) -> (Value, String) {
 }
 
 /// Drops what only a source can say (IRIs, descriptions) and sorts the type lists.
+///
+/// Strict `property_graph` output also drops a `name` property the OWL reader invented
+/// on a type that already has another key. SQL and JSON Schema state that column, so
+/// the loaded schema (`shape`) still has to agree on it, and this comparison does not.
 fn normalized(mut v: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
@@ -237,6 +241,13 @@ fn normalized(mut v: Value) -> Value {
         }
     }
     strip(&mut v);
+    if let Some(types) = v.get_mut("entity_types").and_then(Value::as_array_mut) {
+        for ty in types {
+            if let Some(props) = ty.get_mut("properties").and_then(Value::as_object_mut) {
+                props.remove("name");
+            }
+        }
+    }
     for key in ["entity_types", "relation_types"] {
         if let Some(a) = v.get_mut(key).and_then(Value::as_array_mut) {
             a.sort_by_key(|x| x["name"].as_str().unwrap_or_default().to_string());

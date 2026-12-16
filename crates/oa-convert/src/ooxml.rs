@@ -444,13 +444,34 @@ fn is_excel_date_fmt(code: &str) -> bool {
     has_date && !has_num
 }
 
-/// Indices into `xl/styles.xml` `<cellXfs>` that format numbers as Excel serial dates.
-fn excel_date_styles(zip: &mut Archive) -> std::collections::HashSet<usize> {
-    let mut out = std::collections::HashSet::new();
+/// How a cell style changes the number a reader of the sheet sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumberStyle {
+    /// An Excel serial date.
+    Date,
+    /// Zeros up to this many digits (`00000` shows 123 as 00123).
+    ZeroPadded(usize),
+}
+
+/// Digits of a format that only pads with zeros: two or more `0` and nothing else.
+fn zero_pad_width(code: &str) -> Option<usize> {
+    (code.len() >= 2 && code.bytes().all(|b| b == b'0')).then_some(code.len())
+}
+
+/// A stored non-negative integer with the zeros its format shows; `None` for any other
+/// value, which stays as stored.
+fn zero_padded(value: &str, width: usize) -> Option<String> {
+    let v = value.trim();
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{v:0>width$}"))
+}
+
+/// The styles of `xl/styles.xml` `<cellXfs>` that show a number as something else, by index.
+fn excel_number_styles(zip: &mut Archive) -> std::collections::HashMap<usize, NumberStyle> {
+    let mut out = std::collections::HashMap::new();
     let Ok(xml) = zip.text("xl/styles.xml") else {
         return out;
     };
-    let mut custom_dates = std::collections::HashSet::new();
+    let mut custom = std::collections::HashMap::new();
     let mut in_cell_xfs = false;
     let mut xf_idx = 0usize;
     let _ = walk(&xml, |ev| match ev {
@@ -461,7 +482,9 @@ fn excel_date_styles(zip: &mut Archive) -> std::collections::HashSet<usize> {
                     ev.attr("formatCode"),
                 ) {
                     if is_excel_date_fmt(code) {
-                        custom_dates.insert(id);
+                        custom.insert(id, NumberStyle::Date);
+                    } else if let Some(width) = zero_pad_width(code) {
+                        custom.insert(id, NumberStyle::ZeroPadded(width));
                     }
                 }
             }
@@ -469,8 +492,10 @@ fn excel_date_styles(zip: &mut Archive) -> std::collections::HashSet<usize> {
             "xf" if in_cell_xfs => {
                 if let Some(id) = ev.attr("numFmtId").and_then(|v| v.parse::<u32>().ok()) {
                     // Built-in Excel date/datetime formats: 14..=22, 45..=47.
-                    if (14..=22).contains(&id) || custom_dates.contains(&id) {
-                        out.insert(xf_idx);
+                    if (14..=22).contains(&id) {
+                        out.insert(xf_idx, NumberStyle::Date);
+                    } else if let Some(style) = custom.get(&id) {
+                        out.insert(xf_idx, *style);
                     }
                 }
                 xf_idx += 1;
@@ -526,7 +551,7 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "xlsx")?;
     let mut doc = Document::new(Format::Xlsx);
     doc.title = core_title(&mut zip);
-    let date_styles = excel_date_styles(&mut zip);
+    let number_styles = excel_number_styles(&mut zip);
 
     let mut shared: Vec<String> = Vec::new();
     if let Ok(xml) = zip.text("xl/sharedStrings.xml") {
@@ -602,7 +627,7 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
         let mut rows: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
         let (mut row_no, mut col_no) = (0u32, 0u32);
         let mut ctype = String::new();
-        let mut is_date_cell = false;
+        let mut number_style: Option<NumberStyle> = None;
         let mut value = String::new();
         let mut in_v = false;
         let mut in_inline = false;
@@ -625,11 +650,11 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
                         None => col_no += 1,
                     }
                     ctype = ev.attr("t").unwrap_or("n").to_string();
-                    is_date_cell = ctype == "n"
-                        && ev
-                            .attr("s")
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .is_some_and(|idx| date_styles.contains(&idx));
+                    number_style = ev
+                        .attr("s")
+                        .filter(|_| ctype == "n")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|idx| number_styles.get(&idx).copied());
                     value.clear();
                 }
                 "v" => in_v = true,
@@ -659,13 +684,16 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
                                 "FALSE".to_string()
                             }
                         }
-                        "n" if is_date_cell => value
-                            .trim()
-                            .parse::<f64>()
-                            .ok()
-                            .and_then(|serial| excel_serial_to_iso(serial, date1904))
-                            .unwrap_or_else(|| value.clone()),
-                        _ => value.clone(),
+                        _ => match number_style {
+                            Some(NumberStyle::Date) => value
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .and_then(|serial| excel_serial_to_iso(serial, date1904)),
+                            Some(NumberStyle::ZeroPadded(width)) => zero_padded(&value, width),
+                            None => None,
+                        }
+                        .unwrap_or_else(|| value.clone()),
                     };
                     if !v.trim().is_empty() {
                         rows.entry(row_no).or_default().insert(col_no, v);
@@ -748,6 +776,27 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_all_zero_formats_pad() {
+        assert_eq!(zero_pad_width("00000"), Some(5));
+        for code in [
+            "0",
+            "0.00",
+            "#,##0",
+            "General",
+            "yyyy-mm-dd",
+            "000-0000",
+            "",
+        ] {
+            assert_eq!(zero_pad_width(code), None, "{code}");
+        }
+        assert_eq!(zero_padded("123", 5).as_deref(), Some("00123"));
+        assert_eq!(zero_padded("1234567", 5).as_deref(), Some("1234567"));
+        for v in ["-5", "1.5", "1E+05", ""] {
+            assert_eq!(zero_padded(v, 5), None, "{v}");
+        }
+    }
 
     #[test]
     fn cell_refs_round_trip() {

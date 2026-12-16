@@ -520,6 +520,7 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 keys: Vec::new(),
                 synonyms: Vec::new(),
                 disjoint_with: Vec::new(),
+                implied_name: false,
             });
         }
     }

@@ -1920,6 +1920,7 @@ fn trilogy_audit_rules_pattern() {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: vec![],
+            implied_name: false,
         }],
         relation_types: vec![],
         constraints: vec![SchemaConstraint {
@@ -2208,6 +2209,7 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: vec![],
+            implied_name: false,
         }],
         relation_types: vec![],
         constraints,
@@ -2423,6 +2425,7 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
             same_as: vec![],
             subclass_of: Some("   ".to_string()),
             disjoint_with: vec!["".to_string(), "  ".to_string()],
+            implied_name: false,
         }],
         relation_types: vec![RelationTypeDef {
             name: "EMPTY_TARGET".to_string(),
@@ -2563,6 +2566,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 same_as: vec![],
                 subclass_of: None,
                 disjoint_with: vec![],
+                implied_name: false,
             },
             EntityTypeDef {
                 name: "Building".into(),
@@ -2575,6 +2579,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 same_as: vec![],
                 subclass_of: None,
                 disjoint_with: vec![],
+                implied_name: false,
             },
         ],
         relation_types: vec![
@@ -2684,6 +2689,7 @@ fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: vec![],
+            implied_name: false,
         }],
         relation_types: vec![],
         constraints: vec![],
@@ -2807,6 +2813,7 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: vec![],
+            implied_name: false,
         }],
         relation_types: vec![],
         constraints: vec![],

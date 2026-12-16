@@ -9,8 +9,10 @@
 //! (`disjoint_with`), `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to
 //! a named term (`same_as`), `owl:hasKey` (`keys`), `owl:oneOf` on a datatype range
 //! (`enum_values`), a QUDT or schema.org unit on a datatype property (`unit`),
-//! `owl:InverseFunctionalProperty` (cardinality), `owl:IrreflexiveProperty` and
-//! cardinality / `someValuesFrom` restrictions a class is a subclass of (`constraints`).
+//! `owl:InverseFunctionalProperty` (cardinality), `owl:IrreflexiveProperty`,
+//! `owl:differentFrom` and `owl:AllDifferent` (`different_from`, when the individuals
+//! share one known class), and cardinality / `someValuesFrom` restrictions a class is a
+//! subclass of (`constraints`).
 //! Other OWL rules (`owl:inverseOf`, classes defined by an `owl:Restriction`, other
 //! property characteristics...) and SHACL shapes cannot be expressed in the schema:
 //! [`schema_from_turtle_with_warnings`] names each kind, its count and its targets, and
@@ -859,6 +861,7 @@ pub(crate) fn schema_from_triples(
                 same_as: Vec::new(),
                 subclass_of: parent.map(|p| class_name(&p)),
                 disjoint_with: Vec::new(),
+                implied_name: true,
             }
         })
         .collect();
@@ -922,8 +925,10 @@ pub(crate) fn schema_from_triples(
                         })
                         .collect::<Vec<_>>()
                 });
+                let property = to_snake(&local);
+                et.implied_name &= property != "name";
                 et.properties.insert(
-                    to_snake(&local),
+                    property,
                     PropertyDef {
                         prop_type: ty.unwrap_or("string").to_string(),
                         required: false,
@@ -1094,7 +1099,9 @@ fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
 /// `owl:disjointWith` and `owl:AllDisjointClasses` -> `disjoint_with`;
 /// `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to a named term ->
 /// `same_as`; `owl:hasKey` -> `keys`; `owl:InverseFunctionalProperty` -> cardinality;
-/// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; and a class's
+/// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; `owl:differentFrom` and
+/// `owl:AllDifferent` (`owl:distinctMembers` or `owl:members`) -> a `different_from`
+/// constraint when the individuals share one known class; and a class's
 /// `rdfs:subClassOf [ a owl:Restriction ]` with a cardinality or `someValuesFrom` on an
 /// object property -> a `relation_count` constraint, or with a minimum of one on a
 /// datatype property -> `required`.
@@ -1429,6 +1436,140 @@ fn read_owl_rules(
             for t in parts {
                 read.insert(t.clone());
             }
+        }
+    }
+
+    // Individuals a class keeps apart: a pair (`owl:differentFrom`) or a list
+    // (`owl:AllDifferent` with `owl:distinctMembers`, else `owl:members`). A member whose
+    // class or name is unknown stays unread. Two classes in one list become one
+    // constraint each. The same class and the same names are stored once.
+    let sub_of = |child: usize, parent: usize| -> bool {
+        let parent_name = entity_types[parent].name.as_str();
+        let mut cur = entity_types[child].subclass_of.clone();
+        for _ in 0..entity_types.len() {
+            let Some(n) = cur else { return false };
+            if n == parent_name {
+                return true;
+            }
+            cur = entity_types
+                .iter()
+                .find(|e| e.name == n)
+                .and_then(|e| e.subclass_of.clone());
+        }
+        false
+    };
+    let class_of = |node: &Term| -> Option<usize> {
+        let mut types: Vec<usize> = triples
+            .iter()
+            .filter(|(s, p, _)| s == node && *p == rdf_type)
+            .filter_map(|(_, _, o)| iri(o).as_deref().and_then(|i| class_at(i, entity_types)))
+            .collect();
+        types.sort();
+        types.dedup();
+        if types.len() <= 1 {
+            return types.pop();
+        }
+        let specific: Vec<usize> = types
+            .iter()
+            .copied()
+            .filter(|&a| !types.iter().any(|&b| b != a && sub_of(b, a)))
+            .collect();
+        (specific.len() == 1).then_some(specific[0])
+    };
+    let ind_name = |node: &Term| -> Option<String> {
+        match node {
+            Term::Iri(i) => {
+                let labels: Vec<Term> = triples
+                    .iter()
+                    .filter(|(s, p, _)| matches!(s, Term::Iri(x) if x == i) && *p == rdfs_label)
+                    .map(|(.., o)| o.clone())
+                    .collect();
+                Some(pick_preferred_literal(&labels).unwrap_or_else(|| local_name(i)))
+            }
+            Term::Blank(id) => Some(format!("_{id}")),
+            Term::Literal { .. } => None,
+        }
+    };
+    let same_members = |c: &SchemaConstraint, target: &str, names: &[String]| {
+        if c.kind != "different_from" || c.target != target {
+            return false;
+        }
+        let mut got: Vec<&str> = c.members();
+        let mut want: Vec<&str> = names.iter().map(String::as_str).collect();
+        got.sort();
+        want.sort();
+        got == want
+    };
+    let store_diff = |constraints: &mut Vec<SchemaConstraint>, class: usize, names: &[String]| {
+        if names.len() < 2 {
+            return false;
+        }
+        let target = entity_types[class].name.clone();
+        if constraints.iter().any(|c| same_members(c, &target, names)) {
+            return true;
+        }
+        constraints.push(SchemaConstraint {
+            kind: "different_from".into(),
+            target,
+            params: json!({ "members": names }),
+        });
+        true
+    };
+
+    let different_from = owl("differentFrom");
+    for t in triples.iter().filter(|(_, p, _)| *p == different_from) {
+        let (Some(a), Some(b)) = (ind_name(&t.0), ind_name(&t.2)) else {
+            continue;
+        };
+        let (Some(ca), Some(cb)) = (class_of(&t.0), class_of(&t.2)) else {
+            continue;
+        };
+        if ca == cb && a != b && store_diff(constraints, ca, &[a, b]) {
+            read.insert(t.clone());
+        }
+    }
+
+    let distinct_members = owl("distinctMembers");
+    let members_pred = owl("members");
+    for t in triples.iter().filter(|(_, p, o)| {
+        *p == rdf_type && matches!(o, Term::Iri(i) if *i == owl("AllDifferent"))
+    }) {
+        let Some(list) = triples
+            .iter()
+            .find(|(s, p, _)| *s == t.0 && (*p == distinct_members || *p == members_pred))
+        else {
+            continue;
+        };
+        // `distinctMembers` wins when both are present.
+        let list = triples
+            .iter()
+            .find(|(s, p, _)| *s == t.0 && *p == distinct_members)
+            .unwrap_or(list);
+        let mut unknown = false;
+        let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
+        for item in list_items(triples, &list.2) {
+            let (Some(name), Some(cls)) = (ind_name(&item), class_of(&item)) else {
+                unknown = true;
+                continue;
+            };
+            match groups.iter_mut().find(|(c, _)| *c == cls) {
+                Some((_, names)) => {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                None => groups.push((cls, vec![name])),
+            }
+        }
+        let mut stored = false;
+        for (cls, names) in &groups {
+            if store_diff(constraints, *cls, names) {
+                stored = true;
+            }
+        }
+        if !unknown && stored {
+            read.insert(t.clone());
+            read.insert(list.clone());
         }
     }
 }

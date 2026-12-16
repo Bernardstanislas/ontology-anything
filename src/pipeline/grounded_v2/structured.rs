@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::schema::OntologySchema;
 
+use super::csv::{self, parse_undeclared};
 use super::verify::normalize;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,8 +71,8 @@ pub fn detect_and_parse(text: &str, mime: &str) -> Option<ParsedStructured> {
             return Some(p);
         }
     }
-    if mime.contains("csv") || mime.contains("tab-separated") {
-        if let Some(t) = parse_csv_min_width(text, 1) {
+    if csv::is_declared(&mime) {
+        if let Some(t) = csv::parse_declared(text) {
             return Some(ParsedStructured {
                 kind: StructuredKind::Csv,
                 tables: vec![t],
@@ -154,138 +155,27 @@ pub fn looks_like_prose(text: &str, table: &Table) -> bool {
     prose
 }
 
-fn detect_delimiter(first_line: &str) -> char {
-    let mut best = (',', 0usize);
-    for d in [',', ';', '\t', '|'] {
-        let mut n = 0;
-        let mut in_q = false;
-        for c in first_line.chars() {
-            if c == '"' {
-                in_q = !in_q;
-            } else if c == d && !in_q {
-                n += 1;
-            }
-        }
-        if n > best.1 {
-            best = (d, n);
-        }
-    }
-    best.0
-}
-
-/// RFC 4180 CSV with quote handling and char offsets. Requires a consistent shape.
+/// Strict CSV for text not declared as one: see [`super::csv::parse_undeclared`].
 pub fn parse_csv(text: &str) -> Option<Table> {
-    parse_csv_min_width(text, 2)
+    parse_undeclared(text).map(|(t, _)| t)
 }
 
-/// [`parse_csv`] that accepts tables of at least `min_width` columns. A single-column table
-/// (a plain list of names) is only accepted when the input is declared as CSV/TSV, since
-/// any prose would otherwise parse as one.
-pub fn parse_csv_min_width(text: &str, min_width: usize) -> Option<Table> {
-    let first_line = text.lines().find(|l| !l.trim().is_empty())?;
-    let delim = detect_delimiter(first_line);
-    let chars: Vec<char> = text.chars().collect();
-    let mut records: Vec<Vec<Cell>> = Vec::new();
-    let mut row: Vec<Cell> = Vec::new();
-    let mut i = 0usize;
-    let mut field = String::new();
-    let mut fstart = 0usize;
-    let mut fend = 0usize;
-    let mut in_q = false;
-    let mut quoted = false;
-    let mut at_field_start = true;
-
-    let finish_field = |row: &mut Vec<Cell>, field: &mut String, fs: usize, fe: usize| {
-        let raw = std::mem::take(field);
-        let lead = raw.len() - raw.trim_start().len();
-        let lead_chars = raw[..lead].chars().count();
-        let val = raw.trim().to_string();
-        let s = fs + lead_chars;
-        row.push(Cell {
-            char_start: s,
-            char_end: s + val.chars().count(),
-            value: val,
-        });
-        let _ = fe;
-    };
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_q {
-            if c == '"' {
-                if chars.get(i + 1) == Some(&'"') {
-                    field.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_q = false;
-                fend = i;
-            } else {
-                field.push(c);
-            }
-            i += 1;
-            continue;
-        }
-        if at_field_start {
-            fstart = i;
-            at_field_start = false;
-            if c == '"' {
-                in_q = true;
-                quoted = true;
-                fstart = i + 1;
-                i += 1;
-                continue;
-            }
-        }
-        if c == delim {
-            finish_field(&mut row, &mut field, fstart, fend);
-            at_field_start = true;
-            quoted = false;
-        } else if c == '\n' || c == '\r' {
-            if !(row.is_empty() && field.trim().is_empty() && !quoted) {
-                finish_field(&mut row, &mut field, fstart, fend);
-                records.push(std::mem::take(&mut row));
-            } else {
-                field.clear();
-            }
-            if c == '\r' && chars.get(i + 1) == Some(&'\n') {
-                i += 1;
-            }
-            at_field_start = true;
-            quoted = false;
-        } else if !quoted {
-            field.push(c);
-        }
-        i += 1;
+/// The warning for what reading a CSV/TSV table of `text` repaired or left out, as counts
+/// without any cell value. `None` when `text` is no such table or was read as written.
+pub fn table_warning(text: &str, mime: &str) -> Option<String> {
+    if csv::is_declared(mime) {
+        return csv::declared_notes(text)?.warning();
     }
-    if !at_field_start || !row.is_empty() {
-        finish_field(&mut row, &mut field, fstart, fend);
-        records.push(row);
-    }
-
-    if records.len() < 2 {
+    if mime.to_ascii_lowercase().contains("markdown")
+        || text.trim_start().starts_with(['{', '[', '<', '|'])
+    {
         return None;
     }
-    let width = records[0].len();
-    if width < min_width.max(1) {
-        return None;
-    }
-    let consistent = records.iter().filter(|r| r.len() == width).count();
-    if consistent * 10 < records.len() * 9 {
-        return None;
-    }
-    let headers: Vec<String> = records[0].iter().map(|c| c.value.clone()).collect();
-    let rows = records
-        .into_iter()
-        .skip(1)
-        .filter(|r| r.len() == width)
-        .map(|r| {
-            r.into_iter()
-                .map(|c| (!c.value.is_empty()).then_some(c))
-                .collect()
-        })
-        .collect();
-    Some(Table { headers, rows })
+    let (table, notes) = parse_undeclared(text)?;
+    let warning = notes.warning()?;
+    let is_csv = !looks_like_prose(text, &table)
+        && detect_and_parse(text, mime).is_some_and(|p| p.kind == StructuredKind::Csv);
+    is_csv.then_some(warning)
 }
 
 // ---------------------------------------------------------------------------

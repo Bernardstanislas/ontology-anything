@@ -414,6 +414,7 @@ fn entity_from_columns(
         same_as: Vec::new(),
         subclass_of: None,
         disjoint_with: Vec::new(),
+        implied_name: false,
     }
 }
 

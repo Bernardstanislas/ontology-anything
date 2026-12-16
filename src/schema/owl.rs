@@ -1339,7 +1339,15 @@ impl Emit {
                 self.add(s, p, o);
             }
             "SameIndividual" => pair(self, &owl("sameAs")),
-            "DifferentIndividuals" => pair(self, &owl("differentFrom")),
+            "DifferentIndividuals" if args.len() == 2 => pair(self, &owl("differentFrom")),
+            // Not transitive, so three or more take one axiom over all of them.
+            "DifferentIndividuals" => {
+                let items: Vec<Term> = args.iter().map(|a| self.term(a)).collect();
+                let l = self.list(items);
+                let b = self.blank();
+                self.add(b.clone(), ty, Term::Iri(owl("AllDifferent")));
+                self.add(b, owl("distinctMembers"), l);
+            }
             "DatatypeDefinition" => {
                 let (a, b) = (t(self, 0), t(self, 1));
                 self.add(a, owl("equivalentClass"), b);

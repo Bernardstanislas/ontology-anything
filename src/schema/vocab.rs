@@ -181,6 +181,7 @@ mod tests {
             same_as: vec![],
             subclass_of: None,
             disjoint_with: Vec::new(),
+            implied_name: false,
         }
     }
 
