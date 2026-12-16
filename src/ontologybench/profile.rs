@@ -8,6 +8,7 @@ use regex::Regex;
 use tracing::debug;
 
 use super::lake::{RawTable, TypeHint};
+use crate::ir::temporal::{self, DayMonthOrder};
 
 /// Ossie datatypes this adapter emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -212,6 +213,55 @@ pub fn profile_column(
     }
 }
 
+/// `HH:MM[:SS[.f]][ AM|PM][offset]` within the clock: hour under 24 (1 to 12 with AM/PM),
+/// minutes and seconds under 60.
+fn clock_ok(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    let twelve = lower.contains("am") || lower.contains("pm");
+    let hms: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, ':' | '.'))
+        .collect();
+    let mut parts = hms
+        .split(':')
+        .map(|p| p.split('.').next().unwrap_or("").parse::<u32>());
+    let (Some(Ok(h)), Some(Ok(m))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let s_ok = parts.next().is_none_or(|s| s.is_ok_and(|s| s < 60));
+    let h_ok = if twelve {
+        (1..=12).contains(&h)
+    } else {
+        h < 24
+    };
+    h_ok && m < 60 && s_ok
+}
+
+/// True when every value of a date or date-time column is a day on the calendar (and a
+/// time on the clock), read with the day-month order the column proves; a column that
+/// proves no order takes either reading. `2024-02-30` makes the column a string.
+fn on_calendar(vals: &[&str]) -> bool {
+    let order = temporal::infer_day_month_order(vals.iter().copied());
+    let orders: &[DayMonthOrder] = match order {
+        DayMonthOrder::Unknown => &[DayMonthOrder::Dmy, DayMonthOrder::Mdy],
+        _ => std::slice::from_ref(&order),
+    };
+    let bad = vals.iter().find(|v| {
+        let (date, time) = match v.find([' ', 'T']) {
+            Some(at) => (&v[..at], Some(v[at + 1..].trim())),
+            None => (&v[..], None),
+        };
+        let day = orders
+            .iter()
+            .any(|o| temporal::parse_date(date, *o).is_some_and(|d| d.len() == 10));
+        !(day && time.is_none_or(clock_ok))
+    });
+    if let Some(v) = bad {
+        debug!(value = %v, order = order.as_str(), "date-shaped column has a value off the calendar; typed as string");
+    }
+    bad.is_none()
+}
+
 fn infer_type(vals: &[&str]) -> Datatype {
     if vals.is_empty() {
         return Datatype::String;
@@ -224,6 +274,10 @@ fn infer_type(vals: &[&str]) -> Datatype {
         Datatype::DateTime,
     ] {
         if vals.iter().all(|v| matches(dt, v)) {
+            let temporal = matches!(dt, Datatype::Date | Datatype::DateTime);
+            if temporal && !on_calendar(vals) {
+                return Datatype::String;
+            }
             return dt;
         }
     }
@@ -232,6 +286,9 @@ fn infer_type(vals: &[&str]) -> Datatype {
         .iter()
         .all(|v| matches(Datatype::Date, v) || matches(Datatype::DateTime, v))
     {
+        if !on_calendar(vals) {
+            return Datatype::String;
+        }
         return Datatype::DateTime;
     }
     // Integers and decimals mixed are decimals.
@@ -680,4 +737,28 @@ pub fn sentinel_summary(profiles: &[TableProfile]) -> HashMap<String, usize> {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_types_dates_only_when_on_the_calendar() {
+        assert_eq!(infer_type(&["2024-02-29", "2024-03-05"]), Datatype::Date);
+        assert_eq!(infer_type(&["2024-02-30", "2024-03-05"]), Datatype::String);
+        assert_eq!(infer_type(&["2023-13-01"]), Datatype::String);
+        assert_eq!(infer_type(&["13/02/2024", "04/02/2024"]), Datatype::Date);
+        // Day-first and month-first proofs in one column leave 13/13 nowhere to go.
+        assert_eq!(infer_type(&["13/13/2024", "01/02/2024"]), Datatype::String);
+        assert_eq!(
+            infer_type(&["2024-03-05 14:30", "2024-03-05 2:30 PM"]),
+            Datatype::DateTime
+        );
+        assert_eq!(infer_type(&["2024-03-05 24:30"]), Datatype::String);
+        assert_eq!(
+            infer_type(&["2024-03-05", "2024-03-05T09:00:00Z"]),
+            Datatype::DateTime
+        );
+    }
 }

@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::identity::name_form;
-use crate::ir::{Entity, Relation};
+use crate::ir::{temporal, Entity, Relation};
 use crate::schema::{
     Cardinality, ConstraintKind, EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef,
     SchemaConstraint, SchemaMode,
@@ -644,6 +644,7 @@ fn check_properties(
             }
             Some(val) if !val.is_null() => {
                 if !value_matches_type(val, &prop_def.prop_type) {
+                    tracing::debug!(kind, id, ty = type_name, property = %prop_name, expected = %prop_def.prop_type, value = %val, "property value does not match its declared type");
                     out.push(violation(
                         kind,
                         id,
@@ -1169,7 +1170,11 @@ pub(crate) fn value_matches_type(val: &Value, prop_type: &str) -> bool {
         return val.is_string();
     }
     match prop_type.to_lowercase().as_str() {
-        "string" | "text" | "date" | "datetime" => val.is_string(),
+        "string" | "text" => val.is_string(),
+        // A date or date-time must be one on the calendar: `next Tuesday` and `2024-02-30`
+        // are strings, not dates.
+        "date" => temporal::is_temporal(val, false),
+        "datetime" => temporal::is_temporal(val, true),
         "integer" | "int" => val.is_i64() || val.is_u64(),
         "number" | "float" => val.is_number(),
         "boolean" | "bool" => val.is_boolean(),
@@ -1192,6 +1197,22 @@ mod tests {
             json!({"id": id, "type": ty, "source_id": s, "target_id": t, "properties": props}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn validator_reads_dates_on_the_calendar() {
+        for (v, ty, ok) in [
+            (json!("2024-03-05"), "date", true),
+            (json!("2024-02-30"), "date", false),
+            (json!("next Tuesday"), "date", false),
+            (json!("2024-03-05T09:00:00+09:00"), "datetime", true),
+            (json!("2024-03-05"), "datetime", true),
+            (json!("yesterday"), "datetime", false),
+            (json!("2024-03-05T24:00"), "datetime", false),
+            (json!(2024), "date", false),
+        ] {
+            assert_eq!(value_matches_type(&v, ty), ok, "{v} as {ty}");
+        }
     }
 
     fn shop_schema() -> OntologySchema {

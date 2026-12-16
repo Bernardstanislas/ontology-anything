@@ -1212,6 +1212,18 @@ mod tests {
     }
 
     #[test]
+    fn table_induce_types_off_calendar_dates_as_strings() {
+        let src = csv_source(
+            "name,joined,born\nAda,2023-13-01,2001-02-03\nBob,2024-03-05,1999-12-31\n",
+            "people",
+        );
+        let s = induce(&[src]).schema.unwrap();
+        let props = &s.entity_types[0].properties;
+        assert_eq!(props["joined"].prop_type, "string");
+        assert_eq!(props["born"].prop_type, "date");
+    }
+
+    #[test]
     fn text_index_maps_chars_bytes_and_lines() {
         let text = "a,é\n가,b\n".repeat(400);
         let idx = TextIndex::new(&text);

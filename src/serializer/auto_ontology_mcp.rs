@@ -19,12 +19,12 @@
 //! a current record comes back from `trilogy ingest` in `stale_facts` instead of
 //! overwriting the newer one.
 
-use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{FactStatus, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
 
@@ -93,31 +93,12 @@ fn column_name(prop: &str) -> String {
 /// - calendar date `YYYY-M-D`/`YYYY-MM-DD` (`-`/`/`/`.` separators) -> `"YYYY-MM-DD"`
 /// - ISO 8601 timestamp (`YYYY-MM-DDTHH:MM...` or `YYYY-MM-DD HH:MM...`, with range checks)
 ///
+/// The reading itself is [`temporal::read_value`], shared with extraction and validation.
+///
 /// Rejects `null`, empty/whitespace strings, booleans, floats, arrays/objects, out-of-range
 /// calendar dates/times, and non-date strings such as `"present"` or `"not-a-date"`.
 pub(crate) fn normalize_temporal(value: &Value) -> Option<String> {
-    match value {
-        Value::Number(n) => {
-            let year = n.as_i64()?;
-            if (1000..=9999).contains(&year) {
-                Some(format!("{year:04}"))
-            } else {
-                None
-            }
-        }
-        Value::String(raw) => normalize_temporal_str(raw),
-        _ => None,
-    }
-}
-
-fn month_last_day(year: i32, month: u32) -> u32 {
-    if month == 12 {
-        return 31;
-    }
-    NaiveDate::from_ymd_opt(year, month + 1, 1)
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day())
-        .unwrap_or(31)
+    temporal::read_value(value, true, DayMonthOrder::Unknown).ok()
 }
 
 /// Normalizes a temporal value to an inclusive start date (`YYYY-MM-DD`).
@@ -144,7 +125,7 @@ pub(crate) fn temporal_end_bound(value: &Value) -> Option<String> {
     } else if norm.len() == 7 {
         let year = norm[..4].parse::<i32>().ok()?;
         let month = norm[5..7].parse::<u32>().ok()?;
-        let last = month_last_day(year, month);
+        let last = temporal::month_last_day(year, month);
         Some(format!("{norm}-{last:02}"))
     } else if norm.len() >= 10 {
         Some(norm[..10].to_string())
@@ -203,169 +184,6 @@ pub(crate) fn relations_temporally_conflict(
         }
     }
     true
-}
-
-fn is_date_sep(b: u8) -> bool {
-    matches!(b, b'-' | b'/' | b'.')
-}
-
-fn parse_ascii_u32(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u32>().ok()
-}
-
-fn parse_calendar_date(s: &str) -> Option<NaiveDate> {
-    if !s.is_ascii() || s.len() < 8 || s.len() > 10 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    if !is_date_sep(bytes[4]) {
-        return None;
-    }
-    let year = parse_ascii_u32(&s[..4])?;
-    if !(1000..=9999).contains(&year) {
-        return None;
-    }
-    let rest = &s[5..];
-    let sep2 = rest.bytes().position(is_date_sep)?;
-    let month_str = &rest[..sep2];
-    let day_str = &rest[sep2 + 1..];
-    if !(1..=2).contains(&month_str.len()) || !(1..=2).contains(&day_str.len()) {
-        return None;
-    }
-    let month = parse_ascii_u32(month_str)?;
-    let day = parse_ascii_u32(day_str)?;
-    NaiveDate::from_ymd_opt(year as i32, month, day)
-}
-
-fn normalize_temporal_input(raw: &str) -> String {
-    raw.nfkc()
-        .map(|c| match c {
-            '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
-            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
-            other => other,
-        })
-        .collect()
-}
-
-fn normalize_temporal_str(raw: &str) -> Option<String> {
-    let normalized = normalize_temporal_input(raw);
-    let s = normalized.trim();
-    if s.is_empty() || !s.is_ascii() {
-        return None;
-    }
-
-    // 4-digit year: "2020"
-    if s.len() == 4 {
-        let year = parse_ascii_u32(s)?;
-        return (1000..=9999).contains(&year).then(|| format!("{year:04}"));
-    }
-
-    // Year-month: "2024-6", "2024/06", "2024.6"
-    if (6..=7).contains(&s.len()) && is_date_sep(s.as_bytes()[4]) {
-        let year = parse_ascii_u32(&s[..4])?;
-        let month = parse_ascii_u32(&s[5..])?;
-        if (1000..=9999).contains(&year) && (1..=12).contains(&month) {
-            return Some(format!("{year:04}-{month:02}"));
-        }
-        return None;
-    }
-
-    // Calendar date: "2024-03-05", "2024/3/5", "2024.3.5"
-    if let Some(date) = parse_calendar_date(s) {
-        return Some(date.format("%Y-%m-%d").to_string());
-    }
-
-    // ISO 8601 timestamp: "YYYY-MM-DDTHH:MM[:SS[.fff]][Z|+HH:MM|-HH:MM]" (or space separator)
-    let split_pos = s.bytes().position(|b| matches!(b, b'T' | b't' | b' '))?;
-    let date_part = &s[..split_pos];
-    let time_tz = &s[split_pos + 1..];
-    if time_tz.is_empty() {
-        return None;
-    }
-    let date = parse_calendar_date(date_part)?;
-
-    let (time_part, tz_norm) = if let Some(stripped) = time_tz
-        .strip_suffix('Z')
-        .or_else(|| time_tz.strip_suffix('z'))
-    {
-        (stripped, Some("Z".to_string()))
-    } else if let Some(tz_pos) = time_tz.bytes().position(|b| matches!(b, b'+' | b'-')) {
-        let sign = &time_tz[tz_pos..tz_pos + 1];
-        let offset = &time_tz[tz_pos + 1..];
-        let (tz_h, tz_m) = if offset.len() == 5 && offset.as_bytes()[2] == b':' {
-            (
-                parse_ascii_u32(&offset[..2])?,
-                parse_ascii_u32(&offset[3..5])?,
-            )
-        } else if offset.len() == 4 {
-            (
-                parse_ascii_u32(&offset[..2])?,
-                parse_ascii_u32(&offset[2..4])?,
-            )
-        } else {
-            return None;
-        };
-        if tz_h > 23 || tz_m > 59 {
-            return None;
-        }
-        (
-            &time_tz[..tz_pos],
-            Some(format!("{sign}{tz_h:02}:{tz_m:02}")),
-        )
-    } else {
-        (time_tz, None)
-    };
-
-    let (hms_part, frac_part) = match time_part.split_once('.') {
-        Some((hms, frac)) => {
-            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (hms, Some(frac))
-        }
-        None => (time_part, None),
-    };
-
-    let mut parts = hms_part.split(':');
-    let h_str = parts.next()?;
-    let m_str = parts.next()?;
-    let s_opt = parts.next();
-    if parts.next().is_some() {
-        return None;
-    }
-    if h_str.len() != 2 || m_str.len() != 2 {
-        return None;
-    }
-    let hour = parse_ascii_u32(h_str)?;
-    let min = parse_ascii_u32(m_str)?;
-    let sec = match s_opt {
-        Some(sec_str) => {
-            if sec_str.len() != 2 {
-                return None;
-            }
-            parse_ascii_u32(sec_str)?
-        }
-        None => {
-            if frac_part.is_some() {
-                return None;
-            }
-            0
-        }
-    };
-    NaiveTime::from_hms_opt(hour, min, sec)?;
-
-    let mut out = format!("{}T{hour:02}:{min:02}:{sec:02}", date.format("%Y-%m-%d"));
-    if let Some(frac) = frac_part {
-        out.push('.');
-        out.push_str(frac);
-    }
-    if let Some(tz) = tz_norm {
-        out.push_str(&tz);
-    }
-    Some(out)
 }
 
 /// A key value in one form across documents: Unicode NFKC, whitespace collapsed.

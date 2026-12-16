@@ -109,6 +109,8 @@ kept as baselines. Pick one with `--strategy grounded_v16`, or with
 - `property_graph`: `entities[]` (`id`, `type`, `properties`, `provenance`) and `relations[]` (`source_id`, `target_id`, `type`). Facts that failed verification are listed under `held` with a reason; report them instead of dropping them.
 - `auto_ontology_mcp`: every top-level key is the argument of an auto-ontology-mcp tool (`entities` → `define_entity`, `records` → `add_records`, `concepts` → `save_concept`, `passages` → `save_passages`, `glossary` → `save_glossary`). `meta.contract_version` names the contract version. The same entity gets the same key and id in every document; storing, merging across documents and SQL are auto-ontology-mcp's job, not this tool's.
 
+- `date` and `datetime` values come out as ISO (`2024-02-04`, `2024-03-05T14:30:00+09:00`; `2024` and `2024-03` stay partial) and only when they are on the calendar. In a table column, `13/02/2024` proves day-first and `02/13/2024` month-first; `04/02/2024` in a column that proves neither, `2024-02-30` and `yesterday` are left out and counted in `meta.warnings` (`Event.day: 1 value(s) not read as date (invalid_date)`).
+
 When you quote a fact to the user, cite its provenance so they can check the source.
 
 ## Setup
