@@ -4,7 +4,10 @@
 //! from, the store names each entity type gets in auto-ontology-mcp (the same as the
 //! `auto_ontology_mcp` output's), and two schema rules checked on the same group's input: the JSON-LD output never
 //! states a rule about a public term, and an OWL schema's unread rules are reported in
-//! `meta.warnings` while the rules it can hold are kept. Offline, no API key.
+//! `meta.warnings` while the rules it can hold are kept. For Meta Ontology Lean's
+//! closed-world check (MOL-96): `--current-only` leaves retired facts out, two runs write
+//! facts in the same order, and the closed-world fixture fits MOL's kernel proof budget.
+//! Offline, no API key.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -15,6 +18,11 @@ use ontology_engine::serializer::property_graph::{CONTRACT, CONTRACT_VERSION};
 const DIR: &str = "tests/fixtures/property_graph";
 
 fn extract(args: &[&str]) -> Value {
+    serde_json::from_slice(&extract_raw(args)).expect("stdout is JSON")
+}
+
+/// The CLI's stdout, as written.
+fn extract_raw(args: &[&str]) -> Vec<u8> {
     let out = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env_remove("OPENROUTER_API_KEY")
@@ -36,7 +44,7 @@ fn extract(args: &[&str]) -> Value {
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+    out.stdout
 }
 
 fn group_b(format: &str) -> Value {
@@ -57,6 +65,21 @@ fn pinned(file: &str) -> Value {
     let raw =
         std::fs::read_to_string(format!("{}/{DIR}/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     serde_json::from_str(&raw).unwrap()
+}
+
+/// `current_only.txt` read by `current_only_plugin.py`: order A-17's PLACED_BY (a
+/// `many_to_one` relation) to Ann Park was corrected to Ben Cho, so that old edge is
+/// `superseded`; order B-02 was withdrawn (`retracted`), with an edge to Carl Diaz.
+fn current_only_run(extra: &[&str]) -> Vec<u8> {
+    let mut args = vec![
+        format!("{DIR}/current_only.txt"),
+        "--schema".into(),
+        format!("{DIR}/current_only.schema.yaml"),
+        "--strategy".into(),
+        format!("{DIR}/current_only_plugin.py"),
+    ];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    extract_raw(&args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// `held.txt` read by `held_plugin.py`, a stand-in for a model that bends facts to the
@@ -505,7 +528,7 @@ fn different_from_contract_copy_matches_meta_ontology_lean() {
     );
 }
 
-/// Meta Ontology Lean (MOL-93, 222794e) checks SHACL shapes and `property_graph`
+/// Meta Ontology Lean (MOL-93 222794e, unchanged at MOL-96 918be7a) checks SHACL shapes and `property_graph`
 /// constraints in closed world. `closed_world/` holds its fixtures: `--schema` reads the
 /// shapes with no warning and keeps every rule as the schema states it, and the staff
 /// `property_graph.json` (and its violating variant) is a `property_graph` document: every
@@ -596,4 +619,517 @@ fn mol_closed_world_fixtures() {
             "{file}: Ben Cho has no email in the violating copy"
         );
     }
+}
+
+fn ids(v: &Value, list: &str) -> Vec<String> {
+    v[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn edges(v: &Value) -> Vec<(String, String, Option<String>)> {
+    v["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["source_id"].as_str().unwrap().to_string(),
+                r["target_id"].as_str().unwrap().to_string(),
+                r["status"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// `--current-only` leaves out the corrected PLACED_BY edge of a `many_to_one` relation,
+/// the retracted order and its edge, keeps every current fact as it was, and states the
+/// counts in `meta.warnings`. The output keeps the contract's keys and version.
+#[test]
+fn current_only_leaves_out_corrected_edges_and_retracted_entities() {
+    let all: Value = serde_json::from_slice(&current_only_run(&[])).unwrap();
+    let cur: Value = serde_json::from_slice(&current_only_run(&["--current-only"])).unwrap();
+    let s = |x: &str| x.to_string();
+
+    // By default the history stays, as contract 1.3 writes it.
+    assert_eq!(ids(&all, "entities"), ["a17", "ann", "ben", "b02", "carl"]);
+    assert_eq!(all["entities"][3]["status"], "retracted");
+    assert_eq!(
+        edges(&all),
+        [
+            (s("a17"), s("ann"), Some(s("superseded"))),
+            (s("a17"), s("ben"), None),
+            (s("b02"), s("carl"), None),
+        ]
+    );
+    assert!(all["meta"]["warnings"].is_null(), "{}", all["meta"]);
+
+    // Only what holds now: one customer for A-17, no B-02.
+    assert_eq!(ids(&cur, "entities"), ["a17", "ann", "ben", "carl"]);
+    assert_eq!(edges(&cur), [(s("a17"), s("ben"), None)]);
+    for list in ["entities", "relations"] {
+        for f in cur[list].as_array().unwrap() {
+            assert!(f.get("status").is_none() && f.get("retracted_reason").is_none());
+        }
+    }
+    // Each kept fact is written exactly as without the flag.
+    for list in ["entities", "relations"] {
+        for f in cur[list].as_array().unwrap() {
+            let same = all[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == f["id"]);
+            assert_eq!(Some(f), same, "{list} {} changed", f["id"]);
+        }
+    }
+    assert_eq!(
+        cur["meta"]["warnings"],
+        serde_json::json!([
+            "current_only: left out 1 superseded or retracted entity, 1 superseded or retracted relation and 1 relation with an end left out"
+        ])
+    );
+    assert_eq!(cur["meta"]["contract_version"], CONTRACT_VERSION);
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&cur), keys(&all));
+    // `meta.warnings` is the run's existing list (empty, so unwritten, by default).
+    let added: Vec<String> = shape_of(&cur)
+        .difference(&shape_of(&all))
+        .cloned()
+        .collect();
+    assert_eq!(
+        added,
+        ["/meta/warnings/[]: string", "/meta/warnings: array"],
+        "--current-only added a key path"
+    );
+}
+
+/// `--current-only` asked of another format is ignored, and says so.
+#[test]
+fn current_only_is_ignored_outside_property_graph() {
+    let out: Value =
+        serde_json::from_slice(&current_only_run(&["--current-only", "-f", "json_ld"])).unwrap();
+    let text = out.to_string();
+    assert!(text.contains("B-02"), "jsonld keeps the retracted order");
+    assert!(
+        text.contains("current_only applies to property_graph only"),
+        "{text}"
+    );
+}
+
+/// Spans of the top-level values of a compact JSON object, by key.
+fn top_level(doc: &[u8]) -> std::collections::BTreeMap<String, &[u8]> {
+    let mut out = std::collections::BTreeMap::new();
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    let (mut key_start, mut key, mut val_start) = (0usize, String::new(), 0usize);
+    for (i, &b) in doc.iter().enumerate() {
+        if in_str {
+            match (esc, b) {
+                (true, _) => esc = false,
+                (false, b'\\') => esc = true,
+                (false, b'"') => {
+                    in_str = false;
+                    if depth == 1 && val_start == 0 {
+                        key = String::from_utf8_lossy(&doc[key_start + 1..i]).into_owned();
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                key_start = i;
+            }
+            b':' if depth == 1 => val_start = i + 1,
+            b'{' | b'[' => depth += 1,
+            // The end of a top-level value: the next key's comma or the closing brace.
+            b',' | b'}' if depth == 1 => {
+                if val_start > 0 {
+                    out.insert(std::mem::take(&mut key), &doc[val_start..i]);
+                    val_start = 0;
+                }
+                if b == b'}' {
+                    depth -= 1;
+                }
+            }
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Meta Ontology Lean (MOL-96) names a closed-world break by the position of its fact in
+/// the graph it reads from `entities` and `relations`, so the same input must write
+/// those arrays in the same order, byte for byte, on every run.
+#[test]
+fn stable_order_same_input_writes_the_same_entities_and_relations() {
+    type Run = Box<dyn Fn() -> Vec<u8>>;
+    let runs: [(&str, Run); 4] = [
+        (
+            "team.csv",
+            Box::new(|| {
+                extract_raw(&[
+                    &format!("{DIR}/team.csv"),
+                    "--schema",
+                    &format!("{DIR}/team.schema.yaml"),
+                ])
+            }),
+        ),
+        ("current_only", Box::new(|| current_only_run(&[]))),
+        (
+            "current_only --current-only",
+            Box::new(|| current_only_run(&["--current-only"])),
+        ),
+        (
+            "held.txt",
+            Box::new(|| {
+                extract_raw(&[
+                    &format!("{DIR}/held.txt"),
+                    "--schema",
+                    &format!("{DIR}/held.schema.yaml"),
+                    "--strategy",
+                    &format!("{DIR}/held_plugin.py"),
+                    "--check-direction",
+                ])
+            }),
+        ),
+    ];
+    for (name, run) in &runs {
+        let (a, b) = (run(), run());
+        let (ta, tb) = (top_level(&a), top_level(&b));
+        for key in ["entities", "relations", "held"] {
+            assert_eq!(
+                ta.get(key),
+                tb.get(key),
+                "{name}: {key} differ between two runs"
+            );
+        }
+        assert!(
+            ta.get("entities").is_some_and(|e| e.len() > 2),
+            "{name}: no entities read"
+        );
+        // The scanner found the arrays the JSON reader finds.
+        let v: Value = serde_json::from_slice(&a).unwrap();
+        let ents: Value = serde_json::from_slice(ta["entities"]).unwrap();
+        assert_eq!(ents, v["entities"], "{name}");
+        let rels: Value = serde_json::from_slice(ta["relations"]).unwrap();
+        assert_eq!(rels, v["relations"], "{name}");
+    }
+}
+
+/// A `property_graph` document as Meta Ontology Lean's closed-world reader takes it
+/// (`oaClosedWorld` in `MetaOntology/Read/Shacl.lean` at 918be7a): its facts, its
+/// shapes and the breaks they find. Written from that reader's behaviour, not its code.
+struct ClosedWorld {
+    facts: Vec<(String, String, String)>,
+    /// (class, path, min, max)
+    shapes: Vec<(String, String, Option<u64>, Option<u64>)>,
+}
+
+/// Trimmed text of a JSON string, when it has any.
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn arr(v: &Value, k: &str) -> Vec<Value> {
+    v[k].as_array().cloned().unwrap_or_default()
+}
+
+/// A cardinality's one name (`n:1` is `many_to_one`).
+fn norm_card(c: &str) -> String {
+    match c.trim().to_lowercase().as_str() {
+        "one_to_one" | "one-to-one" | "1:1" => "one_to_one",
+        "many_to_one" | "many-to-one" | "n:1" | "m:1" => "many_to_one",
+        "one_to_many" | "one-to-many" | "1:n" | "1:m" => "one_to_many",
+        "many_to_many" | "many-to-many" | "n:m" | "m:n" => "many_to_many",
+        "functional" | "single" | "single_valued" => "functional",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// At most one target per source.
+fn single_valued(c: &str) -> bool {
+    matches!(
+        norm_card(c).as_str(),
+        "one_to_one" | "many_to_one" | "functional"
+    )
+}
+
+/// Lean's kernel proof budget (`CwSource.kernelOk`): a larger source stays at the
+/// execution check level.
+const MOL_MAX_FACTS: usize = 300;
+const MOL_MAX_WORK: usize = 2500;
+const MOL_MAX_BREAKS: usize = 100;
+
+impl ClosedWorld {
+    fn read(doc: &Value) -> Option<Self> {
+        let schema = &doc["schema"];
+        let mut facts = Vec::new();
+        let mut shapes = Vec::new();
+        let mut types = BTreeSet::new();
+        for t in arr(schema, "entity_types") {
+            let Some(tn) = t["name"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            types.insert(tn.to_string());
+            if let Some(p) = text(&t["subclass_of"]) {
+                facts.push((
+                    format!("type:{tn}"),
+                    "subClassOf".into(),
+                    format!("type:{p}"),
+                ));
+            }
+            let props: Vec<(String, Value)> = match &t["properties"] {
+                Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => arr(&t, "attributes")
+                    .into_iter()
+                    .filter_map(|a| Some((a["name"].as_str()?.to_string(), a)))
+                    .collect(),
+            };
+            for (pn, pv) in props {
+                if pv["required"] == Value::Bool(true) {
+                    shapes.push((tn.to_string(), pn, Some(1), None));
+                }
+            }
+        }
+        // Relation name -> source type, for each single-valued relation.
+        let mut single = std::collections::BTreeMap::new();
+        for r in arr(schema, "relation_types") {
+            let (Some(rn), Some(src)) = (
+                r["name"].as_str().filter(|s| !s.is_empty()),
+                r["source"].as_str().filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if r["functional"] == Value::Bool(true)
+                || text(&r["cardinality"]).is_some_and(single_valued)
+            {
+                single.insert(rn.to_string(), src.to_string());
+            }
+        }
+        for c in arr(schema, "constraints") {
+            let target = c["target"].as_str().unwrap_or("").trim().to_string();
+            let ps = &c["params"];
+            match c["kind"].as_str().unwrap_or("") {
+                "required" => {
+                    let (tn, pn) = match target.split('.').collect::<Vec<_>>()[..] {
+                        [t, p] => (
+                            t.trim(),
+                            text(&ps["property"]).or(Some(p.trim()).filter(|p| !p.is_empty())),
+                        ),
+                        _ => (target.as_str(), text(&ps["property"])),
+                    };
+                    if let (Some(pn), true) = (pn, types.contains(tn)) {
+                        shapes.push((tn.to_string(), pn.to_string(), Some(1), None));
+                    }
+                }
+                "cardinality" => {
+                    // Only the four named cardinalities count here, not `functional`.
+                    let card = norm_card(text(&ps["cardinality"]).unwrap_or(""));
+                    if matches!(card.as_str(), "one_to_one" | "many_to_one") {
+                        for r in arr(schema, "relation_types") {
+                            if let (true, Some(src)) =
+                                (r["name"] == target.as_str(), r["source"].as_str())
+                            {
+                                single.insert(target.clone(), src.to_string());
+                            }
+                        }
+                    }
+                }
+                "relation_count" => {
+                    let rn = ps["relation"].as_str().unwrap_or("");
+                    let out = ps["direction"].as_str().unwrap_or("out") == "out";
+                    let min = ps["min"].as_u64().filter(|n| *n > 0);
+                    let max = ps["max"].as_u64();
+                    if out
+                        && ps["class"].is_null()
+                        && types.contains(&target)
+                        && !rn.is_empty()
+                        && (min.is_some() || max.is_some())
+                    {
+                        shapes.push((target.clone(), rn.to_string(), min, max));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (rn, src) in single {
+            shapes.push((src, rn, None, Some(1)));
+        }
+        if shapes.is_empty() {
+            return None;
+        }
+        for e in arr(doc, "entities") {
+            let Some(id) = e["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let node = format!("entity:{id}");
+            let ty = e["type"].as_str().unwrap_or("");
+            facts.push((node.clone(), "type".into(), format!("type:{ty}")));
+            let props = if e["properties"].is_object() {
+                &e["properties"]
+            } else {
+                &e["attributes"]
+            };
+            if let Value::Object(m) = props {
+                let mut kvs: Vec<_> = m.iter().collect();
+                kvs.sort_by(|a, b| a.0.cmp(b.0));
+                for (pn, pv) in kvs {
+                    let vs = match pv {
+                        Value::Array(xs) => xs.clone(),
+                        x => vec![x.clone()],
+                    };
+                    for v in vs {
+                        let lit = match &v {
+                            Value::Null => continue,
+                            Value::String(s) => s.trim().to_string(),
+                            other => other.to_string(),
+                        };
+                        if !lit.is_empty() {
+                            facts.push((node.clone(), pn.clone(), format!("lit:{lit}")));
+                        }
+                    }
+                }
+            }
+        }
+        for r in arr(doc, "relations") {
+            let end = |a: &str, b: &str| r[a].as_str().or(r[b].as_str()).unwrap_or("").to_string();
+            let (s, t, rn) = (
+                end("source_id", "source"),
+                end("target_id", "target"),
+                end("type", "relation"),
+            );
+            if !s.is_empty() && !t.is_empty() && !rn.is_empty() {
+                facts.push((format!("entity:{s}"), rn, format!("entity:{t}")));
+            }
+        }
+        Some(Self { facts, shapes })
+    }
+
+    /// Each failing count of each shape on each focus node: a class target takes the
+    /// instances of its subclasses, and values are counted once each.
+    fn breaks(&self) -> usize {
+        let classes_of = |node: &str| {
+            let mut acc: BTreeSet<&str> = self
+                .facts
+                .iter()
+                .filter(|f| f.0 == node && f.1 == "type")
+                .map(|f| f.2.as_str())
+                .collect();
+            loop {
+                let up: Vec<&str> = self
+                    .facts
+                    .iter()
+                    .filter(|f| f.1 == "subClassOf" && acc.contains(f.0.as_str()))
+                    .map(|f| f.2.as_str())
+                    .filter(|c| !acc.contains(c))
+                    .collect();
+                if up.is_empty() {
+                    return acc;
+                }
+                acc.extend(up);
+            }
+        };
+        let nodes: BTreeSet<&str> = self
+            .facts
+            .iter()
+            .filter(|f| f.1 == "type")
+            .map(|f| f.0.as_str())
+            .collect();
+        let mut n = 0;
+        for (class, path, min, max) in &self.shapes {
+            let class = format!("type:{class}");
+            for node in nodes
+                .iter()
+                .filter(|v| classes_of(v).contains(class.as_str()))
+            {
+                let vals: BTreeSet<&str> = self
+                    .facts
+                    .iter()
+                    .filter(|f| f.0 == *node && &f.1 == path)
+                    .map(|f| f.2.as_str())
+                    .collect();
+                n += usize::from(min.is_some_and(|m| (vals.len() as u64) < m));
+                n += usize::from(max.is_some_and(|m| vals.len() as u64 > m));
+            }
+        }
+        n
+    }
+
+    fn kernel_ok(&self) -> bool {
+        let n = self.facts.len();
+        n <= MOL_MAX_FACTS
+            && n * (self.shapes.len() + 1) <= MOL_MAX_WORK
+            && self.breaks() <= MOL_MAX_BREAKS
+    }
+}
+
+/// The closed-world fixture is one Meta Ontology Lean source within its kernel proof
+/// budget (at most 300 facts, facts x (shapes + 1) at most 2500, at most 100 breaks), so
+/// MOL-96 proves its whole break list rather than only running the check. The same
+/// count shows `--current-only` clearing the `many_to_one` break a corrected edge makes
+/// for a reader that ignores `status`.
+#[test]
+fn mol_kernel_budget_closed_world_fixture_is_within_the_proof_budget() {
+    for (file, want_breaks) in [
+        ("property_graph.json", 0),
+        ("violating/property_graph.json", 1),
+    ] {
+        let doc = pinned(&format!("closed_world/{file}"));
+        let cw = ClosedWorld::read(&doc).unwrap_or_else(|| panic!("{file}: no shapes"));
+        // 2 employees x (type + name + email); `name` and `email` required.
+        let want_facts = if want_breaks == 0 { 6 } else { 5 };
+        assert_eq!(cw.facts.len(), want_facts, "{file}: {:?}", cw.facts);
+        assert_eq!(cw.shapes.len(), 2, "{file}: {:?}", cw.shapes);
+        assert_eq!(cw.breaks(), want_breaks, "{file}");
+        assert!(
+            cw.kernel_ok(),
+            "{file}: {} facts x ({} shapes + 1) is past MOL's kernel budget",
+            cw.facts.len(),
+            cw.shapes.len()
+        );
+    }
+
+    let all: Value = serde_json::from_slice(&current_only_run(&[])).unwrap();
+    let cur: Value = serde_json::from_slice(&current_only_run(&["--current-only"])).unwrap();
+    let (all, cur) = (
+        ClosedWorld::read(&all).unwrap(),
+        ClosedWorld::read(&cur).unwrap(),
+    );
+    assert_eq!(
+        all.breaks(),
+        1,
+        "A-17 has two customers when status is ignored"
+    );
+    assert_eq!(
+        cur.breaks(),
+        0,
+        "--current-only leaves one customer per order"
+    );
+    assert!(all.kernel_ok() && cur.kernel_ok());
+    assert!(cur.facts.len() < all.facts.len());
+}
+
+/// The budget itself: one fact past either bound leaves the kernel.
+#[test]
+fn mol_kernel_budget_bounds_match_kernel_ok() {
+    let cw = |facts: usize, shapes: usize| ClosedWorld {
+        facts: (0..facts)
+            .map(|i| (format!("entity:{i}"), "p".into(), "lit:x".into()))
+            .collect(),
+        shapes: (0..shapes)
+            .map(|i| (format!("T{i}"), "p".into(), Some(1), None))
+            .collect(),
+    };
+    assert!(cw(300, 7).kernel_ok()); // 300 x 8 = 2400
+    assert!(!cw(301, 0).kernel_ok());
+    assert!(cw(250, 9).kernel_ok()); // 250 x 10 = 2500
+    assert!(!cw(251, 9).kernel_ok());
 }

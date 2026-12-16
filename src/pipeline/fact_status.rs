@@ -522,6 +522,90 @@ pub fn settle(ir: &mut OntologyIR) -> Settled {
     settled
 }
 
+/// What [`keep_current`] left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Entities with a `status` (`superseded` or `retracted`).
+    pub entities: usize,
+    /// Relations with a `status`.
+    pub relations: usize,
+    /// Current relations with an end among the entities left out.
+    pub dangling: usize,
+}
+
+impl LeftOut {
+    pub fn total(&self) -> usize {
+        self.entities + self.relations + self.dangling
+    }
+}
+
+/// Keeps only the facts that hold now (`current_only`): drops every entity and relation
+/// with a `status`, then every relation with an end among the dropped entities. A held
+/// relation's end id that named a dropped entity is cleared, as for an end that was never
+/// in `entities`. The rest keep their order. When anything was dropped, the counts go to
+/// `meta.warnings`, so the output's keys stay those of the contract.
+pub fn keep_current(ir: &mut OntologyIR) -> LeftOut {
+    let mut gone: std::collections::HashSet<String> = std::collections::HashSet::new();
+    ir.entities.retain(|e| {
+        if e.status.is_none() {
+            return true;
+        }
+        gone.insert(e.id.clone());
+        false
+    });
+    let mut out = LeftOut {
+        entities: gone.len(),
+        ..Default::default()
+    };
+    // An id a current entity still has (two versions sharing one id) is not gone.
+    for e in &ir.entities {
+        gone.remove(&e.id);
+    }
+    ir.relations.retain(|r| {
+        if r.status.is_some() {
+            out.relations += 1;
+            false
+        } else if gone.contains(&r.source_id) || gone.contains(&r.target_id) {
+            out.dangling += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if !gone.is_empty() {
+        for h in ir.held.iter_mut().filter(|h| h.kind == "relation") {
+            for id in [&mut h.ends.source_id, &mut h.ends.target_id] {
+                if id.as_ref().is_some_and(|i| gone.contains(i)) {
+                    *id = None;
+                }
+            }
+        }
+    }
+    if out.total() > 0 {
+        let note = format!(
+            "current_only: left out {} superseded or retracted entit{}, {} superseded or retracted relation{} and {} relation{} with an end left out",
+            out.entities,
+            if out.entities == 1 { "y" } else { "ies" },
+            out.relations,
+            if out.relations == 1 { "" } else { "s" },
+            out.dangling,
+            if out.dangling == 1 { "" } else { "s" },
+        );
+        if !ir.meta.warnings.contains(&note) {
+            ir.meta.warnings.push(note);
+        }
+    }
+    info!(
+        entities = out.entities,
+        relations = out.relations,
+        dangling = out.dangling,
+        kept_entities = ir.entities.len(),
+        kept_relations = ir.relations.len(),
+        "current_only: superseded and retracted facts left out of the property graph"
+    );
+    out
+}
+
 /// Adds `status` and `retracted_reason` to the entity and relation objects of an
 /// extraction JSON schema ([`OntologySchema::compile_json_schema`]).
 pub fn json_schema_with_status(mut schema: Value) -> Value {
@@ -547,6 +631,66 @@ pub fn json_schema_with_status(mut schema: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `keep_current` drops facts with a status and the relations that end at a dropped
+    /// entity, clears a held relation's end id that named one, and keeps the order.
+    #[test]
+    fn keep_current_drops_retired_facts_and_their_edges() {
+        let mut ir: OntologyIR = serde_json::from_value(json!({
+            "meta": {"input_modality": "text", "schema_mode": "strict", "extraction_strategy": "t",
+                     "cache_hit": false, "provider": "t", "model_used": "m", "elapsed_ms": 0},
+            "schema": {"entity_types": [{"name": "O"}, {"name": "C"}], "relation_types": []},
+            "entities": [
+                {"id": "o1", "type": "O"}, {"id": "c1", "type": "C"},
+                {"id": "o2", "type": "O", "status": "retracted", "retracted_reason": "dup"},
+                {"id": "c2", "type": "C"}
+            ],
+            "relations": [
+                {"id": "r1", "type": "BY", "source_id": "o1", "target_id": "c1", "status": "superseded"},
+                {"id": "r2", "type": "BY", "source_id": "o1", "target_id": "c2"},
+                {"id": "r3", "type": "BY", "source_id": "o2", "target_id": "c2"}
+            ],
+            "held": [{"kind": "relation", "type": "BY", "name": "o2 -> c1", "reason": "schema_violation",
+                      "source_id": "o2", "target_id": "c1"}]
+        }))
+        .unwrap();
+        let out = keep_current(&mut ir);
+        assert_eq!(
+            out,
+            LeftOut {
+                entities: 1,
+                relations: 1,
+                dangling: 1
+            }
+        );
+        let ids = |v: Vec<&str>| v.into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            ir.entities.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+            ids(vec!["o1", "c1", "c2"])
+        );
+        assert_eq!(
+            ir.relations
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>(),
+            ids(vec!["r2"])
+        );
+        assert_eq!(ir.held[0].ends.source_id, None);
+        assert_eq!(ir.held[0].ends.target_id.as_deref(), Some("c1"));
+        assert_eq!(ir.meta.warnings.len(), 1);
+        // Nothing to leave out: no note.
+        let before = ir.meta.warnings.clone();
+        assert_eq!(keep_current(&mut ir).total(), 0);
+        assert_eq!(ir.meta.warnings, before);
+        // HTTP and gRPC take it as `options.current_only`.
+        let o = crate::schema::ExtractionOptions::parse(r#"{"current_only": true}"#).unwrap();
+        assert!(o.current_only);
+        assert!(
+            !crate::schema::ExtractionOptions::parse("{}")
+                .unwrap()
+                .current_only
+        );
+    }
 
     #[test]
     fn spellings_parse_and_current_words_do_not() {
