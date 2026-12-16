@@ -355,6 +355,11 @@ impl LocatedInput {
 pub struct Prebuilt {
     pub entities: Vec<crate::ir::Entity>,
     pub relations: Vec<crate::ir::Relation>,
+    /// The schema the facts were read with, when it was induced from the input itself
+    /// (tables read without a model); the result carries it in place of an empty one.
+    pub schema: Option<crate::schema::OntologySchema>,
+    /// Notes for `meta.warnings` that do not make the result partial.
+    pub notes: Vec<String>,
 }
 
 /// Detects the input and preprocesses it into one or more parts.

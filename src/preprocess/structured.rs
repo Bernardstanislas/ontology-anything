@@ -307,5 +307,6 @@ pub fn prebuilt_from(g: &oa_convert::Graph) -> Prebuilt {
     Prebuilt {
         entities,
         relations,
+        ..Prebuilt::default()
     }
 }

@@ -173,6 +173,7 @@ pub fn prebuilt_ir(
 ) -> OntologyIR {
     let started = std::time::Instant::now();
     let (mut entities, mut relations) = (p.entities, p.relations);
+    let (induced, notes) = (p.schema, p.notes);
     let (before_e, before_r) = (entities.len(), relations.len());
     let mut ext = ProposedExtensions::default();
     let mut held: Vec<HeldFact> = Vec::new();
@@ -231,7 +232,13 @@ pub fn prebuilt_ir(
             schema
         }
         (mode, user) => {
-            let mut schema = user.cloned().unwrap_or_default();
+            // Without the caller's schema, a schema induced from the input itself (tables
+            // read without a model) stands where a model-induced one would.
+            let mut schema = match (user, induced) {
+                (Some(u), _) => u.clone(),
+                (None, Some(i)) => i,
+                (None, None) => OntologySchema::default(),
+            };
             if user.is_some() {
                 schema.expand_inheritance();
                 // Normalize entity types matched via case-insensitive name or synonym.
@@ -408,7 +415,7 @@ pub fn prebuilt_ir(
             tokens_out: Some(0),
             ai_calls: Some(0),
             route: Some("deterministic".to_string()),
-            warnings: Vec::new(),
+            warnings: notes,
             partial: false,
         },
         schema,
@@ -538,6 +545,7 @@ mod tests {
                 rel("r3", "WORKS_FOR", "e2", "o1", json!({}), "rel 3"),
                 rel("r4", "USES", "e1", "x1", json!({}), "rel 4"),
             ],
+            ..Prebuilt::default()
         };
         let opts = ExtractionOptions {
             schema_mode: SchemaMode::Strict,
@@ -625,6 +633,7 @@ mod tests {
                 ent("x1", "Widget", json!({"name": "Bolt"}), "row 3"),
             ],
             relations: vec![rel("r1", "USES", "e1", "x1", json!({}), "rel 1")],
+            ..Prebuilt::default()
         };
         let opts = ExtractionOptions {
             schema_mode: SchemaMode::Hybrid,
@@ -696,6 +705,7 @@ mod tests {
                 rel("r1", "DIRECTLY_REPORTS_TO", "p1", "m1", json!({}), "rel 1"),
                 rel("r2", "DIRECTLY_REPORTS_TO", "p1", "c1", json!({}), "rel 2"),
             ],
+            ..Prebuilt::default()
         };
         let opts = ExtractionOptions {
             schema_mode: SchemaMode::Strict,
