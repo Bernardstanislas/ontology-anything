@@ -1,0 +1,4 @@
+[
+  {"name": "Alice", "skills": ["rust", "go"], "projects": [{"title": "Engine", "year": 2025}]},
+  {"name": "Bob", "skills": ["rust", "python"], "projects": [{"title": "Portal", "year": 2024}]}
+]

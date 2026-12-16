@@ -1,0 +1,17 @@
+entity_types:
+  - name: Department
+    properties:
+      name: {type: string, required: true}
+      budget: {type: number}
+  - name: Employee
+    synonyms: [Staff]
+    properties:
+      name: {type: string, required: true}
+      role: {type: string}
+relation_types:
+  - name: HAS_EMPLOYEE
+    source: Department
+    target: Employee
+  - name: MANAGER
+    source: Employee
+    target: Employee

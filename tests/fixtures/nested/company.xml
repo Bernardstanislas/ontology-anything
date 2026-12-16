@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<company name="Acme &amp; Sons">
+  <departments>
+    <department id="d1">
+      <name>Research &amp; Development</name>
+      <employee id="e1">
+        <name>Alice</name>
+        <role>Director</role>
+      </employee>
+      <employee id="e2" manager="e1">
+        <name>Bob</name>
+        <role>Researcher</role>
+      </employee>
+    </department>
+    <department id="d2">
+      <name>Sales</name>
+      <employee id="e3" manager="e1">
+        <name>Carol</name>
+        <role>Seller</role>
+      </employee>
+    </department>
+  </departments>
+</company>

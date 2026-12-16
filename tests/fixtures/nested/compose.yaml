@@ -1,0 +1,17 @@
+version: "3.8"
+services:
+  api:
+    image: acme/api:1.4
+    ports: ["8080:80"]
+    depends_on: [db, cache]
+  worker:
+    image: acme/worker:1.4
+    depends_on:
+      - db
+  db:
+    image: postgres:16
+  cache:
+    image: redis:7
+volumes:
+  pgdata:
+    driver: local

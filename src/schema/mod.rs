@@ -14,6 +14,7 @@ pub mod rdfxml;
 pub mod shacl;
 pub mod sql;
 pub mod table_induce;
+pub mod tree_induce;
 pub mod turtle;
 pub mod vocab;
 pub(crate) mod xml;
