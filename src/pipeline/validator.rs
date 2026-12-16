@@ -850,16 +850,12 @@ fn check_constraint(
             let Some(p) = prop else { return };
             for (k, id, props) in items_of(schema, ty, entities, relations) {
                 if let Some(v) = props.get(p).filter(|v| !v.is_null()) {
-                    if !in_range(v, c.params.get("min"), c.params.get("max")) {
+                    if !in_range(v, &c.params) {
                         out.push(violation(
                             k,
                             id,
                             "CONSTRAINT_RANGE",
-                            format!(
-                                "'{ty}.{p}' value {v} outside range [{}, {}]",
-                                c.params.get("min").unwrap_or(&Value::Null),
-                                c.params.get("max").unwrap_or(&Value::Null)
-                            ),
+                            format!("'{ty}.{p}' value {v} outside {}", range_text(&c.params)),
                         ));
                     }
                 }
@@ -867,12 +863,7 @@ fn check_constraint(
         }
         ConstraintKind::Pattern => {
             let Some(p) = prop else { return };
-            let Some(re) = c
-                .params
-                .get("pattern")
-                .and_then(Value::as_str)
-                .and_then(|s| crate::schema::compile_schema_pattern(s).ok())
-            else {
+            let Some(Ok(re)) = crate::schema::constraint_pattern(&c.params) else {
                 return;
             };
             for (k, id, props) in items_of(schema, ty, entities, relations) {
@@ -1038,9 +1029,29 @@ fn unique_key(v: &Value) -> String {
     }
 }
 
-/// Numbers compare numerically; strings (e.g. ISO dates) compare lexicographically.
-pub(crate) fn in_range(v: &Value, min: Option<&Value>, max: Option<&Value>) -> bool {
-    let ok = |bound: &Value, cmp: fn(std::cmp::Ordering) -> bool| -> bool {
+/// True when `v` keeps a `range` constraint's params: `min` / `max` (inclusive, or
+/// exclusive when `min_exclusive` / `max_exclusive` is true) and `min_length` /
+/// `max_length` (characters of the value's text). Numbers compare numerically; strings
+/// (e.g. ISO dates) compare lexicographically.
+pub(crate) fn in_range(v: &Value, params: &Value) -> bool {
+    use std::cmp::Ordering;
+    let flag = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let bound = |k: &str| params.get(k).filter(|b| !b.is_null());
+    let min_ok = |o: Ordering| -> bool {
+        if flag("min_exclusive") {
+            o == Ordering::Greater
+        } else {
+            o != Ordering::Less
+        }
+    };
+    let max_ok = |o: Ordering| -> bool {
+        if flag("max_exclusive") {
+            o == Ordering::Less
+        } else {
+            o != Ordering::Greater
+        }
+    };
+    let ok = |bound: &Value, cmp: &dyn Fn(Ordering) -> bool| -> bool {
         match (v, bound) {
             (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
                 (Some(a), Some(b)) => a.partial_cmp(&b).map(cmp).unwrap_or(false),
@@ -1054,8 +1065,48 @@ pub(crate) fn in_range(v: &Value, min: Option<&Value>, max: Option<&Value>) -> b
             _ => true,
         }
     };
-    min.is_none_or(|m| m.is_null() || ok(m, |o| o != std::cmp::Ordering::Less))
-        && max.is_none_or(|m| m.is_null() || ok(m, |o| o != std::cmp::Ordering::Greater))
+    let length_ok = || {
+        let (lo, hi) = (
+            params.get("min_length").and_then(Value::as_u64),
+            params.get("max_length").and_then(Value::as_u64),
+        );
+        if lo.is_none() && hi.is_none() {
+            return true;
+        }
+        let n = match v {
+            Value::String(s) => s.chars().count(),
+            Value::Array(_) | Value::Object(_) => return true,
+            other => other.to_string().chars().count(),
+        } as u64;
+        lo.is_none_or(|lo| n >= lo) && hi.is_none_or(|hi| n <= hi)
+    };
+    bound("min").is_none_or(|m| ok(m, &min_ok))
+        && bound("max").is_none_or(|m| ok(m, &max_ok))
+        && length_ok()
+}
+
+/// A `range` constraint's params as interval text: `[0, 150]`, `(0, null]`, `length [2, 8]`.
+pub(crate) fn range_text(params: &Value) -> String {
+    let flag = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let at = |k: &str| params.get(k).cloned().unwrap_or(Value::Null);
+    let mut parts = Vec::new();
+    if params.get("min").is_some() || params.get("max").is_some() {
+        parts.push(format!(
+            "range {}{}, {}{}",
+            if flag("min_exclusive") { '(' } else { '[' },
+            at("min"),
+            at("max"),
+            if flag("max_exclusive") { ')' } else { ']' }
+        ));
+    }
+    if params.get("min_length").is_some() || params.get("max_length").is_some() {
+        parts.push(format!(
+            "length [{}, {}]",
+            at("min_length"),
+            at("max_length")
+        ));
+    }
+    parts.join(" and ")
 }
 
 pub(crate) fn value_matches_type(val: &Value, prop_type: &str) -> bool {

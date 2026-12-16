@@ -16,6 +16,8 @@
 //! * Every node and statement carries its `lineage` (source BLAKE3, strategy, models,
 //!   the check that accepted it); `source` holds the caller's source tags.
 //! * `schema` also rides along as a JSON literal (`@json`), so a later run can reuse it.
+//! * The schema's value rules are SHACL node shapes, the same ones Turtle writes
+//!   ([`crate::schema::shacl::property_shapes`]).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -95,6 +97,7 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
         ("owl", "http://www.w3.org/2002/07/owl#"),
         ("xsd", "http://www.w3.org/2001/XMLSchema#"),
+        ("sh", "http://www.w3.org/ns/shacl#"),
     ] {
         context.insert(p.into(), json!(iri));
     }
@@ -473,6 +476,8 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         }));
     }
 
+    shapes(ir, &ns, &class_iri, &verb_iri, &mut graph);
+
     let mut root = json!({
         "@context": Value::Object(context),
         "meta": ir.meta,
@@ -484,6 +489,112 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         root["held"] = json!(ir.held);
     }
     root
+}
+
+/// A range bound or `sh:in` value as a JSON-LD literal of the property's XSD type.
+fn typed_value(v: &Value, range: &str) -> Value {
+    match v {
+        Value::Number(n) if n.is_i64() || n.is_u64() => {
+            json!({"@value": n.to_string(), "@type": "xsd:integer"})
+        }
+        Value::Number(n) => json!({"@value": n.to_string(), "@type": "xsd:decimal"}),
+        Value::String(s) if range != "xsd:string" => json!({"@value": s, "@type": range}),
+        other => other.clone(),
+    }
+}
+
+/// One `sh:NodeShape` per entity type with rules, as Turtle writes them.
+fn shapes(
+    ir: &OntologyIR,
+    ns: &Ns,
+    class_iri: &dyn Fn(&str) -> String,
+    verb_iri: &dyn Fn(&str) -> String,
+    graph: &mut Vec<Value>,
+) {
+    let all = crate::schema::shacl::property_shapes(&ir.schema);
+    for et in &ir.schema.entity_types {
+        let blocks: Vec<Value> = all
+            .iter()
+            .filter(|s| s.entity_type == et.name)
+            .map(|s| {
+                let mut b = Map::new();
+                let path = if s.relation {
+                    verb_iri(&s.path)
+                } else {
+                    format!("{}{}", ns.vocab, s.path)
+                };
+                b.insert(
+                    "sh:path".into(),
+                    if s.inverse {
+                        json!({"sh:inversePath": {"@id": path}})
+                    } else {
+                        json!({"@id": path})
+                    },
+                );
+                let range = et
+                    .properties
+                    .get(&s.path)
+                    .map(|d| xsd_range(&d.prop_type))
+                    .unwrap_or("xsd:string");
+                if s.relation {
+                    let far = ir
+                        .schema
+                        .relation_types
+                        .iter()
+                        .find(|r| r.name == s.path)
+                        .map(|r| if s.inverse { &r.source } else { &r.target });
+                    if let Some(f) = far.filter(|f| *f != "*") {
+                        b.insert("sh:class".into(), json!({"@id": class_iri(f)}));
+                    }
+                }
+                if let Some(n) = s.min_count {
+                    b.insert("sh:minCount".into(), json!(n));
+                }
+                if let Some(n) = s.max_count {
+                    b.insert("sh:maxCount".into(), json!(n));
+                }
+                if let Some(vals) = &s.values {
+                    let items: Vec<Value> = vals
+                        .iter()
+                        .map(|v| typed_value(&Value::String(v.clone()), range))
+                        .collect();
+                    b.insert("sh:in".into(), json!({"@list": items}));
+                }
+                for (facet, v) in s.range_facets() {
+                    let r = if facet.ends_with("Length") {
+                        "xsd:integer"
+                    } else {
+                        range
+                    };
+                    b.insert(format!("sh:{facet}"), typed_value(v, r));
+                }
+                if let Some(p) = &s.pattern {
+                    if let Some(re) = p.get("pattern") {
+                        b.insert("sh:pattern".into(), re.clone());
+                    }
+                    if let Some(f) = p.get("flags") {
+                        b.insert("sh:flags".into(), f.clone());
+                    }
+                }
+                Value::Object(b)
+            })
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        let mut targets = vec![json!({"@id": format!("{}{}", ns.vocab, et.name)})];
+        let public = json!({"@id": class_iri(&et.name)});
+        if !targets.contains(&public) {
+            targets.push(public);
+        }
+        let name = crate::schema::shacl::shape_name(&ir.schema, &et.name);
+        graph.push(json!({
+            "@id": format!("{}{name}", ns.vocab),
+            "@type": "sh:NodeShape",
+            "sh:targetClass": targets,
+            "sh:property": blocks,
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +870,31 @@ mod tests {
             .collect();
         cs.sort_by_key(|v| v.to_string());
         json!([rts, cs])
+    }
+
+    #[test]
+    fn writes_the_same_shacl_shapes_as_turtle_and_reads_them_back() {
+        let ir = crate::serializer::turtle::tests::shapes_ir();
+        let doc = serialize(&ir);
+        let graph = doc["@graph"].as_array().unwrap();
+        let shape = graph
+            .iter()
+            .find(|n| n["@id"] == "urn:ontology-anything:vocab:PersonShape")
+            .expect("Person shape");
+        assert_eq!(shape["@type"], "sh:NodeShape");
+        assert!(shape["sh:property"].as_array().unwrap().iter().any(|b| b
+            == &json!({"sh:path": {"@id": "urn:ontology-anything:vocab:score"},
+                       "sh:minExclusive": {"@value": "0", "@type": "xsd:integer"},
+                       "sh:maxExclusive": {"@value": "1.5", "@type": "xsd:decimal"}})));
+        let triples = jsonld::parse_terms(&doc).unwrap();
+        let (back, w) = turtle::schema_from_triples(triples, "JSON-LD").unwrap();
+        // A name on two types is an `owl:unionOf` domain, read by the shape, not by OWL.
+        assert!(!w.iter().any(|x| x.contains("sh:")), "{w:?}");
+        back.validate().unwrap();
+        assert_eq!(
+            crate::schema::shacl::property_shapes(&back),
+            crate::schema::shacl::property_shapes(&ir.schema)
+        );
     }
 
     #[test]

@@ -10,6 +10,10 @@
 //!   `oa:model` and `oa:accepted_by`.
 //! * The run is an `oa:ExtractionRun` node whose properties are `meta`
 //!   (`oa:extraction_strategy "grounded_v17"`).
+//! * The schema's value rules are SHACL shapes on the run's own vocabulary
+//!   ([`crate::schema::shacl::property_shapes`]): one `oa:<Type>Shape` per entity type
+//!   with `sh:minCount`, `sh:maxCount`, `sh:in`, range facets and `sh:pattern`, so a SHACL
+//!   validator (pySHACL, TopBraid) checks the facts, and `--schema` reads them back.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,6 +29,7 @@ const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+const SH: &str = "http://www.w3.org/ns/shacl#";
 
 /// A string literal with Turtle escapes.
 pub(crate) fn literal(s: &str) -> String {
@@ -171,6 +176,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         ("rdfs", RDFS),
         ("owl", OWL),
         ("xsd", XSD),
+        ("sh", SH),
         ("oa", ns.vocab.as_str()),
         ("ent", ns.entity.as_str()),
         ("rel", ns.relation.as_str()),
@@ -568,11 +574,136 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             ],
         );
     }
+    write_shapes(&mut out, ir, &ns, &class, &verb, &own_class, &own_prop);
     out
 }
 
+/// A range bound or `sh:in` value as a Turtle literal of the property's XSD type.
+fn typed_literal(v: &Value, range: &str) -> String {
+    match v {
+        Value::Number(n) if n.is_i64() || n.is_u64() => {
+            format!("{}^^xsd:integer", literal(&n.to_string()))
+        }
+        Value::Number(n) => format!("{}^^xsd:decimal", literal(&n.to_string())),
+        Value::String(s) if range != "xsd:string" => format!("{}^^{range}", literal(s)),
+        Value::String(s) => literal(s),
+        other => literal(&other.to_string()),
+    }
+}
+
+/// One `sh:NodeShape` per entity type with rules: targets the run's class (and the public
+/// class its facts are typed with), one `sh:property` block per
+/// [`crate::schema::shacl::PropertyShape`].
+fn write_shapes(
+    out: &mut String,
+    ir: &OntologyIR,
+    ns: &Ns,
+    class: &dyn Fn(&str) -> String,
+    verb: &dyn Fn(&str) -> String,
+    own_class: &dyn Fn(&str) -> String,
+    own_prop: &dyn Fn(&str) -> String,
+) {
+    let shapes = crate::schema::shacl::property_shapes(&ir.schema);
+    if shapes.is_empty() {
+        return;
+    }
+    let mut written = 0usize;
+    for et in &ir.schema.entity_types {
+        let blocks: Vec<String> = shapes
+            .iter()
+            .filter(|s| s.entity_type == et.name)
+            .map(|s| {
+                let mut facets: Vec<String> = Vec::new();
+                let path = if s.relation {
+                    verb(&s.path)
+                } else {
+                    own_prop(&s.path)
+                };
+                facets.push(if s.inverse {
+                    format!("sh:path [ sh:inversePath {path} ]")
+                } else {
+                    format!("sh:path {path}")
+                });
+                let range = et
+                    .properties
+                    .get(&s.path)
+                    .map(|d| xsd_range(&d.prop_type))
+                    .unwrap_or("xsd:string");
+                if s.relation {
+                    let far = ir
+                        .schema
+                        .relation_types
+                        .iter()
+                        .find(|r| r.name == s.path)
+                        .map(|r| if s.inverse { &r.source } else { &r.target });
+                    if let Some(f) = far.filter(|f| *f != "*") {
+                        facets.push(format!("sh:class {}", class(f)));
+                    }
+                }
+                if let Some(n) = s.min_count {
+                    facets.push(format!("sh:minCount {n}"));
+                }
+                if let Some(n) = s.max_count {
+                    facets.push(format!("sh:maxCount {n}"));
+                }
+                if let Some(vals) = &s.values {
+                    let items: Vec<String> = vals
+                        .iter()
+                        .map(|v| typed_literal(&Value::String(v.clone()), range))
+                        .collect();
+                    facets.push(format!("sh:in ( {} )", items.join(" ")));
+                }
+                for (facet, v) in s.range_facets() {
+                    let lit = if facet.ends_with("Length") {
+                        v.to_string()
+                    } else {
+                        typed_literal(v, range)
+                    };
+                    facets.push(format!("sh:{facet} {lit}"));
+                }
+                if let Some(p) = &s.pattern {
+                    if let Some(re) = p.get("pattern").and_then(Value::as_str) {
+                        facets.push(format!("sh:pattern {}", literal(re)));
+                    }
+                    if let Some(f) = p.get("flags").and_then(Value::as_str) {
+                        facets.push(format!("sh:flags {}", literal(f)));
+                    }
+                }
+                format!("[ {} ]", facets.join(" ; "))
+            })
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        written += 1;
+        let mut targets = vec![own_class(&et.name)];
+        let public = class(&et.name);
+        if !targets.contains(&public) {
+            targets.push(public);
+        }
+        let name = crate::schema::shacl::shape_name(&ir.schema, &et.name);
+        // One block per line: `sh:property [ ... ] ,\n        [ ... ]`.
+        let blocks = vec![blocks.join(" ,\n        ")];
+        block(
+            out,
+            &term("oa", &ns.vocab, &name),
+            &[
+                ("a".into(), vec!["sh:NodeShape".into()]),
+                ("sh:targetClass".into(), targets),
+                ("sh:property".into(), blocks),
+            ],
+        );
+    }
+    tracing::debug!(
+        format = "turtle",
+        shapes = written,
+        property_shapes = shapes.len(),
+        "SHACL shapes written"
+    );
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ir::Provenance;
     use crate::schema::{turtle as schema_turtle, Cardinality, OntologySchema};
@@ -891,6 +1022,102 @@ mod tests {
             );
         }
         assert!(report.lossless, "{report:?}");
+    }
+
+    /// A schema with every rule SHACL carries, and one (on a relation property) it does not.
+    pub(crate) fn shapes_ir() -> OntologyIR {
+        let mut ir = kin_ir();
+        ir.schema = serde_json::from_value(json!({
+            "entity_types": [
+                {"name": "Person", "iri": "https://schema.org/Person", "properties": {
+                    "name": {"type": "string", "required": true},
+                    "email": {"type": "string"},
+                    "age": {"type": "integer"},
+                    "score": {"type": "number"},
+                    "code": {"type": "string"},
+                    "born": {"type": "date"},
+                    "status": {"type": "string", "enum_values": ["active", "retired"]},
+                    "level": {"type": "integer"}
+                }},
+                {"name": "Company", "properties": {"name": {"type": "string"}}}
+            ],
+            "relation_types": [
+                {"name": "WORKS_FOR", "source": "Person", "target": "Company",
+                 "cardinality": "many_to_one", "iri": "https://schema.org/worksFor",
+                 "properties": {"since": {"type": "date"}}},
+                {"name": "MENTORS", "source": "Person", "target": "Person"},
+                {"name": "OWNS", "source": "Company", "target": "Company", "cardinality": "one_to_many"}
+            ],
+            "constraints": [
+                {"kind": "required", "target": "Person.email"},
+                {"kind": "pattern", "target": "Person.email", "params": {"pattern": "^[a-z.]+@x\\.org$", "flags": "i"}},
+                {"kind": "range", "target": "Person.age", "params": {"min": 0, "max": 150}},
+                {"kind": "range", "target": "Person.score", "params": {"min": 0, "min_exclusive": true, "max": 1.5, "max_exclusive": true}},
+                {"kind": "range", "target": "Person.code", "params": {"min_length": 2, "max_length": 4}},
+                {"kind": "range", "target": "Person.born", "params": {"min": "1900-01-01"}},
+                {"kind": "enum", "target": "Person.level", "params": {"values": [1, 2, 3]}},
+                {"kind": "relation_count", "target": "Company", "params": {"relation": "WORKS_FOR", "min": 1, "direction": "in"}},
+                {"kind": "relation_count", "target": "Person", "params": {"relation": "MENTORS", "min": 1, "max": 3}},
+                {"kind": "range", "target": "WORKS_FOR.since", "params": {"min": "2000-01-01"}}
+            ]
+        }))
+        .unwrap();
+        ir.schema.validate().unwrap();
+        ir
+    }
+
+    #[test]
+    fn writes_value_rules_as_shacl_shapes_and_reads_the_same_rules_back() {
+        let ir = shapes_ir();
+        let want = crate::schema::shacl::property_shapes(&ir.schema);
+        // name, email, age, score, code, born, status, level, WORKS_FOR, MENTORS on Person;
+        // WORKS_FOR (inverse) and OWNS (inverse) on Company. The relation property rule has
+        // no shape.
+        assert_eq!(want.len(), 12, "{want:#?}");
+        let ttl = serialize(&ir, DEFAULT_BASE_IRI);
+        for line in [
+            "oa:PersonShape a sh:NodeShape ;",
+            "sh:targetClass oa:Person , <https://schema.org/Person> ;",
+            "[ sh:path oa:score ; sh:minExclusive \"0\"^^xsd:integer ; sh:maxExclusive \"1.5\"^^xsd:decimal ]",
+            "[ sh:path oa:code ; sh:minLength 2 ; sh:maxLength 4 ]",
+            "[ sh:path oa:born ; sh:minInclusive \"1900-01-01\"^^xsd:date ]",
+            "[ sh:path oa:level ; sh:in ( \"1\"^^xsd:integer \"2\"^^xsd:integer \"3\"^^xsd:integer ) ]",
+            "sh:flags \"i\"",
+            "[ sh:path <https://schema.org/worksFor> ; sh:class oa:Company ; sh:maxCount 1 ]",
+            "[ sh:path [ sh:inversePath <https://schema.org/worksFor> ] ; sh:class <https://schema.org/Person> ; sh:minCount 1 ]",
+            "[ sh:path oa:mentors ; sh:class <https://schema.org/Person> ; sh:minCount 1 ; sh:maxCount 3 ]",
+            "[ sh:path [ sh:inversePath oa:owns ] ; sh:class oa:Company ; sh:maxCount 1 ]",
+        ] {
+            assert!(ttl.contains(line), "missing {line}\n{ttl}");
+        }
+        let flat = schema_turtle::parse_triples(&ttl).expect("valid Turtle");
+        for (s, p, _) in &flat {
+            assert!(
+                !s.starts_with("https://schema.org/"),
+                "public IRI {s} got {p}"
+            );
+        }
+        let terms = schema_turtle::parse_terms(&ttl).unwrap();
+        let (back, w) = schema_turtle::schema_from_triples(terms, "Turtle").unwrap();
+        // A name on two types is an `owl:unionOf` domain, read by the shape, not by OWL.
+        assert!(!w.iter().any(|x| x.contains("sh:")), "{w:?}");
+        back.validate().unwrap();
+        assert_eq!(crate::schema::shacl::property_shapes(&back), want);
+        // The rules hold in the schema read back, not only in its shape list.
+        let person = back
+            .entity_types
+            .iter()
+            .find(|e| e.name == "Person")
+            .unwrap();
+        assert!(person.properties["name"].required);
+        assert_eq!(
+            person.properties["status"].enum_values,
+            Some(vec!["active".to_string(), "retired".to_string()])
+        );
+        assert!(back.constraints.iter().any(|c| c.kind == "range"
+            && c.target == "Person.score"
+            && c.params
+                == json!({"min": 0, "min_exclusive": true, "max": 1.5, "max_exclusive": true})));
     }
 
     #[test]
