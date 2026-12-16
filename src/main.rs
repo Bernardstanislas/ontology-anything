@@ -524,8 +524,8 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         return Err(
             "--offline needs --schema for prose: offline mode has no model to read it \
              with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL), nested JSON, YAML, \
-             TOML and XML documents, databases, code and archives work without one; for \
-             prose pass the types to extract (see examples/team.schema.yaml)"
+             TOML and XML documents, databases, code, subtitles and archives work without \
+             one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),
         );
     }

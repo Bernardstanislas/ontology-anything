@@ -659,6 +659,13 @@ impl OntologyEngine {
         let mut lazy_stamp: Option<crate::pipeline::lineage::LineageStamp> = None;
         let mut archive_failures: Vec<String> = Vec::new();
         let has_prebuilt = parts.iter().any(|p| p.prebuilt.is_some());
+        let offline = ctx.provider.name() == crate::provider::offline::OFFLINE_PROVIDER;
+        // Speakers of a transcript, for reading its cue text offline with a schema.
+        let speakers = if offline && parts.iter().any(|p| p.restates_prebuilt) {
+            crate::pipeline::transcript::speakers(&parts)
+        } else {
+            Vec::new()
+        };
         let mut irs = Vec::with_capacity(n_parts);
         for (i, mut part) in parts.into_iter().enumerate() {
             // A file inside an archive is named in logs and prompts by its own path.
@@ -669,7 +676,22 @@ impl OntologyEngine {
             if let Some(d) = crate::pipeline::diagram::context_for(&part_ctx, &part.input) {
                 part_ctx = d;
             }
-            let prebuilt = part.prebuilt.take();
+            let prebuilt = match (&user_schema, part.restates_prebuilt && offline) {
+                // A transcript's cue text is already each `Utterance.text`: offline without
+                // a schema there is nothing to read it with, and nothing is lost.
+                (None, true) => {
+                    info!(
+                        chunks = part.input.chunks.len(),
+                        "offline: transcript text kept on the utterances; not read without a schema"
+                    );
+                    continue;
+                }
+                // With one, the schema's types and relations are matched in each cue.
+                (Some(s), true) => Some(crate::pipeline::transcript::offline_facts(
+                    &part, s, &speakers,
+                )),
+                _ => part.prebuilt.take(),
+            };
             let deterministic = prebuilt.is_some();
             // Offline there is no vision model: pictures beside text are skipped, not fatal.
             if !deterministic

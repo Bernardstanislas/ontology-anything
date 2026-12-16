@@ -115,6 +115,9 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("rss", "application/rss+xml"),
     ("atom", "application/atom+xml"),
     ("bib", "application/x-bibtex"),
+    ("vtt", "text/vtt"),
+    ("srt", "application/x-subrip"),
+    ("sbv", "text/x-sbv"),
     ("wav", "audio/wav"),
     ("mp3", "audio/mpeg"),
     ("m4a", "audio/mp4"),
@@ -173,8 +176,8 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// True when the file at `path` is read without a model, so `--offline` needs no
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
-/// tree), source code, notebooks, chat exports, calendars,
-/// contacts, GeoJSON, GPX and ZIP archives (whose prose files are skipped offline).
+/// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
+/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX and ZIP archives (whose prose files are skipped offline).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
     {

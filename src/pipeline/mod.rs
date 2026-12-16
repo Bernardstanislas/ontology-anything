@@ -29,6 +29,7 @@ pub mod routing;
 pub mod schema_driven;
 pub mod semantics;
 pub mod stages;
+pub mod transcript;
 pub mod validator;
 pub mod verifier;
 

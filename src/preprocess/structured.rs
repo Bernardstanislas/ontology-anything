@@ -238,7 +238,9 @@ pub fn preprocess_structured(
             }
         }
         if !tp.is_empty() {
-            parts.push(tp.finish(cfg)?);
+            let mut prose = tp.finish(cfg)?;
+            prose.restates_prebuilt = kind == oa_convert::Kind::Subtitle && !parts.is_empty();
+            parts.push(prose);
         }
     }
     if let Some(first) = parts.first_mut() {
@@ -256,7 +258,7 @@ pub fn prebuilt_from(g: &oa_convert::Graph) -> Prebuilt {
                 let mut p = Provenance::empty(Modality::Text);
                 p.evidence = (!c.quote.is_empty()).then(|| c.quote.clone());
                 p.verified = Some(true);
-                p.doc = to_doc(&c.at);
+                p.set_doc(to_doc(&c.at));
                 p
             })
             .collect()

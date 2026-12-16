@@ -327,6 +327,10 @@ pub struct LocatedInput {
     pub file: Option<String>,
     /// Problems met while reading the input (a skipped archive entry), for the result.
     pub warnings: Vec<String>,
+    /// Prose whose words a prebuilt part of the same file already keeps (a transcript's
+    /// cue text, also in each `Utterance.text`). Offline without a schema there is
+    /// nothing to read it with and nothing is lost, so it is skipped without a warning.
+    pub restates_prebuilt: bool,
 }
 
 impl LocatedInput {
@@ -338,6 +342,7 @@ impl LocatedInput {
             prebuilt: None,
             file: None,
             warnings: Vec::new(),
+            restates_prebuilt: false,
         }
     }
 
@@ -427,7 +432,20 @@ pub(crate) fn parts_at(
     if let Some(kind) = oa_convert::Kind::from_mime(&detected_mime) {
         let decoded = text::decode_text(data, claimed_content_type)
             .ok_or_else(|| EngineError::InvalidMedia("input is not readable text".to_string()))?;
-        return structured::preprocess_structured(&decoded, kind, file, cfg);
+        return match structured::preprocess_structured(&decoded, kind, file, cfg) {
+            // A `.vtt` or `.srt` with no readable cue is still text.
+            Err(e) if kind == oa_convert::Kind::Subtitle => {
+                tracing::info!(file = file.unwrap_or(""), error = %e, "subtitle without cues read as plain text");
+                plain_parts(
+                    data,
+                    claimed_content_type,
+                    modality,
+                    "text/plain".to_string(),
+                    cfg,
+                )
+            }
+            r => r,
+        };
     }
     plain_parts(data, claimed_content_type, modality, detected_mime, cfg)
 }

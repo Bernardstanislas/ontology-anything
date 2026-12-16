@@ -110,6 +110,11 @@ pub struct DocLocator {
     /// bottom-left corner, when the page's drawing commands tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_bbox: Option<[u32; 4]>,
+    /// A subtitle or transcript cue's `[start_ms, end_ms]`. Not written itself: a
+    /// provenance that takes this locator copies it to its own `start_ms` and `end_ms`
+    /// ([`Provenance::set_doc`]), which every output format carries.
+    #[serde(skip)]
+    pub span_ms: Option<[u64; 2]>,
 }
 
 impl DocLocator {
@@ -117,8 +122,15 @@ impl DocLocator {
         *self == DocLocator::default()
     }
 
-    /// Short human form: `page 3`, `slide 2, notes`, `Sales!A1:D20`, `chapter 4, Origins`.
+    /// Short human form: `page 3`, `slide 2, notes`, `Sales!A1:D20`, `chapter 4, Origins`,
+    /// `meeting.vtt, line 7, 00:00:05-00:00:08`.
     pub fn describe(&self) -> String {
+        self.describe_timed(self.span_ms.map(|[s, e]| (s, Some(e))))
+    }
+
+    /// [`Self::describe`] with a media time span (a subtitle cue) in place of the
+    /// timestamp.
+    pub fn describe_timed(&self, span: Option<(u64, Option<u64>)>) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(p) = self.page {
             parts.push(format!("page {p}"));
@@ -153,8 +165,13 @@ impl DocLocator {
         if let Some(l) = self.line {
             parts.push(format!("line {l}"));
         }
-        if let Some(t) = &self.timestamp {
-            parts.push(t.clone());
+        match span {
+            Some((s, e)) => parts.push(oa_span(s, e)),
+            None => {
+                if let Some(t) = &self.timestamp {
+                    parts.push(t.clone());
+                }
+            }
         }
         if let Some(t) = &self.thread {
             parts.push(format!("thread {t}"));
@@ -176,7 +193,25 @@ impl DocLocator {
     }
 }
 
+/// `00:00:05-00:00:08`, or the start alone when the end is missing or not after it.
+fn oa_span(start_ms: u64, end_ms: Option<u64>) -> String {
+    match end_ms.filter(|e| *e > start_ms) {
+        Some(e) => format!("{}-{}", format_timestamp(start_ms), format_timestamp(e)),
+        None => format_timestamp(start_ms),
+    }
+}
+
 impl Provenance {
+    /// Sets where the fact sits; a subtitle cue's time span also becomes the
+    /// provenance's `start_ms` and `end_ms`.
+    pub fn set_doc(&mut self, doc: DocLocator) {
+        if let Some([s, e]) = doc.span_ms {
+            self.start_ms = Some(s);
+            self.end_ms = Some(e);
+        }
+        self.doc = doc;
+    }
+
     /// A provenance with only the modality set.
     pub fn empty(modality: Modality) -> Self {
         Self {
@@ -209,7 +244,13 @@ impl Provenance {
             return format!("{file}, {rest}");
         }
         if !self.doc.is_empty() {
-            return self.doc.describe();
+            // A cue's span, from this provenance (it survives a JSON round trip) or the
+            // locator.
+            let span = self
+                .start_ms
+                .map(|s| (s, self.end_ms))
+                .or(self.doc.span_ms.map(|[s, e]| (s, Some(e))));
+            return self.doc.describe_timed(span);
         }
         if let Some(start_ms) = self.start_ms {
             let start_s = format_timestamp(start_ms);

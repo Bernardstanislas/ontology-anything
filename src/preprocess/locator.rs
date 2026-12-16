@@ -40,7 +40,7 @@ impl LocatorMap {
             if let Some(loc) = p.char_start.and_then(|s| self.at_char(s)) {
                 if p.doc != *loc {
                     debug!(char_start = ?p.char_start, from = %p.doc.describe(), to = %loc.describe(), "locator set from the fact's char range");
-                    p.doc = loc.clone();
+                    p.set_doc(loc.clone());
                 }
                 return true;
             }
@@ -50,7 +50,7 @@ impl LocatorMap {
         }
         match self.lookup(p) {
             Some(loc) => {
-                p.doc = loc.clone();
+                p.set_doc(loc.clone());
                 // A frame number means nothing for a document page image.
                 if !self.frames.is_empty() {
                     p.frame_index = None;
