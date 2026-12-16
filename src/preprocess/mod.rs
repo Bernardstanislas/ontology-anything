@@ -194,6 +194,11 @@ fn detect_document(data: &[u8], claimed: Option<&str>) -> Option<Result<(Modalit
         if oa_convert::archive::is_tar(data) {
             return Some(Ok((Modality::Text, structured::TAR_MIME.to_string())));
         }
+        // One compressed file (`t.csv.gz`, `a.jsonl.zst`, `d.json.bz2`, `s.xml.xz`): read
+        // once decompressed, as the file inside it.
+        if let Some(codec) = oa_convert::compressed::sniff(data) {
+            return Some(Ok((Modality::Text, codec.mime().to_string())));
+        }
         return None;
     };
     if format == oa_convert::Format::Eml {
@@ -421,6 +426,16 @@ pub(crate) fn parts_at(
         return structured::preprocess_archive(
             data,
             structured::ArchiveKind::TarGz,
+            file,
+            cfg,
+            walk,
+        );
+    }
+    if let Some(codec) = structured::compressed_codec(&detected_mime) {
+        return structured::preprocess_compressed(
+            data,
+            codec,
+            claimed_content_type,
             file,
             cfg,
             walk,

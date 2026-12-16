@@ -2317,7 +2317,7 @@ fn json_value(s: &Scalar, dt: Datatype) -> Option<Value> {
 /// warnings about what was cut (these make the result partial).
 fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
     let started = Instant::now();
-    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    let base = super::table_induce::base_name(file);
     let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
     let stem = if stem.is_empty() { "document" } else { stem };
     let mut walk = Walk {

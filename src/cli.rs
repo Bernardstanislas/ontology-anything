@@ -73,7 +73,12 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("zip", "application/zip"),
     ("tar", "application/x-tar"),
     ("tgz", "application/gzip"),
+    // A single compressed file (`t.csv.gz`, `a.jsonl.zst`) is read as the file inside it,
+    // whose type comes from the name without this extension (see `inner_content_type`).
     ("gz", "application/gzip"),
+    ("zst", "application/zstd"),
+    ("bz2", "application/x-bzip2"),
+    ("xz", "application/x-xz"),
     ("sqlite", "application/vnd.sqlite3"),
     ("sqlite3", "application/vnd.sqlite3"),
     ("db", "application/vnd.sqlite3"),
@@ -142,6 +147,22 @@ pub fn content_type_for(path: &Path) -> Option<&'static str> {
         .map(|(_, m)| *m)
 }
 
+/// The type of the file inside a compressed one, from its double extension:
+/// `t.csv.gz` → `text/csv`, `a.jsonl.zst` → `application/x-ndjson`. `None` for names
+/// without a compression extension or whose inner extension is unknown (`data.gz`).
+pub fn inner_content_type(path: &Path) -> Option<&'static str> {
+    #[cfg(feature = "documents")]
+    {
+        let name = path.file_name()?.to_str()?;
+        content_type_for(Path::new(oa_convert::compressed::inner_name(name)?))
+    }
+    #[cfg(not(feature = "documents"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Files under `dir`, recursively and sorted, skipping hidden entries (names that start
 /// with `.`) and symlinked folders. Each file comes with its MIME guess; `None` means
 /// the extension is not a supported input.
@@ -177,7 +198,8 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
-/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX and ZIP archives (whose prose files are skipped offline).
+/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline)
+/// and any of these compressed on its own (`.gz`, `.zst`, `.bz2`, `.xz`).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
     {
@@ -199,16 +221,8 @@ pub fn reads_without_model(path: &Path) -> bool {
         let Ok(data) = std::fs::read(path) else {
             return false;
         };
-        let ct = content_type_for(path);
-        let ok = match crate::preprocess::detect_modality(&data, ct) {
-            Ok((_, mime)) => {
-                crate::preprocess::structured::is_archive_mime(&mime)
-                    || mime == crate::preprocess::structured::SQLITE_MIME
-                    || oa_convert::Kind::from_mime(&mime).is_some()
-                    || is_table_input(&data, ct, path)
-            }
-            Err(_) => false,
-        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let ok = bytes_read_without_model(&data, content_type_for(path), name.as_deref(), 0);
         debug!(path = %path.display(), ok, "offline input check");
         ok
     }
@@ -219,13 +233,48 @@ pub fn reads_without_model(path: &Path) -> bool {
     }
 }
 
+/// [`reads_without_model`] for bytes. A compressed file (`t.csv.gz`, `a.jsonl.zst`)
+/// qualifies when the file inside it does; `depth` stops compression nested in itself.
+#[cfg(feature = "documents")]
+fn bytes_read_without_model(
+    data: &[u8],
+    ct: Option<&str>,
+    name: Option<&str>,
+    depth: usize,
+) -> bool {
+    let Ok((_, mime)) = crate::preprocess::detect_modality(data, ct) else {
+        return false;
+    };
+    if crate::preprocess::structured::compressed_codec(&mime).is_some() {
+        let limits = oa_convert::archive::ZipLimits::default();
+        if depth >= limits.max_depth {
+            return false;
+        }
+        let mut budget = oa_convert::archive::Budget::new(&limits);
+        let Ok(inner) = oa_convert::compressed::decompress(data, &limits, &mut budget) else {
+            return false;
+        };
+        let inner_name = name
+            .and_then(oa_convert::compressed::inner_name)
+            .map(str::to_string)
+            .or(inner.stored_name);
+        let inner_ct = inner_name
+            .as_deref()
+            .and_then(|n| content_type_for(Path::new(n)));
+        return bytes_read_without_model(&inner.data, inner_ct, inner_name.as_deref(), depth + 1);
+    }
+    crate::preprocess::structured::is_archive_mime(&mime)
+        || mime == crate::preprocess::structured::SQLITE_MIME
+        || oa_convert::Kind::from_mime(&mime).is_some()
+        || is_table_input(data, ct, name)
+}
+
 /// True when the file holds only tables or nested documents, whose schema is induced
 /// without a model.
 #[cfg(feature = "documents")]
-fn is_table_input(data: &[u8], ct: Option<&str>, path: &Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+fn is_table_input(data: &[u8], ct: Option<&str>, name: Option<&str>) -> bool {
     let cfg = crate::config::PreprocessingConfig::default();
-    crate::preprocess::preprocess_parts_named(data, ct, name.as_deref(), &cfg)
+    crate::preprocess::preprocess_parts_named(data, ct, name, &cfg)
         .map(|parts| crate::schema::table_induce::table_only(&parts))
         .unwrap_or(false)
 }

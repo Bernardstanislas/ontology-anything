@@ -165,6 +165,18 @@ fn sample(ext: &str) -> Vec<u8> {
         "zip" => fixtures::zip_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
         "tar" => fixtures::tar_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
         "tgz" | "gz" => fixtures::tar_gz_bytes(&[("notes/atlas.txt", b"Alice Park leads Project Atlas.")]),
+        "zst" => zstd::encode_all(&b"Alice Park leads Project Atlas."[..], 3).unwrap(),
+        "bz2" => {
+            use std::io::Write;
+            let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            e.write_all(b"Alice Park leads Project Atlas.").unwrap();
+            e.finish().unwrap()
+        }
+        "xz" => {
+            let mut out = Vec::new();
+            lzma_rs::xz_compress(&mut Cursor::new(&b"Alice Park leads Project Atlas."[..]), &mut out).unwrap();
+            out
+        }
         "sqlite" | "sqlite3" | "db" => sqlite_sample(),
         "parquet" => parquet_names(),
         "py" | "pyi" => b("def lead(project):\n    return assign(project)\n\ndef assign(p):\n    return p\n"),

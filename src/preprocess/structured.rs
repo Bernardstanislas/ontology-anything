@@ -39,6 +39,14 @@ pub fn is_archive_mime(mime: &str) -> bool {
     matches!(mime, ZIP_MIME | TAR_MIME | TAR_GZ_MIME)
 }
 
+/// The codec of a detected single compressed stream (gzip that is not a `.tar.gz`, zstd,
+/// bzip2, xz). Only the MIME types detection reports count, not upload aliases.
+pub fn compressed_codec(mime: &str) -> Option<oa_convert::compressed::Codec> {
+    oa_convert::compressed::Codec::ALL
+        .into_iter()
+        .find(|c| c.mime() == mime)
+}
+
 /// Where the reader is in a tree of nested archives, and what is left of its limits.
 pub struct Walk {
     pub limits: oa_convert::archive::ZipLimits,
@@ -185,6 +193,82 @@ pub fn preprocess_archive(
         p.title = None;
     }
     Ok(parts)
+}
+
+/// One compressed file (`t.csv.gz`, `a.jsonl.zst`): decompressed under the archive limits
+/// and read through the normal input path as the file inside it, named by the outer name
+/// without its compression extension, else by the gzip header's stored name, else known
+/// by its magic bytes. Facts keep the offsets and lines of the decompressed text, so they
+/// match the uncompressed file read directly. Nested compression counts against
+/// `walk.limits.max_depth`.
+pub fn preprocess_compressed(
+    data: &[u8],
+    codec: oa_convert::compressed::Codec,
+    claimed: Option<&str>,
+    file: Option<&str>,
+    cfg: &PreprocessingConfig,
+    walk: &mut Walk,
+) -> Result<Vec<LocatedInput>> {
+    let label = codec.label();
+    if walk.depth >= walk.limits.max_depth {
+        warn!(
+            codec = label,
+            depth = walk.depth,
+            file = file.unwrap_or(""),
+            "compressed stream refused: nested too deep"
+        );
+        return Err(EngineError::InvalidMedia(format!(
+            "{label} stream nested deeper than {} levels",
+            walk.limits.max_depth
+        )));
+    }
+    let unpacked = oa_convert::compressed::decompress(data, &walk.limits, &mut walk.budget)
+        .map_err(|e| EngineError::InvalidMedia(format!("cannot read {label}: {e}")))?;
+    let inner: Option<String> = file
+        .and_then(oa_convert::compressed::inner_name)
+        .map(str::to_string)
+        .or(unpacked.stored_name.clone());
+    // The inner file's extension names its type; with none, a claimed type that is not
+    // the compression itself (`text/csv` sent for a `.gz`) still helps, and otherwise the
+    // bytes speak for themselves.
+    let inner_ct = file
+        .and_then(|f| crate::cli::inner_content_type(std::path::Path::new(f)))
+        .or_else(|| {
+            unpacked
+                .stored_name
+                .as_deref()
+                .and_then(|n| crate::cli::content_type_for(std::path::Path::new(n)))
+        })
+        .or_else(|| {
+            claimed.filter(|c| {
+                oa_convert::compressed::Codec::from_mime(c).is_none()
+                    && !c
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("application/octet-stream")
+            })
+        });
+    info!(
+        codec = label,
+        file = file.unwrap_or(""),
+        inner = inner.as_deref().unwrap_or(""),
+        inner_type = inner_ct.unwrap_or("auto"),
+        packed = data.len(),
+        bytes = unpacked.data.len(),
+        "decompressed from {label} ({} bytes -> {} bytes)",
+        data.len(),
+        unpacked.data.len()
+    );
+    walk.depth += 1;
+    let res = super::parts_at(
+        &unpacked.data,
+        inner_ct,
+        inner.as_deref().or(file),
+        cfg,
+        walk,
+    );
+    walk.depth -= 1;
+    res
 }
 
 pub fn preprocess_zip(
