@@ -11,6 +11,7 @@ pub mod jsonschema;
 pub mod load;
 pub mod owl;
 pub mod rdfxml;
+pub mod shacl;
 pub mod sql;
 pub mod table_induce;
 pub mod turtle;
@@ -1225,15 +1226,25 @@ impl OntologySchema {
                 }
             }
             ConstraintKind::Range => {
-                if c.params.get("min").is_none() && c.params.get("max").is_none() {
-                    return bad("params needs min and/or max".into());
+                if RANGE_BOUNDS.iter().all(|k| c.params.get(*k).is_none()) {
+                    return bad("params needs min, max, min_length and/or max_length".into());
+                }
+                for k in ["min_exclusive", "max_exclusive"] {
+                    if c.params.get(k).is_some_and(|v| !v.is_boolean()) {
+                        return bad(format!("params.{k} must be true or false"));
+                    }
+                }
+                for k in ["min_length", "max_length"] {
+                    if c.params.get(k).is_some_and(|v| v.as_u64().is_none()) {
+                        return bad(format!("params.{k} must be a whole number"));
+                    }
                 }
             }
             ConstraintKind::Pattern => {
-                let Some(p) = c.params.get("pattern").and_then(Value::as_str) else {
+                if c.params.get("pattern").and_then(Value::as_str).is_none() {
                     return bad("params.pattern must be a string".into());
-                };
-                if let Err(e) = compile_schema_pattern(p) {
+                }
+                if let Some(Err(e)) = constraint_pattern(&c.params) {
                     return bad(format!("invalid pattern: {e}"));
                 }
             }
@@ -1521,9 +1532,13 @@ pub enum ConstraintKind {
     Required,
     /// `Type.prop` is one of `params.values`.
     Enum,
-    /// `Type.prop` lies in `[params.min, params.max]` (numbers, or ISO dates as strings).
+    /// `Type.prop` lies in `[params.min, params.max]` (numbers, or ISO dates as strings);
+    /// `params.min_exclusive` / `params.max_exclusive` leave a bound out
+    /// (`sh:minExclusive`), and `params.min_length` / `params.max_length` bound the
+    /// number of characters (`sh:minLength`).
     Range,
-    /// `Type.prop` matches the regular expression `params.pattern`.
+    /// `Type.prop` matches the regular expression `params.pattern`, with the SHACL
+    /// `params.flags` (`i`, `m`, `s`, `x`, `q`) when given.
     Pattern,
     /// Relation `target` follows `params.cardinality`.
     Cardinality,
@@ -1828,6 +1843,34 @@ fn normalize_model_properties(props: Value) -> Value {
         Value::Object(m) => Value::Object(m.into_iter().map(|(k, d)| (k, to_def(d))).collect()),
         _ => Value::Object(Default::default()),
     }
+}
+
+/// Keys of a `range` constraint that bound a value; one of them must be present.
+pub const RANGE_BOUNDS: [&str; 4] = ["min", "max", "min_length", "max_length"];
+
+/// The regex of a `pattern` constraint's params: `pattern` with the SHACL / XPath `flags`
+/// (`i` case-insensitive, `m` multi-line, `s` dot matches newline, `x` ignore whitespace,
+/// `q` the pattern is plain text). `None` when there is no `pattern`.
+pub fn constraint_pattern(params: &Value) -> Option<std::result::Result<regex::Regex, String>> {
+    let pattern = params.get("pattern").and_then(Value::as_str)?;
+    let flags = params.get("flags").and_then(Value::as_str).unwrap_or("");
+    if let Some(bad) = flags.chars().find(|f| !"imsxq".contains(*f)) {
+        return Some(Err(format!(
+            "unsupported flag '{bad}' (use i, m, s, x or q)"
+        )));
+    }
+    let body = if flags.contains('q') {
+        regex::escape(pattern)
+    } else {
+        pattern.to_string()
+    };
+    let inline: String = flags.chars().filter(|f| "imsx".contains(*f)).collect();
+    let full = if inline.is_empty() {
+        body
+    } else {
+        format!("(?{inline}){body}")
+    };
+    Some(compile_schema_pattern(&full).map_err(|e| e.to_string()))
 }
 
 /// Compiles a schema `pattern` constraint regex, normalizing Perl/AOM Unicode property

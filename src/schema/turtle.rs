@@ -23,10 +23,17 @@
 //! `owl:differentFrom` and `owl:AllDifferent` (`different_from`, when the individuals
 //! share one known class), and cardinality / `someValuesFrom` restrictions a class is a
 //! subclass of (`constraints`).
+//! SHACL shapes (`sh:NodeShape` with `sh:targetClass`, or a class that is its own shape)
+//! are read too, by [`super::shacl`]: `sh:property` blocks become typed properties,
+//! relations, `required`, `enum_values`, cardinality and `range` / `pattern` /
+//! `relation_count` constraints, merged with the OWL definitions of the same file (OWL
+//! wins a clash, which is warned).
 //! Other OWL rules (`owl:inverseOf`, classes defined by an `owl:Restriction`, other
-//! property characteristics...) and SHACL shapes cannot be expressed in the schema:
-//! [`schema_from_turtle_with_warnings`] names each kind, its count and its targets, and
-//! the CLI puts them in `meta.warnings` and on stderr. Other triples are skipped.
+//! property characteristics...) and SHACL rules the schema cannot hold (`sh:or`,
+//! `sh:xone`, `sh:and`, `sh:not`, `sh:sparql`, `sh:qualifiedValueShape`, `sh:closed`...)
+//! cannot be expressed in the schema: [`schema_from_turtle_with_warnings`] names each
+//! kind, its count and its targets, and the CLI puts them in `meta.warnings` and on
+//! stderr. Other triples are skipped.
 //!
 //! The parser covers the Turtle grammar such files use: `@prefix` / `PREFIX`, `@base`,
 //! `a`, `;` and `,` lists, `[ ]` blank nodes, `( )` lists, and literals with a language
@@ -42,7 +49,7 @@ pub(crate) const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub(crate) const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 pub(crate) const OWL: &str = "http://www.w3.org/2002/07/owl#";
 pub(crate) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const SH: &str = "http://www.w3.org/ns/shacl#";
+pub(crate) const SH: &str = "http://www.w3.org/ns/shacl#";
 
 use std::hash::{Hash, Hasher};
 
@@ -543,7 +550,7 @@ pub(crate) fn upper_snake(s: &str) -> String {
     out.trim_end_matches('_').to_string()
 }
 
-fn xsd_type(iri: &str) -> Option<&'static str> {
+pub(crate) fn xsd_type(iri: &str) -> Option<&'static str> {
     let l = iri.strip_prefix(XSD)?;
     Some(match l {
         "integer" | "int" | "long" | "short" | "nonNegativeInteger" | "positiveInteger" => {
@@ -715,7 +722,7 @@ fn unread_owl_rules(
     let name = |t: &Term| match t {
         Term::Blank(_) if idx.first(t, &rdf_first).is_some() => format!(
             "( {} )",
-            list_items(idx, t)
+            list_items_in(idx, t)
                 .iter()
                 .map(&simple)
                 .collect::<Vec<_>>()
@@ -780,20 +787,12 @@ fn unread_owl_rules(
                     add(format!("owl:{l}"), name(s));
                 }
             }
-            if let Some(l) = match o {
-                Term::Iri(i) => i.strip_prefix(SH),
-                _ => None,
-            } {
-                add(format!("sh:{l}"), name(s));
-            }
         } else if let Some(l) = owl_local(p) {
             if !OWL_READ.contains(&l.as_str()) && !OWL_RESTRICTION_PARTS.contains(&l.as_str()) {
                 add(format!("owl:{l}"), format!("{} {l} {}", name(s), name(o)));
             }
-        } else if let Some(l) = p.strip_prefix(SH) {
-            // SHACL shapes are rules too; the schema has no place for them.
-            add(format!("sh:{l}"), format!("{} {l} {}", name(s), name(o)));
         }
+        // SHACL rules are reported by `shacl::read_shapes`.
     }
     kinds
         .into_iter()
@@ -894,6 +893,12 @@ pub(crate) fn schema_from_triples(
         .cloned()
         .collect();
     let mut class_set: HashSet<String> = classes.iter().cloned().collect();
+    // Classes SHACL shapes target or point to, for a file that has shapes only.
+    for c in super::shacl::shape_classes(&triples) {
+        if class_set.insert(c.clone()) {
+            classes.push(c);
+        }
+    }
     // Classes only named as a parent, domain or range still count.
     let named_by = [
         format!("{RDFS}subClassOf"),
@@ -1044,7 +1049,7 @@ pub(crate) fn schema_from_triples(
                     .find_map(|r| {
                         let t = idx.first(&r, &one_of)?;
                         read.insert(t.clone());
-                        Some(list_items(&idx, &t.2))
+                        Some(list_items_in(&idx, &t.2))
                     });
                 if ty.is_none() {
                     if let Some(ref items) = one_of_items {
@@ -1146,7 +1151,7 @@ pub(crate) fn schema_from_triples(
     }
     if entity_types.is_empty() {
         return Err(format!(
-            "the {format} file declares no owl:Class or rdfs:Class"
+            "the {format} file declares no owl:Class, rdfs:Class or sh:NodeShape target"
         ));
     }
     let mut constraints = Vec::new();
@@ -1157,7 +1162,24 @@ pub(crate) fn schema_from_triples(
         &mut constraints,
         &mut read,
     );
-    let warnings = unread_owl_rules(&triples, &idx, &read);
+    let mut warnings = unread_owl_rules(&triples, &idx, &read);
+    let owl_not_read = warnings.len();
+    let shacl = super::shacl::read_shapes(
+        &triples,
+        &mut entity_types,
+        &mut relation_types,
+        &mut constraints,
+    );
+    if shacl.shapes > 0 {
+        info!(
+            shapes = shacl.shapes,
+            constraints_mapped = shacl.mapped,
+            rules_not_read = shacl.not_read,
+            format,
+            "SHACL shapes read"
+        );
+    }
+    warnings.extend(shacl.warnings);
     info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         obo_labeled,
@@ -1166,7 +1188,7 @@ pub(crate) fn schema_from_triples(
         datatype_properties_skipped = skipped,
         owl_rules_read = read.len(),
         constraints = constraints.len(),
-        owl_rules_not_read = warnings.len(),
+        owl_rules_not_read = owl_not_read,
         triples = triples.len(),
         format,
         "schema read from RDF triples"
@@ -1290,7 +1312,12 @@ fn obo_names(
 }
 
 /// Members of the RDF list that starts at `head`, in order.
-fn list_items(idx: &Index, head: &Term) -> Vec<Term> {
+pub(crate) fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
+    list_items_in(&Index::new(triples), head)
+}
+
+/// [`list_items`] over an index built once for many lists.
+fn list_items_in(idx: &Index, head: &Term) -> Vec<Term> {
     let (first, rest, nil) = (
         format!("{RDF}first"),
         format!("{RDF}rest"),
@@ -1414,7 +1441,7 @@ fn read_owl_rules(
             let Some(a) = rel_at(&si, relation_types) else {
                 continue;
             };
-            let items = list_items(idx, o);
+            let items = list_items_in(idx, o);
             let chain: Vec<String> = items
                 .iter()
                 .filter_map(|m| iri(m).and_then(|m| rel_at(&m, relation_types)))
@@ -1451,7 +1478,7 @@ fn read_owl_rules(
             }
         } else if *p == owl("hasKey") {
             if let Some(a) = class_at(&si, entity_types) {
-                let keys: Vec<String> = list_items(idx, o)
+                let keys: Vec<String> = list_items_in(idx, o)
                     .iter()
                     .filter_map(iri)
                     .map(|k| to_snake(&local_name(&k)))
@@ -1507,7 +1534,7 @@ fn read_owl_rules(
         let Some(members) = idx.first(&t.0, &owl("members")) else {
             continue;
         };
-        let idx: Vec<usize> = list_items(idx, &members.2)
+        let idx: Vec<usize> = list_items_in(idx, &members.2)
             .iter()
             .filter_map(|m| iri(m).and_then(|m| class_at(&m, entity_types)))
             .collect();
@@ -1531,7 +1558,7 @@ fn read_owl_rules(
         let Some(members) = idx.first(&t.0, &owl("members")) else {
             continue;
         };
-        let items = list_items(idx, &members.2);
+        let items = list_items_in(idx, &members.2);
         let mut idx: Vec<usize> = Vec::new();
         for m in &items {
             if let Some(i) = iri(m).and_then(|m| rel_at(&m, relation_types)) {
@@ -1677,7 +1704,7 @@ fn read_owl_rules(
         pick_preferred_literal(&labels).unwrap_or_else(|| local_name(ind_iri))
     };
     let extract_individuals = |head: &Term| -> Option<Vec<String>> {
-        let items = list_items(idx, head);
+        let items = list_items_in(idx, head);
         if items.is_empty() {
             return None;
         }
@@ -1865,7 +1892,7 @@ fn read_owl_rules(
         let list = idx.first(&t.0, &distinct_members).unwrap_or(list);
         let mut unknown = false;
         let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
-        for item in list_items(idx, &list.2) {
+        for item in list_items_in(idx, &list.2) {
             let (Some(name), Some(cls)) = (ind_name(&item), class_of(&item)) else {
                 unknown = true;
                 continue;

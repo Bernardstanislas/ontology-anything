@@ -1,0 +1,67 @@
+{
+  "@context": {
+    "ex": "http://example.org/hr#",
+    "sh": "http://www.w3.org/ns/shacl#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#"
+  },
+  "@graph": [
+    {
+      "@id": "ex:PersonShape",
+      "@type": "sh:NodeShape",
+      "sh:targetClass": {"@id": "ex:Person"},
+      "sh:description": "Someone on the payroll",
+      "sh:property": [
+        {
+          "sh:path": {"@id": "ex:name"}, "sh:datatype": {"@id": "xsd:string"},
+          "sh:minCount": 1, "sh:maxCount": 1,
+          "sh:name": "name", "sh:description": "Full legal name"
+        },
+        {
+          "sh:path": {"@id": "ex:email"}, "sh:datatype": {"@id": "xsd:string"},
+          "sh:pattern": "^[^@\\s]+@[^@\\s]+\\.[a-z]+$", "sh:flags": "i"
+        },
+        {
+          "sh:path": {"@id": "ex:age"}, "sh:datatype": {"@id": "xsd:integer"},
+          "sh:minInclusive": 0, "sh:maxInclusive": 150
+        },
+        {
+          "sh:path": {"@id": "ex:status"}, "sh:datatype": {"@id": "xsd:string"},
+          "sh:in": {"@list": ["active", "on_leave", "terminated"]}
+        },
+        {
+          "sh:path": {"@id": "ex:worksFor"}, "sh:class": {"@id": "ex:Company"},
+          "sh:maxCount": 1, "sh:description": "Current employer"
+        },
+        {
+          "sh:path": {"@id": "ex:phone"},
+          "sh:or": {"@list": [
+            {"sh:datatype": {"@id": "xsd:string"}},
+            {"sh:datatype": {"@id": "xsd:integer"}}
+          ]}
+        }
+      ],
+      "sh:sparql": {
+        "@type": "sh:SPARQLConstraint",
+        "sh:message": "A person cannot manage themselves",
+        "sh:select": "SELECT $this WHERE { $this ex:manages $this }"
+      }
+    },
+    {
+      "@id": "ex:CompanyShape",
+      "@type": "sh:NodeShape",
+      "sh:targetClass": {"@id": "ex:Company"},
+      "sh:property": [
+        {"sh:path": {"@id": "ex:name"}, "sh:datatype": {"@id": "xsd:string"}, "sh:minCount": 1},
+        {
+          "sh:path": {"@id": "ex:ticker"}, "sh:datatype": {"@id": "xsd:string"},
+          "sh:minLength": 1, "sh:maxLength": 5, "sh:pattern": "^[A-Z]+$"
+        },
+        {"sh:path": {"@id": "ex:revenue"}, "sh:datatype": {"@id": "xsd:decimal"}, "sh:minExclusive": 0},
+        {
+          "sh:path": {"sh:inversePath": {"@id": "ex:worksFor"}},
+          "sh:class": {"@id": "ex:Person"}, "sh:minCount": 1, "sh:name": "employees"
+        }
+      ]
+    }
+  ]
+}

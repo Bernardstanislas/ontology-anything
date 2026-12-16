@@ -462,17 +462,12 @@ impl<'a> SchemaIndex<'a> {
                     }
                 }
                 Some(ConstraintKind::Range) => {
-                    if !in_range(v, c.params.get("min"), c.params.get("max")) {
+                    if !in_range(v, &c.params) {
                         return false;
                     }
                 }
                 Some(ConstraintKind::Pattern) => {
-                    if let Some(re) = c
-                        .params
-                        .get("pattern")
-                        .and_then(Value::as_str)
-                        .and_then(|p| crate::schema::compile_schema_pattern(p).ok())
-                    {
+                    if let Some(Ok(re)) = crate::schema::constraint_pattern(&c.params) {
                         let s = v
                             .as_str()
                             .map(str::to_string)
