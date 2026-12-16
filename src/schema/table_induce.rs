@@ -148,10 +148,19 @@ pub fn table_only(parts: &[LocatedInput]) -> bool {
     tables > 0
 }
 
-/// Lower-case file stem: `data/Team Members.csv` -> `Team Members`.
+/// Lower-case file stem: `data/Team Members.csv` -> `Team Members`; a compression
+/// extension goes too (`t.csv.gz` -> `t`), so a compressed table is named like the plain one.
 fn stem(name: &str) -> &str {
-    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let file = base_name(name);
     file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
+/// The file name without folders or a compression extension: `data/t.csv.gz` -> `t.csv`.
+pub(crate) fn base_name(name: &str) -> &str {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    #[cfg(feature = "documents")]
+    let file = oa_convert::compressed::inner_name(file).unwrap_or(file);
+    file
 }
 
 /// Reads every table part of `parts` without a model and puts the facts, with the

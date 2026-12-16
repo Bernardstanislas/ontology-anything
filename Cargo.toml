@@ -81,6 +81,10 @@ protoc-bin-vendored = "3"
 tonic-build = "0.12"
 
 [dev-dependencies]
+# Compressed fixtures for tests/compressed_inputs.rs (the same crates oa-convert reads with).
+zstd = { version = "0.14", default-features = false }
+bzip2 = "0.6"
+lzma-rs = "0.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 http-body-util = "0.1"
 quick-xml = "0.38"

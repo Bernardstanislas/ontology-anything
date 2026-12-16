@@ -1424,6 +1424,7 @@ fn names_file(mime: &str) -> bool {
     #[cfg(feature = "documents")]
     {
         crate::preprocess::structured::is_archive_mime(mime)
+            || crate::preprocess::structured::compressed_codec(mime).is_some()
             || mime == crate::preprocess::structured::SQLITE_MIME
             || oa_convert::Kind::from_mime(mime).is_some()
     }

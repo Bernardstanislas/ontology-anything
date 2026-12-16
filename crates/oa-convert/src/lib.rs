@@ -20,6 +20,7 @@ mod cfb;
 mod chat;
 mod cid_tables;
 mod code;
+pub mod compressed;
 mod doc;
 mod eml;
 mod epub;
