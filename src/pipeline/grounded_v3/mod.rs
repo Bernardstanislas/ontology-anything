@@ -775,7 +775,7 @@ fn provenance_for(
         start_ms: loc.start_ms,
         end_ms: loc.end_ms,
         evidence: Some(cu.units[unit].text.clone()),
-        bbox: loc.bbox,
+        bbox: loc.bbox.map(Box::new),
         verified: Some(true),
         doc: Default::default(),
     }

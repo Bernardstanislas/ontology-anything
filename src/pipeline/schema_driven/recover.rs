@@ -589,10 +589,10 @@ pub fn recover_relations(
                 properties: BTreeMap::new(),
                 provenance: vec![prov],
                 confidence: Some(0.78),
-                lineage: Some(FactLineage {
+                lineage: Some(Box::new(FactLineage {
                     accepted_by: "schema_driven_recovery".into(),
                     ..Default::default()
-                }),
+                })),
                 status: None,
                 retracted_reason: None,
             });
@@ -681,10 +681,10 @@ pub fn recover_relations(
                         properties: BTreeMap::new(),
                         provenance: vec![prov],
                         confidence: Some(0.72),
-                        lineage: Some(FactLineage {
+                        lineage: Some(Box::new(FactLineage {
                             accepted_by: "schema_candidate_recheck".into(),
                             ..Default::default()
-                        }),
+                        })),
                         status: None,
                         retracted_reason: None,
                     });

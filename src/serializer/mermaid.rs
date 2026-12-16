@@ -82,7 +82,7 @@ pub fn serialize(ir: &OntologyIR) -> String {
         if let Some(id) = ids.get(&e.id) {
             let nid = node_id(id);
             if seen.insert(nid.clone()) {
-                audit(&nid, e.lineage.as_ref(), &e.provenance);
+                audit(&nid, e.lineage.as_deref(), &e.provenance);
             }
         }
     }
@@ -94,7 +94,7 @@ pub fn serialize(ir: &OntologyIR) -> String {
                 comment(&r.relation_type),
                 node_id(t)
             );
-            audit(&key, r.lineage.as_ref(), &r.provenance);
+            audit(&key, r.lineage.as_deref(), &r.provenance);
         }
     }
     tracing::debug!(

@@ -306,7 +306,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         written.0 += prov[1].1.len();
         written.1 += prov[0].1.len();
         pos.extend(prov);
-        pos.extend(lineage_pos(e.lineage.as_ref()));
+        pos.extend(lineage_pos(e.lineage.as_deref()));
         pos.extend(status_pos(e.status, e.retracted_reason.as_deref()));
         if let Some(rels) = outgoing.get(e.id.as_str()) {
             let mut by_verb: Vec<(String, Vec<String>)> = Vec::new();
@@ -358,7 +358,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         written.0 += prov[1].1.len();
         written.1 += prov[0].1.len();
         pos.extend(prov);
-        pos.extend(lineage_pos(r.lineage.as_ref()));
+        pos.extend(lineage_pos(r.lineage.as_deref()));
         pos.extend(status_pos(r.status, r.retracted_reason.as_deref()));
         let stable = |id: &str| ids.get(id).cloned().unwrap_or_else(|| id.to_string());
         let rid = stable_relation_id(

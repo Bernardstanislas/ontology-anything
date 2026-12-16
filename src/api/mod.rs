@@ -22,6 +22,7 @@ use crate::preprocess::preprocess_parts_named;
 use crate::provider::openrouter::OpenRouterProvider;
 use crate::provider::{ModelProvider, ProviderRegistry};
 use crate::schema::ExtractionOptions;
+use crate::serializer::json_bytes::{self, MetaEdit};
 use crate::serializer::serialize_ir_bytes_consuming_with_options;
 
 pub struct OntologyEngine {
@@ -173,6 +174,38 @@ impl OntologyEngine {
         content_type: Option<String>,
         options: ExtractionOptions,
     ) -> Result<Bytes> {
+        self.extract_sync_maybe_into(data, filename, content_type, options, None)
+            .await
+    }
+
+    /// Like [`Self::extract_sync_json_bytes`], but a property graph this run serializes
+    /// is written into `sink` fact by fact, so the whole document is never held in
+    /// memory beside the facts: for a one-off run that writes the result to a file.
+    ///
+    /// When the result went to `sink`, [`OutputSink::written`] holds what callers read
+    /// of it, the returned bytes are empty and nothing is cached. Otherwise (a cache hit,
+    /// another format, a loss report, a strategy's own JSON) nothing is written to
+    /// `sink` and the bytes are returned as [`Self::extract_sync_json_bytes`] does.
+    pub async fn extract_sync_json_into(
+        self: &Arc<Self>,
+        data: Bytes,
+        filename: String,
+        content_type: Option<String>,
+        options: ExtractionOptions,
+        sink: SharedSink,
+    ) -> Result<Bytes> {
+        self.extract_sync_maybe_into(data, filename, content_type, options, Some(sink))
+            .await
+    }
+
+    async fn extract_sync_maybe_into(
+        self: &Arc<Self>,
+        data: Bytes,
+        filename: String,
+        content_type: Option<String>,
+        options: ExtractionOptions,
+        sink: Option<SharedSink>,
+    ) -> Result<Bytes> {
         let started = Instant::now();
 
         // Concurrency backpressure (fail fast with 429 when saturated)
@@ -193,7 +226,7 @@ impl OntologyEngine {
         }
 
         let res = self
-            .extract_internal(data, filename, content_type, options, true)
+            .extract_internal(data, filename, content_type, options, true, sink)
             .await;
 
         let elapsed = started.elapsed().as_millis() as u64;
@@ -208,7 +241,11 @@ impl OntologyEngine {
         content_type: Option<String>,
         options: ExtractionOptions,
         enforce_sync_duration: bool,
+        sink: Option<SharedSink>,
     ) -> Result<Bytes> {
+        // `meta.elapsed_ms` counts from here to serialization: preprocessing, schema
+        // induction, the strategy and post-processing, not only the strategy.
+        let mut stages = Stages::new(sink);
         options.validate()?;
         let content_type = structured_type_from_name(content_type, &filename);
 
@@ -342,21 +379,13 @@ impl OntologyEngine {
             .filter(|_| !options.loss_report || cached_report.is_some())
         {
             self.metrics.record_cache_hit();
-            let mut v: Value = serde_json::from_slice(&cached).map_err(|e| {
-                EngineError::Internal(format!("cached result is not valid JSON: {e}"))
-            })?;
-            if let Some(meta) = v.get_mut("meta").and_then(|m| m.as_object_mut()) {
-                meta.insert("cache_hit".to_string(), Value::Bool(true));
-                meta.insert("elapsed_ms".to_string(), Value::from(0u64));
-            }
-            if let Some(report) = cached_report.and_then(|r| serde_json::from_slice(&r).ok()) {
+            if cached_report.is_some() {
                 info!(
                     format = options.output_format.as_str(),
                     "loss report served from the cache"
                 );
-                attach_loss_report(&mut v, report);
             }
-            return Ok(Bytes::from(serde_json::to_vec(&v).unwrap_or_default()));
+            return mark_cache_hit(&cached, cached_report.as_deref());
         }
         self.metrics.record_cache_miss();
 
@@ -398,7 +427,8 @@ impl OntologyEngine {
             && crate::schema::table_induce::table_only(&parts);
         if tables && provider.name() == crate::provider::offline::OFFLINE_PROVIDER {
             info!(file = %filename, "offline: table or nested-document schema induced without a model");
-            crate::schema::table_induce::induce_parts(&mut parts, &filename, None);
+            stages
+                .induce(|| crate::schema::table_induce::induce_parts(&mut parts, &filename, None));
             return self
                 .run_parts(
                     parts,
@@ -409,6 +439,7 @@ impl OntologyEngine {
                     filename,
                     content_hash,
                     cache_key,
+                    stages,
                 )
                 .await;
         }
@@ -422,7 +453,8 @@ impl OntologyEngine {
             && crate::schema::table_induce::table_only(&parts)
         {
             info!(file = %filename, "offline: nested document read without a model and fitted to the schema");
-            crate::schema::table_induce::induce_parts(&mut parts, &filename, None);
+            stages
+                .induce(|| crate::schema::table_induce::induce_parts(&mut parts, &filename, None));
             return self
                 .run_parts(
                     parts,
@@ -433,6 +465,7 @@ impl OntologyEngine {
                     filename,
                     content_hash,
                     cache_key,
+                    stages,
                 )
                 .await;
         }
@@ -447,6 +480,7 @@ impl OntologyEngine {
                 filename.clone(),
                 content_hash.clone(),
                 cache_key,
+                stages.clone(),
             )
             .await;
         match (res, backup) {
@@ -455,7 +489,9 @@ impl OntologyEngine {
                 let note = format!(
                     "the model could not be reached ({e}), so the table schema was induced without a model"
                 );
-                crate::schema::table_induce::induce_parts(&mut parts, &filename, Some(note));
+                stages.induce(|| {
+                    crate::schema::table_induce::induce_parts(&mut parts, &filename, Some(note))
+                });
                 // Not cached: the next run with a reachable model should use it.
                 self.run_parts(
                     parts,
@@ -466,6 +502,7 @@ impl OntologyEngine {
                     filename,
                     content_hash,
                     String::new(),
+                    stages,
                 )
                 .await
             }
@@ -486,7 +523,9 @@ impl OntologyEngine {
         filename: String,
         content_hash: String,
         cache_key: String,
+        mut stages: Stages,
     ) -> Result<Bytes> {
+        let strategy_started = Instant::now();
         let watch = Arc::new(crate::provider::TruncationWatch::new(provider));
         let ctx = PipelineContext {
             provider: watch.clone(),
@@ -522,6 +561,14 @@ impl OntologyEngine {
             verification_policy: options.verification_policy,
         };
         let n_parts = parts.len();
+        // A single part written as a property graph, with nothing that rewrites facts after
+        // the strategy, gets each fact's lineage while it is serialized instead of a copy
+        // of it on every fact held in memory until then. The output is the same.
+        let lazy_lineage = n_parts == 1
+            && options.output_format == crate::schema::OutputFormat::PropertyGraph
+            && options.known_entities.is_empty()
+            && verifier.keeps_strategy_verdicts()
+            && options.verification_level.is_none();
         if n_parts == 1 && parts[0].is_plain() {
             let part = parts.into_iter().next().unwrap();
             let diagram = crate::pipeline::diagram::context_for(&ctx, &part.input);
@@ -581,10 +628,6 @@ impl OntologyEngine {
             .await?;
             ir.meta.warnings.extend(table_warning(&part, false));
             drop(part);
-            let lazy_lineage = options.output_format == crate::schema::OutputFormat::PropertyGraph
-                && options.known_entities.is_empty()
-                && verifier.keeps_strategy_verdicts()
-                && options.verification_level.is_none();
             let stamp = if lazy_lineage {
                 Some(crate::pipeline::lineage::LineageStamp::for_ir(
                     &ir,
@@ -604,11 +647,16 @@ impl OntologyEngine {
                 None
             };
             mark_cut_off(&mut ir, watch.cut_off());
+            stages.strategy_ms = ms_since(strategy_started);
+            let post_started = Instant::now();
             post.run(&mut ir).await?;
-            return Ok(
-                self.store_finished(cache_key, finish_with_lineage(ir, &options, stamp.as_ref()))
-            );
+            stages.post_ms = ms_since(post_started);
+            return Ok(self.store_finished(
+                cache_key,
+                finish_with_lineage(ir, &options, stamp.as_ref(), &stages)?,
+            ));
         }
+        let mut lazy_stamp: Option<crate::pipeline::lineage::LineageStamp> = None;
         let mut archive_failures: Vec<String> = Vec::new();
         let has_prebuilt = parts.iter().any(|p| p.prebuilt.is_some());
         let mut irs = Vec::with_capacity(n_parts);
@@ -678,13 +726,23 @@ impl OntologyEngine {
                     Err(e) => return Err(e),
                 },
             };
-            crate::pipeline::lineage::stamp(
-                &mut ir,
-                &content_hash,
-                strategy.name(),
-                watch.take_models(),
-                deterministic,
-            );
+            if lazy_lineage {
+                lazy_stamp = Some(crate::pipeline::lineage::LineageStamp::for_ir(
+                    &ir,
+                    &content_hash,
+                    strategy.name(),
+                    watch.take_models(),
+                    deterministic,
+                ));
+            } else {
+                crate::pipeline::lineage::stamp(
+                    &mut ir,
+                    &content_hash,
+                    strategy.name(),
+                    watch.take_models(),
+                    deterministic,
+                );
+            }
             if let Some(map) = &part.locator {
                 map.apply(&mut ir);
             }
@@ -726,8 +784,14 @@ impl OntologyEngine {
             ir.meta.warnings.extend(archive_failures);
         }
         mark_cut_off(&mut ir, watch.cut_off());
+        stages.strategy_ms = ms_since(strategy_started);
+        let post_started = Instant::now();
         post.run(&mut ir).await?;
-        Ok(self.store_finished(cache_key, finish(ir, &options)))
+        stages.post_ms = ms_since(post_started);
+        Ok(self.store_finished(
+            cache_key,
+            finish_with_lineage(ir, &options, lazy_stamp.as_ref(), &stages)?,
+        ))
     }
 
     /// Caches a serialized result and hands it back.
@@ -741,6 +805,9 @@ impl OntologyEngine {
     /// Caches a finished result as is and, when one was asked for, its loss report under
     /// [`loss_report_key`]; hands the result back with the report in `meta.loss_report`.
     fn store_finished(&self, cache_key: String, finished: Finished) -> Bytes {
+        if finished.streamed {
+            return finished.bytes;
+        }
         let Some(report) = finished.report else {
             return self.store(cache_key, finished.bytes);
         };
@@ -752,6 +819,13 @@ impl OntologyEngine {
             );
         }
         let bytes = self.store(cache_key, finished.bytes);
+        let raw = serde_json::to_vec(&report).unwrap_or_default();
+        if let Some(out) =
+            json_bytes::edit_meta(&bytes, &[MetaEdit::Set("loss_report", &raw)], true)
+        {
+            return Bytes::from(out);
+        }
+        warn!("loss report attached through a JSON tree: the result's meta is not an object");
         let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
             return bytes;
         };
@@ -868,7 +942,7 @@ impl OntologyEngine {
                 )
                 .await;
 
-            let work = engine.extract_internal(data, filename, content_type, options, false);
+            let work = engine.extract_internal(data, filename, content_type, options, false, None);
             let outcome = tokio::select! {
                 _ = &mut cancel_rx => {
                     engine.metrics.jobs_cancelled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1002,6 +1076,37 @@ fn loss_report_key(cache_key: &str) -> String {
     format!("{cache_key}+loss_report")
 }
 
+/// A cached result as a cache hit: `meta.cache_hit` true, `meta.elapsed_ms` 0, and the
+/// cached loss report at `meta.loss_report`, spliced into the bytes without a `Value` tree.
+fn mark_cache_hit(cached: &[u8], report: Option<&[u8]>) -> Result<Bytes> {
+    let mut edits = vec![
+        MetaEdit::Set("cache_hit", b"true"),
+        MetaEdit::Set("elapsed_ms", b"0"),
+    ];
+    if let Some(out) = json_bytes::edit_meta(cached, &edits, false) {
+        let out = match report {
+            Some(r) => {
+                edits.clear();
+                edits.push(MetaEdit::Set("loss_report", r));
+                json_bytes::edit_meta(&out, &edits, true).unwrap_or(out)
+            }
+            None => out,
+        };
+        return Ok(Bytes::from(out));
+    }
+    warn!("cache hit marked through a JSON tree: the cached result's meta is not an object");
+    let mut v: Value = serde_json::from_slice(cached)
+        .map_err(|e| EngineError::Internal(format!("cached result is not valid JSON: {e}")))?;
+    if let Some(meta) = v.get_mut("meta").and_then(|m| m.as_object_mut()) {
+        meta.insert("cache_hit".to_string(), Value::Bool(true));
+        meta.insert("elapsed_ms".to_string(), Value::from(0u64));
+    }
+    if let Some(report) = report.and_then(|r| serde_json::from_slice(r).ok()) {
+        attach_loss_report(&mut v, report);
+    }
+    Ok(Bytes::from(serde_json::to_vec(&v).unwrap_or_default()))
+}
+
 /// Puts `report` at `meta.loss_report` of a result.
 fn attach_loss_report(v: &mut Value, report: Value) {
     let Some(obj) = v.as_object_mut() else { return };
@@ -1013,28 +1118,169 @@ fn attach_loss_report(v: &mut Value, report: Value) {
     }
 }
 
+/// When a run started and how long its stages took: `meta.elapsed_ms` is the time from
+/// the start to serialization, and every stage is logged once the result is written.
+/// The run also carries the sink a property graph is streamed into, if any.
+#[derive(Clone)]
+struct Stages {
+    started: Instant,
+    induce_ms: u64,
+    strategy_ms: u64,
+    post_ms: u64,
+    sink: Option<SharedSink>,
+}
+
+impl Stages {
+    fn new(sink: Option<SharedSink>) -> Self {
+        Self {
+            started: Instant::now(),
+            induce_ms: 0,
+            strategy_ms: 0,
+            post_ms: 0,
+            sink,
+        }
+    }
+
+    /// Runs schema induction without a model and adds its time.
+    fn induce<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let out = f();
+        self.induce_ms += ms_since(t);
+        out
+    }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    t.elapsed().as_millis() as u64
+}
+
 /// A serialized result and, when the options ask for one, its loss report.
 struct Finished {
     bytes: Bytes,
     report: Option<crate::serializer::loss_report::LossReport>,
+    /// The result went to the run's [`OutputSink`]; `bytes` is empty.
+    streamed: bool,
+}
+
+/// Where [`OntologyEngine::extract_sync_json_into`] writes a property graph while it
+/// serializes it.
+pub struct OutputSink {
+    writer: Box<dyn std::io::Write + Send>,
+    written: Option<json_bytes::Summary>,
+    failed: Option<std::io::Error>,
+}
+
+/// An [`OutputSink`] the caller keeps a handle to, to read [`OutputSink::written`].
+pub type SharedSink = Arc<std::sync::Mutex<OutputSink>>;
+
+impl OutputSink {
+    pub fn shared(writer: Box<dyn std::io::Write + Send>) -> SharedSink {
+        Arc::new(std::sync::Mutex::new(Self {
+            writer,
+            written: None,
+            failed: None,
+        }))
+    }
+
+    /// Counts and `meta` flags of the result written to this sink, once one was.
+    pub fn written(&self) -> Option<&json_bytes::Summary> {
+        self.written.as_ref()
+    }
+
+    /// Takes [`Self::written`] out.
+    pub fn take_written(&mut self) -> Option<json_bytes::Summary> {
+        self.written.take()
+    }
+
+    /// The write error that ended the run, for the caller to report as it is.
+    pub fn take_error(&mut self) -> Option<std::io::Error> {
+        self.failed.take()
+    }
+}
+
+/// Writes after the result (a closing newline) go to the same writer.
+impl std::io::Write for OutputSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
 }
 
 /// Steps every strategy's result goes through, then serialization: known entities, fact
 /// statuses of ended facts, schema.org IRIs for common types and the caller's source
-/// tags, applied once here so they work the same for every strategy.
-fn finish(ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Finished {
-    finish_with_lineage(ir, options, None)
-}
-
+/// tags, applied once here so they work the same for every strategy. `lineage` stamps
+/// facts that have none while a property graph is written.
 fn finish_with_lineage(
     ir: crate::ir::OntologyIR,
     options: &ExtractionOptions,
     lineage: Option<&crate::pipeline::lineage::LineageStamp>,
-) -> Finished {
-    let ir = prepare(ir, options);
+    stages: &Stages,
+) -> Result<Finished> {
+    let mut ir = prepare(ir, options);
+    ir.meta.elapsed_ms = ms_since(stages.started);
+    let elapsed_ms = ir.meta.elapsed_ms;
     // The report reads the IR as it is written, so a copy is kept only when asked for.
     let snapshot = options.loss_report.then(|| ir.clone());
+    let serialize_started = Instant::now();
+    let sink = stages.sink.as_ref().filter(|_| {
+        options.output_format == crate::schema::OutputFormat::PropertyGraph && snapshot.is_none()
+    });
+    if let Some(sink) = sink {
+        let written = json_bytes::Summary {
+            entities: ir.entities.len(),
+            relations: ir.relations.len(),
+            partial: ir.meta.partial,
+            warnings: ir.meta.warnings.clone(),
+            route: ir.meta.route.clone(),
+            has_loss_report: false,
+        };
+        let mut guard = sink
+            .lock()
+            .map_err(|_| EngineError::Internal("output sink poisoned".to_string()))?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut guard.writer);
+        let res =
+            crate::serializer::property_graph::write_consuming_with_lineage(ir, lineage, &mut out)
+                .and_then(|_| std::io::Write::flush(&mut out));
+        drop(out);
+        if let Err(e) = res {
+            warn!(error = %e, "streamed result could not be written");
+            let msg = format!("cannot write the result: {e}");
+            guard.failed = Some(e);
+            return Err(EngineError::Internal(msg));
+        }
+        guard.written = Some(written);
+        info!(
+            format = options.output_format.as_str(),
+            elapsed_ms,
+            induce_ms = stages.induce_ms,
+            strategy_ms = stages.strategy_ms,
+            post_ms = stages.post_ms,
+            serialize_ms = ms_since(serialize_started),
+            streamed = true,
+            peak_rss_mb = crate::metrics::peak_rss_bytes() / (1024 * 1024),
+            "extraction stages timed"
+        );
+        return Ok(Finished {
+            bytes: Bytes::new(),
+            report: None,
+            streamed: true,
+        });
+    }
     let bytes = serialize_prepared(ir, options, lineage);
+    info!(
+        format = options.output_format.as_str(),
+        elapsed_ms,
+        induce_ms = stages.induce_ms,
+        strategy_ms = stages.strategy_ms,
+        post_ms = stages.post_ms,
+        serialize_ms = ms_since(serialize_started),
+        bytes = bytes.len(),
+        peak_rss_mb = crate::metrics::peak_rss_bytes() / (1024 * 1024),
+        "extraction stages timed"
+    );
     let report = snapshot.map(|ir| {
         let output: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         crate::serializer::loss_report::compute_loss_report(&ir, options.output_format, &output)
@@ -1050,7 +1296,11 @@ fn finish_with_lineage(
             "loss report attached"
         );
     }
-    Finished { bytes, report }
+    Ok(Finished {
+        bytes,
+        report,
+        streamed: false,
+    })
 }
 
 fn prepare(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> crate::ir::OntologyIR {
@@ -1212,6 +1462,19 @@ fn mark_cut_off_json(json: Vec<u8>, cut: usize) -> Vec<u8> {
     if cut == 0 {
         return json;
     }
+    let warning =
+        serde_json::to_vec(&crate::provider::TruncationWatch::warning(cut)).unwrap_or_default();
+    if let Some(out) = json_bytes::edit_meta(
+        &json,
+        &[
+            MetaEdit::Set("partial", b"true"),
+            MetaEdit::Push("warnings", &warning),
+        ],
+        false,
+    ) {
+        return out;
+    }
+    warn!("cut-off marked through a JSON tree: the strategy's meta is not an object");
     let Ok(mut v) = serde_json::from_slice::<Value>(&json) else {
         return json;
     };

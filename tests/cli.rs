@@ -683,6 +683,212 @@ fn empty_or_unsupported_folder_fails() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("could not extract any file in"));
 }
 
+/// A result without its run time, which differs from run to run.
+fn without_elapsed(mut v: Value) -> Value {
+    if let Some(meta) = v.get_mut("meta").and_then(Value::as_object_mut) {
+        meta.remove("elapsed_ms");
+    }
+    v
+}
+
+/// Two tables that share no entity, and a prose file offline mode cannot read.
+fn tables_folder() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("examples/team.csv", dir.path().join("a_team.csv")).unwrap();
+    let mut orders = String::from("order_id,customer,city,amount,date\n");
+    for i in 1..=30 {
+        orders.push_str(&format!(
+            "{i},Buyer {i},Zeta Town {},{i}.50,2026-01-{:02}\n",
+            i % 3,
+            i % 28 + 1
+        ));
+    }
+    std::fs::write(dir.path().join("b_orders.csv"), orders).unwrap();
+    std::fs::write(dir.path().join("c_prose.txt"), "Plain prose needs a model.").unwrap();
+    dir
+}
+
+#[test]
+fn folder_jsonl_wraps_each_engine_result_as_it_is() {
+    let dir = tables_folder();
+    let out = run(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--offline",
+        "--loss-report",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.ends_with('\n'));
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON object per line"))
+        .collect();
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(keys(&rows[0]), ["file", "ontology"]);
+    assert_eq!(keys(&rows[1]), ["file", "ontology"]);
+    assert_eq!(keys(&rows[2]), ["error", "file"]);
+    assert_eq!(rows[2]["file"], "c_prose.txt");
+
+    for row in &rows[..2] {
+        let file = row["file"].as_str().unwrap();
+        // The loss report goes to stderr, not into the row.
+        assert!(row["ontology"]["meta"].get("loss_report").is_none());
+        // The row holds what extracting the file alone gives.
+        let alone = json(&run(&[
+            "extract",
+            dir.path().join(file).to_str().unwrap(),
+            "--offline",
+        ]));
+        assert_eq!(
+            without_elapsed(row["ontology"].clone()),
+            without_elapsed(alone),
+            "{file}"
+        );
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let reports: Vec<Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.get("loss_report").is_some())
+        .collect();
+    let files: Vec<&str> = reports.iter().filter_map(|r| r["file"].as_str()).collect();
+    assert_eq!(files, ["a_team.csv", "b_orders.csv"], "{stderr}");
+}
+
+#[test]
+fn merged_folder_keeps_the_property_graph_shape() {
+    let dir = tables_folder();
+    std::fs::remove_file(dir.path().join("c_prose.txt")).unwrap();
+    let merged = json(&run(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--offline",
+        "--merge",
+    ]));
+    let alone: Vec<Value> = ["a_team.csv", "b_orders.csv"]
+        .iter()
+        .map(|f| {
+            json(&run(&[
+                "extract",
+                dir.path().join(f).to_str().unwrap(),
+                "--offline",
+            ]))
+        })
+        .collect();
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&merged), keys(&alone[0]));
+    assert_eq!(keys(&merged["meta"]), keys(&alone[0]["meta"]));
+    assert_eq!(
+        merged["meta"]["contract"],
+        "ontology-anything-property-graph"
+    );
+    let count = |v: &Value, k: &str| v[k].as_array().unwrap().len();
+    for k in ["entities", "relations"] {
+        assert_eq!(
+            count(&merged, k),
+            count(&alone[0], k) + count(&alone[1], k),
+            "{k}"
+        );
+    }
+    // Every fact names the file it came from.
+    assert!(merged["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["provenance"][0]["file"].is_string()));
+
+    // A text format of the merged graph is written as its text.
+    let ttl = dir.path().join("merged.ttl");
+    let out = run(&[
+        "extract",
+        dir.path().to_str().unwrap(),
+        "--offline",
+        "--merge",
+        "-f",
+        "turtle",
+        "-o",
+        ttl.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::read_to_string(&ttl).unwrap().contains("@prefix"));
+}
+
+#[test]
+fn streamed_result_is_the_same_in_a_file_and_a_failed_run_keeps_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let out = run(&["extract", "examples/team.csv", "--offline"]);
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(stdout.ends_with("}\n") && stdout.matches('\n').count() == 1);
+    let printed = json(&out);
+    let written = run(&[
+        "extract",
+        "examples/team.csv",
+        "--offline",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    assert!(written.status.success() && written.stdout.is_empty());
+    let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(without_elapsed(file), without_elapsed(printed.clone()));
+    // The pretty form is the same document.
+    let pretty = json(&run(&[
+        "extract",
+        "examples/team.csv",
+        "--offline",
+        "--pretty",
+    ]));
+    assert_eq!(without_elapsed(pretty), without_elapsed(printed));
+
+    // A run that fails before its result leaves the file as it was.
+    std::fs::write(&path, "keep").unwrap();
+    let prose = dir.path().join("prose.txt");
+    std::fs::write(&prose, "Plain prose needs a model.").unwrap();
+    let failed = run(&[
+        "extract",
+        prose.to_str().unwrap(),
+        "--offline",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+
+    // A file that cannot be created is named in the error.
+    let bad = dir.path().join("missing").join("out.json");
+    let failed = run(&[
+        "extract",
+        "examples/team.csv",
+        "--offline",
+        "-o",
+        bad.to_str().unwrap(),
+    ]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("cannot write") && stderr.contains("out.json"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn new_extensions_map_to_mime_types() {
     use ontology_engine::cli::content_type_for;
