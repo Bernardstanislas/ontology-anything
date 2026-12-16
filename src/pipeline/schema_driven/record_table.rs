@@ -20,8 +20,10 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 use super::{
-    decimal_comma_column, fold, normalize_properties, parse_number, read_number, SchemaIndex,
+    decimal_comma_column, fold, normalize_properties, parse_number, read_number, temporal_kind,
+    SchemaIndex,
 };
+use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{Entity, Modality, Provenance, Relation};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
@@ -359,13 +361,43 @@ fn is_number(et: Option<&EntityTypeDef>, prop: &str) -> bool {
     })
 }
 
-/// The cell's text, or its number when the column writes a decimal comma.
-fn cell_value(c: &Cell, decimal_comma: bool) -> Value {
-    let number = decimal_comma.then(|| read_number(&c.value, true)).flatten();
-    match number {
-        Some((n, _)) => serde_json::json!(n),
-        None => Value::String(c.value.clone()),
+/// How a column's cells are read before the declared type is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum CellRead {
+    #[default]
+    Text,
+    /// Numbers written with a decimal comma.
+    DecimalComma,
+    /// Dates (or date-times) whose day-month order the column proves.
+    Temporal {
+        datetime: bool,
+        order: DayMonthOrder,
+    },
+}
+
+/// The cell's text, its number when the column writes a decimal comma, or its ISO date
+/// when the column proves a day-month order. A cell that does not read that way stays
+/// text and the declared type decides (a date the calendar lacks is left out).
+fn cell_value(c: &Cell, read: CellRead) -> Value {
+    match read {
+        CellRead::DecimalComma => match read_number(&c.value, true) {
+            Some((n, _)) => serde_json::json!(n),
+            None => Value::String(c.value.clone()),
+        },
+        CellRead::Temporal { datetime, order } if order != DayMonthOrder::Unknown => {
+            let raw = Value::String(c.value.clone());
+            temporal::read_value(&raw, datetime, order)
+                .map(Value::String)
+                .unwrap_or(raw)
+        }
+        _ => Value::String(c.value.clone()),
     }
+}
+
+/// `date` or `datetime` when `prop` of `et` is declared as one.
+fn temporal_of(et: Option<&EntityTypeDef>, prop: &str) -> Option<&'static str> {
+    et.and_then(|d| d.properties.get(prop))
+        .and_then(|p| temporal_kind(&p.prop_type))
 }
 
 struct Builder<'a> {
@@ -428,26 +460,39 @@ impl Builder<'_> {
         let def = self.idx.entity_type(row_ty);
         let keys: Vec<String> = def.map(|d| d.keys.clone()).unwrap_or_default();
         let (mut rows, mut totals) = (0usize, 0usize);
-        // Columns of numbers written with a decimal comma.
-        let commas: Vec<bool> = cols
+        // Columns of numbers written with a decimal comma, and date columns whose values
+        // prove a day-month order (`13/02/2024` makes the column's `04/02/2024` 4 February).
+        let reads: Vec<CellRead> = cols
             .iter()
             .enumerate()
             .map(|(i, col)| {
-                let numeric = match col {
-                    Col::Prop(p) => is_number(def, p),
+                let (owner, prop) = match col {
+                    Col::Prop(p) => (def, p),
                     Col::EntityProp { owner_col, prop } => match &cols[*owner_col] {
-                        Col::Entity { ty, .. } => is_number(self.idx.entity_type(ty), prop),
-                        _ => false,
+                        Col::Entity { ty, .. } => (self.idx.entity_type(ty), prop),
+                        _ => return CellRead::Text,
                     },
-                    _ => false,
+                    _ => return CellRead::Text,
                 };
-                numeric
-                    && decimal_comma_column(
-                        t.rows
-                            .iter()
-                            .filter_map(|r| r.get(i)?.as_ref())
-                            .map(|c| c.value.as_str()),
-                    )
+                let values = || {
+                    t.rows
+                        .iter()
+                        .filter_map(move |r| r.get(i)?.as_ref())
+                        .map(|c| c.value.as_str())
+                };
+                if let Some(kind) = temporal_of(owner, prop) {
+                    let order = temporal::infer_day_month_order(values());
+                    info!(column = %t.headers.get(i).map(String::as_str).unwrap_or(""), property = %prop, kind, order = order.as_str(), "date column read with its day-month order");
+                    return CellRead::Temporal {
+                        datetime: kind == "datetime",
+                        order,
+                    };
+                }
+                if is_number(owner, prop) && decimal_comma_column(values()) {
+                    CellRead::DecimalComma
+                } else {
+                    CellRead::Text
+                }
             })
             .collect();
         for row in &t.rows {
@@ -477,7 +522,7 @@ impl Builder<'_> {
                         raw.insert("name".into(), Value::String(c.value.clone()));
                     }
                     Col::Prop(p) => {
-                        raw.insert(p.clone(), cell_value(c, commas[i]));
+                        raw.insert(p.clone(), cell_value(c, reads[i]));
                     }
                     Col::Extra(k) if !k.is_empty() => {
                         raw.insert(k.clone(), Value::String(c.value.clone()));
@@ -506,12 +551,12 @@ impl Builder<'_> {
                     continue;
                 };
                 // Collect wide-row properties owned by this referenced entity column.
-                let mut extra_props: Vec<(&str, &Cell, bool)> = Vec::new();
+                let mut extra_props: Vec<(&str, &Cell, CellRead)> = Vec::new();
                 for (j, other_col) in cols.iter().enumerate() {
                     if let Col::EntityProp { owner_col, prop } = other_col {
                         if *owner_col == i {
                             if let Some(pc) = cell(j) {
-                                extra_props.push((prop.as_str(), pc, commas[j]));
+                                extra_props.push((prop.as_str(), pc, reads[j]));
                             }
                         }
                     }
@@ -635,12 +680,16 @@ impl Builder<'_> {
             });
             let (mut cells, mut totals) = (0usize, 0usize);
             let mut labels: HashMap<String, String> = HashMap::new();
-            let comma = decimal_comma_column(
+            let comma_read = if decimal_comma_column(
                 t.rows
                     .iter()
                     .flat_map(|r| r.iter().skip(1).flatten())
                     .map(|c| c.value.as_str()),
-            );
+            ) {
+                CellRead::DecimalComma
+            } else {
+                CellRead::Text
+            };
             for row in &t.rows {
                 let Some(Some(lc)) = row.first() else {
                     continue;
@@ -657,7 +706,7 @@ impl Builder<'_> {
                     let mut raw = Map::new();
                     raw.insert(label_p.clone(), Value::String(lc.value.clone()));
                     raw.insert(col_p.clone(), Value::String(h.clone()));
-                    raw.insert(value_p.clone(), cell_value(vc, comma));
+                    raw.insert(value_p.clone(), cell_value(vc, comma_read));
                     raw.insert(
                         "name".into(),
                         Value::String(format!("{} {}", lc.value, h.trim())),

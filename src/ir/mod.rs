@@ -6,6 +6,7 @@ use crate::schema::{OntologySchema, SchemaMode};
 
 pub(crate) mod identity;
 pub mod known;
+pub mod temporal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

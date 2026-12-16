@@ -44,6 +44,7 @@ use tracing::{debug, info, warn};
 use crate::bench::prices::PriceTable;
 use crate::error::{EngineError, Result};
 use crate::ir::identity::{normalize as norm_text, Groups};
+use crate::ir::temporal::{self, DayMonthOrder, Rejection};
 use crate::ir::{
     Entity, ExtractionMeta, FactStatus, GlossaryItem, HeldEnds, HeldFact, HeldReason, Modality,
     OntologyIR, Passage, ProposedEntityType, ProposedExtensions, ProposedRelationType, Provenance,
@@ -423,7 +424,12 @@ struct SchemaIndex<'a> {
     schema: &'a OntologySchema,
     entity_by_fold: HashMap<String, &'a EntityTypeDef>,
     relation_by_fold: HashMap<String, &'a RelationTypeDef>,
+    /// Values not read as a date or date-time, per type, property, kind and reason: one
+    /// `meta.warnings` line each.
+    temporal_rejects: std::sync::Mutex<TemporalRejects>,
 }
+
+type TemporalRejects = BTreeMap<(String, String, &'static str, Rejection), usize>;
 
 impl<'a> SchemaIndex<'a> {
     fn new(schema: &'a OntologySchema) -> Self {
@@ -446,7 +452,34 @@ impl<'a> SchemaIndex<'a> {
             schema,
             entity_by_fold,
             relation_by_fold,
+            temporal_rejects: Default::default(),
         }
+    }
+
+    /// Counts a value of `ty.prop` that was not read as a `kind` (`date`/`datetime`).
+    fn reject_temporal(&self, ty: &str, prop: &str, kind: &'static str, why: Rejection, v: &Value) {
+        debug!(ty, property = prop, kind, reason = why.as_str(), value = %v, "value not read as a date; property dropped");
+        if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+            return;
+        }
+        if let Ok(mut m) = self.temporal_rejects.lock() {
+            *m.entry((ty.to_string(), prop.to_string(), kind, why))
+                .or_default() += 1;
+        }
+    }
+
+    /// `<Type>.<property>: N value(s) not read as date (invalid_date)` lines, drained.
+    fn temporal_warnings(&self) -> Vec<String> {
+        let Ok(mut m) = self.temporal_rejects.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *m)
+            .into_iter()
+            .map(|((ty, prop, kind, why), n)| {
+                info!(ty = %ty, property = %prop, kind, reason = why.as_str(), count = n, "values not read as a date were left out");
+                format!("{ty}.{prop}: {n} value(s) not read as {kind} ({})", why.as_str())
+            })
+            .collect()
     }
 
     fn entity_type(&self, raw: &str) -> Option<&'a EntityTypeDef> {
@@ -604,28 +637,6 @@ fn decimal_comma_column<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
         .any(|v| read_number(v, false).is_some_and(|(_, proves)| proves))
 }
 
-fn normalize_date(s: &str) -> String {
-    let t = s.trim();
-    const FORMATS: [&str; 10] = [
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%Y.%m.%d",
-        "%B %d, %Y",
-        "%b %d, %Y",
-        "%d %B %Y",
-        "%d %b %Y",
-        "%m/%d/%Y",
-        "%Y년 %m월 %d일",
-        "%Y. %m. %d.",
-    ];
-    for f in FORMATS {
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(t, f) {
-            return d.format("%Y-%m-%d").to_string();
-        }
-    }
-    t.to_string()
-}
-
 /// Coerces `v` to the declared type; `None` when it cannot be read as that type.
 fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
     if v.is_null() {
@@ -659,17 +670,16 @@ fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
             Value::Number(n) => n.as_i64().map(|i| json!(i != 0)),
             _ => None,
         },
-        "date" => match &v {
-            Value::String(s) => Some(json!(normalize_date(s))),
-            Value::Number(n) => Some(json!(n.to_string())),
-            _ => None,
-        },
+        // Read on the calendar; a number is a date only as a four-digit year.
+        "date" | "datetime" => temporal::read_value(&v, ty == "datetime", DayMonthOrder::Unknown)
+            .ok()
+            .map(Value::String),
         "array" => match v {
             Value::Array(_) => Some(v),
             other => Some(json!([other])),
         },
         "object" => v.is_object().then_some(v),
-        // string, text, datetime, ref:Type
+        // string, text, ref:Type
         _ => match v {
             Value::String(s) if s.trim().is_empty() => None,
             Value::String(_) => Some(v),
@@ -696,6 +706,15 @@ fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
             other => snap_enum(allowed, &other.to_string()).map(Value::String),
         },
         _ => Some(out),
+    }
+}
+
+/// `date` or `datetime` when the declared type is one.
+pub(super) fn temporal_kind(prop_type: &str) -> Option<&'static str> {
+    match prop_type.to_lowercase().as_str() {
+        "date" => Some("date"),
+        "datetime" => Some("datetime"),
+        _ => None,
     }
 }
 
@@ -729,17 +748,24 @@ fn normalize_properties(
                         debug!(ty = type_name, property = %name, value = %cv, "property value breaks a schema constraint; dropped");
                     }
                 }
-                None => {
-                    debug!(ty = type_name, property = %name, value = %v, expected = %def.prop_type, "property value does not fit the declared type; dropped");
-                }
+                None => match temporal_kind(&def.prop_type).and_then(|kind| {
+                    let datetime = kind == "datetime";
+                    temporal::read_value(&v, datetime, DayMonthOrder::Unknown)
+                        .err()
+                        .map(|why| (kind, why))
+                }) {
+                    Some((kind, why)) => idx.reject_temporal(type_name, name, kind, why, &v),
+                    None => {
+                        debug!(ty = type_name, property = %name, value = %v, expected = %def.prop_type, "property value does not fit the declared type; dropped");
+                    }
+                },
             },
             None if TEMPORAL_KEYS.contains(&k.as_str()) => {
-                let d = match &v {
-                    Value::String(s) => normalize_date(s),
-                    other => other.to_string().trim_matches('"').to_string(),
-                };
-                if !d.trim().is_empty() {
-                    out.insert(k, Value::String(d));
+                match temporal::read_value(&v, true, DayMonthOrder::Unknown) {
+                    Ok(d) => {
+                        out.insert(k, Value::String(d));
+                    }
+                    Err(why) => idx.reject_temporal(type_name, &k, "date", why, &v),
                 }
             }
             None if (k == "name" || mode != SchemaMode::Strict)
@@ -3696,6 +3722,7 @@ pub async fn extract(
     } else {
         ProposedExtensions::default()
     };
+    warnings.extend(run.idx.temporal_warnings());
     let ir = OntologyIR {
         meta: ExtractionMeta {
             source_blake3: Default::default(),
@@ -3871,6 +3898,32 @@ mod tests {
         assert_eq!(
             coerce(json!(42), &prop("string", false, None)),
             Some(json!("42"))
+        );
+        // Dates are read on the calendar; a number is a date only as a year.
+        assert_eq!(
+            coerce(json!("2024-02-30"), &prop("date", false, None)),
+            None
+        );
+        assert_eq!(
+            coerce(json!("13/02/2024"), &prop("date", false, None)),
+            Some(json!("2024-02-13"))
+        );
+        assert_eq!(
+            coerce(json!("04/02/2024"), &prop("date", false, None)),
+            None
+        );
+        assert_eq!(
+            coerce(json!(2024), &prop("date", false, None)),
+            Some(json!("2024"))
+        );
+        assert_eq!(coerce(json!(42), &prop("date", false, None)), None);
+        assert_eq!(
+            coerce(json!("2024-03-05 14:30"), &prop("datetime", false, None)),
+            Some(json!("2024-03-05T14:30:00"))
+        );
+        assert_eq!(
+            coerce(json!("yesterday"), &prop("datetime", false, None)),
+            None
         );
         assert_eq!(
             coerce(json!("x"), &prop("array", false, None)),
