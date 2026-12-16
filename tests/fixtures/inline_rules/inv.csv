@@ -1,0 +1,3 @@
+sku,name,price,stock,released,category,supplier
+A-1,Widget,"1,299.50",12,2024-03-05,tools,Acme
+A-2,Gadget,$15,-3,2024-13-01,toys,Acme

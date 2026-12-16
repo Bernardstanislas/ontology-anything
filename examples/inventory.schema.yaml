@@ -1,0 +1,20 @@
+# Rules sit next to the property they govern, as in JSON Schema or Pydantic.
+# They compile into `constraints`, so every output format reads the same rules.
+#   ontology-anything extract examples/inventory.csv --schema examples/inventory.schema.yaml -m strict --offline
+entity_types:
+  - name: Product
+    key: [sku]
+    required: [name]
+    properties:
+      sku: {type: string, required: true, pattern: "^[A-Z]-\\d+$", unique: true}
+      name: string
+      price: {type: number, minimum: 0, maximum: 10000}
+      stock: {type: integer, min: 0}
+      released: {type: string, format: date}
+      category: {type: string, enum: [tools, toys]}
+  - name: Supplier
+    key: name
+    properties:
+      name: {type: string, required: true, min_length: 2}
+relation_types:
+  - {name: SUPPLIED_BY, source: Product, target: Supplier, cardinality: many_to_one}

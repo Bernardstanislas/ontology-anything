@@ -1,0 +1,23 @@
+# The same rules as inline.schema.yaml, written in `constraints`.
+entity_types:
+  - name: Product
+    keys: [sku]
+    properties:
+      sku: {type: string, required: true}
+      name: {type: string, required: true}
+      price: {type: number}
+      stock: {type: integer}
+      released: {type: date}
+      category: {type: string, enum_values: [tools, toys]}
+  - name: Supplier
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+relation_types:
+  - {name: SUPPLIED_BY, source: Product, target: Supplier, cardinality: many_to_one}
+constraints:
+  - {kind: range, target: Product.price, params: {min: 0, max: 10000}}
+  - {kind: pattern, target: Product.sku, params: {pattern: "^[A-Z]-\\d+$"}}
+  - {kind: unique, target: Product.sku}
+  - {kind: range, target: Product.stock, params: {min: 0}}
+  - {kind: range, target: Supplier.name, params: {min_length: 2}}

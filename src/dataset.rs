@@ -87,21 +87,29 @@ impl SampleItem {
                 })?;
                 let yaml = crate::config::is_yaml_path(&p);
                 tracing::debug!(path = %p.display(), sample = %self.id, yaml, "dataset schema read");
-                let schema: OntologySchema = if yaml {
-                    serde_yaml::from_str(&raw).map_err(|e| {
-                        EngineError::InvalidSchema(format!(
-                            "invalid schema YAML '{}': {e}",
-                            p.display()
-                        ))
-                    })?
+                let (what, parsed) = if yaml {
+                    (
+                        "YAML",
+                        serde_yaml::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string()),
+                    )
                 } else {
-                    serde_json::from_str(&raw).map_err(|e| {
+                    (
+                        "JSON",
+                        serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string()),
+                    )
+                };
+                // Rules next to properties (`minimum`, `pattern`, `enum`) become constraints.
+                let schema: OntologySchema = parsed
+                    .and_then(|mut v| {
+                        crate::schema::desugar_inline_rules(&mut v, false)?;
+                        serde_json::from_value(v).map_err(|e| e.to_string())
+                    })
+                    .map_err(|e| {
                         EngineError::InvalidSchema(format!(
-                            "invalid schema JSON '{}': {e}",
+                            "invalid schema {what} '{}': {e}",
                             p.display()
                         ))
-                    })?
-                };
+                    })?;
                 schema.validate()?;
                 Ok(Some(schema))
             }

@@ -6,6 +6,7 @@ use crate::error::{EngineError, Result};
 
 pub mod aom;
 pub mod graphql;
+pub mod inline;
 pub mod jsonld;
 pub mod jsonschema;
 pub mod load;
@@ -18,6 +19,8 @@ pub mod tree_induce;
 pub mod turtle;
 pub mod vocab;
 pub(crate) mod xml;
+
+pub use inline::desugar_inline_rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -540,9 +543,12 @@ where
                 })
                 .map_err(serde::de::Error::custom)
         }
-        Some(v) => serde_json::from_value(v)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some(mut v) => {
+            desugar_inline_rules(&mut v, false).map_err(serde::de::Error::custom)?;
+            serde_json::from_value(v)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
     }
 }
 
@@ -577,8 +583,11 @@ impl ExtractionOptions {
             match raw
                 .as_ref()
                 .and_then(|r| r.get("ontology_schema"))
-                .map(check_schema_keys)
-            {
+                .map(|s| {
+                    let mut s = s.clone();
+                    desugar_inline_rules(&mut s, false)?;
+                    check_schema_keys(&s)
+                }) {
                 Some(Err(keys)) => format!("invalid ontology_schema: {keys}"),
                 _ => e,
             }
@@ -895,6 +904,11 @@ impl OntologySchema {
                     }
                 }
             }
+        }
+        // Rules a model wrote next to a property (`pattern`, `min`, `enum`) become
+        // constraints before the keys the schema does not know are dropped.
+        if let Err(e) = desugar_inline_rules(&mut v, true) {
+            tracing::warn!(error = %e, "schema: inline rules a model wrote were not compiled");
         }
         // A model may add keys of its own (`examples`, `notes`): drop them instead of failing.
         prune_unknown_keys(&mut v);
@@ -1508,8 +1522,22 @@ impl OntologySchema {
         })
     }
 
+    /// BLAKE3 of the schema with its constraints in a fixed order, so the same rules
+    /// written next to properties or in `constraints`, in any order, give one cache key.
     pub fn canonical_hash(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let key = |c: &SchemaConstraint| serde_json::to_string(c).unwrap_or_default();
+        let sorted = self
+            .constraints
+            .windows(2)
+            .all(|w| key(&w[0]) <= key(&w[1]));
+        let bytes = if sorted {
+            serde_json::to_vec(self)
+        } else {
+            let mut s = self.clone();
+            s.constraints.sort_by_cached_key(key);
+            serde_json::to_vec(&s)
+        }
+        .unwrap_or_default();
         blake3::hash(&bytes).to_hex().to_string()
     }
 
@@ -1843,11 +1871,25 @@ const RELATION_KEYS: &[&str] = &[
 const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values", "unit"];
 const CONSTRAINT_KEYS: &[&str] = &["kind", "target", "params"];
 
+/// The known key `key` most likely misspells: one it abbreviates (`uniq` -> `unique`,
+/// three characters or more), else one at most one edit away in a short key, one per
+/// three characters of the shorter of the two otherwise (`enm` -> `enum`, `minimun` ->
+/// `minimum`, but never `unit` for `enum`, `min` or `unique`).
 fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
+    let n = key.chars().count();
+    if n >= 3 {
+        if let Some(k) = known
+            .iter()
+            .filter(|k| k.len() > key.len() && k.starts_with(key))
+            .min_by_key(|k| k.len())
+        {
+            return Some(k);
+        }
+    }
     known
         .iter()
         .map(|k| (*k, strsim::damerau_levenshtein(key, k)))
-        .filter(|(k, d)| *d <= 3.max(k.len() / 3))
+        .filter(|(k, d)| *d <= 1.max(n.min(k.chars().count()) / 3))
         .min_by_key(|(_, d)| *d)
         .map(|(k, _)| k)
 }
@@ -1857,6 +1899,14 @@ fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
 /// 'enum_values'?)`. Unknown keys would otherwise switch constraints off silently.
 pub fn check_schema_keys(raw: &Value) -> std::result::Result<(), String> {
     let mut errs: Vec<String> = Vec::new();
+    // Rule keys are compiled away by [`desugar_inline_rules`] before this check; they are
+    // listed so a misspelled one is named (`enm` -> `enum`).
+    let with = |a: &[&'static str], b: &[&'static str]| -> Vec<&'static str> {
+        a.iter().chain(b).copied().collect()
+    };
+    let entity_keys = with(ENTITY_KEYS, inline::ENTITY_RULE_KEYS);
+    let relation_keys = with(RELATION_KEYS, inline::RELATION_RULE_KEYS);
+    let property_keys = with(PROPERTY_KEYS, inline::PROPERTY_RULE_KEYS);
     let mut check = |obj: &serde_json::Map<String, Value>, known: &[&str], at: &str| {
         for k in obj.keys() {
             if !known.contains(&k.as_str()) {
@@ -1872,8 +1922,8 @@ pub fn check_schema_keys(raw: &Value) -> std::result::Result<(), String> {
     };
     check(root, SCHEMA_KEYS, "schema");
     for (list, known) in [
-        ("entity_types", ENTITY_KEYS),
-        ("relation_types", RELATION_KEYS),
+        ("entity_types", entity_keys.as_slice()),
+        ("relation_types", relation_keys.as_slice()),
     ] {
         for (i, item) in root
             .get(list)
@@ -1895,7 +1945,7 @@ pub fn check_schema_keys(raw: &Value) -> std::result::Result<(), String> {
                 .flatten()
             {
                 if let Some(pd) = pd.as_object() {
-                    check(pd, PROPERTY_KEYS, &format!("{at}.properties.{pn}"));
+                    check(pd, &property_keys, &format!("{at}.properties.{pn}"));
                 }
             }
         }
@@ -2072,6 +2122,24 @@ pub fn compile_schema_pattern(pattern: &str) -> std::result::Result<regex::Regex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closest_names_rule_keys_and_never_unit_for_short_ones() {
+        let keys: Vec<&str> = PROPERTY_KEYS
+            .iter()
+            .chain(inline::PROPERTY_RULE_KEYS)
+            .copied()
+            .collect();
+        assert_eq!(closest("enm", &keys), Some("enum"));
+        assert_eq!(closest("minimun", &keys), Some("minimum"));
+        assert_eq!(closest("uniq", &keys), Some("unique"));
+        assert_eq!(closest("enum_value", &keys), Some("enum_values"));
+        assert_eq!(closest("unti", &keys), Some("unit"));
+        for k in ["enum", "min", "unique", "max"] {
+            assert_ne!(closest(k, PROPERTY_KEYS), Some("unit"), "{k}");
+        }
+        assert_eq!(closest("cardinalty", RELATION_KEYS), Some("cardinality"));
+    }
 
     #[test]
     fn relation_subclass_validation_and_inherited_cardinality() {

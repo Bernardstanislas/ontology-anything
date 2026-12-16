@@ -76,6 +76,10 @@ listed under `held` as `schema_violation`. A held relation names both ends: `sou
 `target_name`, `source_type`, `target_type`, and `source_id` / `target_id` when that end is in
 `entities`.
 
+Rules can also sit next to a property, as in JSON Schema or Pydantic, and compile into `constraints`:
+`sku: {type: string, pattern: "^[A-Z]-\\d+$", unique: true}`, `price: {type: number, minimum: 0}`,
+`category: {type: string, enum: [tools, toys]}`, `price: number`, and `key: [sku]` or `required: [name]` on a type.
+
 ## How facts are found
 
 The default strategy is `grounded_v17`. On the benchmark schema, or with `--pin-models`, it keeps the exact same fixed model backbone as `grounded_v14`, `grounded_v15`, and `grounded_v16` —
