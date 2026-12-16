@@ -13,12 +13,14 @@ finds the evidence in the source.
 ## Before you start
 
 Run `ontology-anything doctor`. Fix every `✗` line. A `!` line only turns off part of
-the engine (no API key means tables only, no `ffmpeg` means no video).
+the engine (no API key and no local model server means tables only, no `ffmpeg` means
+no video).
 
 ## Extract
 
 ```bash
 ontology-anything extract notes.md                                # induce a schema
+ontology-anything extract notes.md --base-url http://localhost:11434/v1 --model llama3.1  # local Ollama: no key, nothing leaves the machine
 ontology-anything extract notes.md --schema schema.json           # hybrid: your schema plus suggestions
 ontology-anything extract notes.md --schema schema.json -m strict # only your schema
 ontology-anything extract table.csv --offline                     # no model, no network: schema from the columns
@@ -49,7 +51,9 @@ ontology-anything extract https://example.com/q4.xlsx --offline   # download, th
 - `--verification-policy`: how `--verification-level` handles failing facts (`warn`, `hold` default, `reject`).
 - `--execution-mode`: rule/model/verification routing mode (`fast`, `economical`, `balanced`, `verified`).
 - `--offline`: Rust parses CSV, TSV, JSON, JSONL, YAML, TOML, XML, HTML and Markdown tables, XLSX/XLS/ODS sheets, and DOCX/DOC/PPTX/HWP/HWPX/ODT/ODP/RTF tables with zero model calls, with or without `--schema`. Nested JSON, YAML, TOML and XML documents (API responses, `docker-compose.yml`, config files, XML exports) work with `--offline` too: every object becomes an entity typed by its key (`employees` -> `Employee`), nested objects become `HAS_<KEY>` relations, values that name another object become references (`manager: "Alice"` -> `MANAGER`), and each fact carries its JSON Pointer or XML path; with `--schema`, `strict` holds what does not fit and `hybrid` proposes it. Titles and paragraphs next to a table are skipped with a warning; prose with no table and no `--schema` fails with an error that says so. Without `--offline`, a table-only input whose model cannot be reached (no API key, no network) falls back to the same model-free reading and says so in `meta.warnings`.
-- `--model`: override the OpenRouter model, e.g. `google/gemini-2.5-flash`. Without it, `text_model` from the config is used.
+- `--model`: override the model, e.g. `google/gemini-2.5-flash` on OpenRouter or `llama3.1` on a local server. Without it, `text_model` from the config is used.
+- `--base-url URL`: use an OpenAI-compatible server (Ollama `http://localhost:11434/v1`, vLLM, LM Studio) as provider `local`. No API key needed and no data goes to the cloud, so prefer it for confidential files when the user runs one. Without `--model`, the first model the server lists is used.
+- `--provider NAME`: pick `openrouter` or a `[[providers]]` entry from the config (`"provider": {"name": ...}` over HTTP and gRPC). `doctor` shows whether each one answers.
 - `--pin-models`: keep the benchmark backbone (`google/gemini-3-flash-preview` + `typesafe/jev-1.14`) for reproducible runs; ignores `--model`.
 - `--strategy`: extraction strategy, `grounded_v17` by default (see below). Also takes the path to your own algorithm script (`--strategy ./my_algo.py`); `ontology-anything strategies` lists every name.
 

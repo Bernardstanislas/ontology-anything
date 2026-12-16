@@ -109,6 +109,10 @@ impl ModelProvider for BackboneRouter {
         self.backbone.decision.clone()
     }
 
+    fn endpoint(&self) -> Option<String> {
+        self.inner.endpoint()
+    }
+
     fn max_output_tokens(&self) -> u32 {
         self.inner.max_output_tokens()
     }

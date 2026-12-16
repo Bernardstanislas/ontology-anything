@@ -38,6 +38,22 @@ timeout_secs = 60
 max_retries = 3
 base_backoff_ms = 200
 
+# A local OpenAI-compatible model server (Ollama, vLLM, LM Studio, llama.cpp): no key,
+# nothing leaves the machine. Pick it with `--provider ollama`, `"provider": {"name":
+# "ollama"}` in API options, or `default_provider = "ollama"` above. One-off runs need no
+# entry: `extract notes.md --base-url http://localhost:11434/v1 --model llama3.1`.
+# [[providers]]
+# name = "ollama"                      # unique; not "openrouter"
+# kind = "openai_compatible"           # the only kind so far
+# base_url = "http://localhost:11434/v1"
+# text_model = "llama3.1"              # required
+# vision_model = "llava"               # optional; left out: text_model
+# audio_model = "qwen2-audio"          # optional; left out: text_model
+# api_key_env = "VLLM_API_KEY"         # optional; left out: no Authorization header
+# fallback_models = ["qwen2.5"]        # tried in order, on this same server only
+# timeout_secs = 300
+# max_output_tokens = 16384
+
 # Your own extraction algorithms (any language, JSON on stdin/stdout).
 # See examples/plugins/README.md for the protocol.
 # [pipeline]

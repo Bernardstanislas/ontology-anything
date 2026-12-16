@@ -13,7 +13,7 @@ use ontology_engine::api::grpc::GrpcOntologyService;
 use ontology_engine::api::http;
 use ontology_engine::api::{OntologyEngine, OutputSink, SharedSink};
 use ontology_engine::cli;
-use ontology_engine::config::EngineConfig;
+use ontology_engine::config::{EngineConfig, ProviderEntry};
 use ontology_engine::pipeline::plugin::{looks_like_path, PluginStrategyConfig};
 use ontology_engine::provider::offline::OfflineProvider;
 use ontology_engine::schema::{
@@ -178,9 +178,18 @@ struct ExtractArgs {
     /// `--source-tag kind=report --source-tag trust=high` (repeatable)
     #[arg(long = "source-tag", value_name = "KEY=VALUE", value_parser = parse_source_tag)]
     source_tags: Vec<(String, String)>,
-    /// Model id for the provider, e.g. google/gemini-2.5-flash
+    /// Model id for the provider, e.g. google/gemini-2.5-flash, or llama3.1 on a local server
     #[arg(long)]
     model: Option<String>,
+    /// Model provider to use: `openrouter` or a `[[providers]]` name from the config
+    #[arg(long, value_name = "NAME", conflicts_with = "offline")]
+    provider: Option<String>,
+    /// Address of an OpenAI-compatible model server (Ollama, vLLM, LM Studio), e.g.
+    /// http://localhost:11434/v1. No API key needed and nothing goes to OpenRouter. Registers
+    /// it as provider `local` (or the `--provider` name) and uses it; without `--model`,
+    /// the first model the server lists
+    #[arg(long, value_name = "URL", conflicts_with = "offline")]
+    base_url: Option<String>,
     /// MIME type, when the file extension is missing or misleading
     #[arg(long)]
     content_type: Option<String>,
@@ -402,7 +411,7 @@ fn main() -> ExitCode {
         }
         Cmd::Doctor { json } => {
             init_logs("warn", false);
-            doctor(json)
+            doctor(json, &rt)
         }
         Cmd::Skill(cmd) => {
             init_logs("warn", false);
@@ -597,6 +606,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         .max(config.limits.async_max_bytes);
     config.limits.sync_max_media_secs = u64::MAX / 1000;
     let max_download = config.limits.async_max_bytes;
+    pick_provider(&mut config, &args).await?;
     let engine = Arc::new(OntologyEngine::new(config)?);
     if args.offline {
         engine.register_provider(Arc::new(OfflineProvider), true);
@@ -1338,8 +1348,66 @@ fn schema_of(res: &Extracted) -> Option<ontology_engine::schema::OntologySchema>
     s.validate().is_ok().then_some(s)
 }
 
-fn doctor(json: bool) -> AnyResult<ExitCode> {
-    let checks = cli::doctor();
+/// Applies `--provider` and `--base-url`: a `--base-url` server is registered (as `local`
+/// unless `--provider` names it) and becomes the default; `--provider` alone picks a
+/// registered one. Without `--model`, the first model the server lists is used.
+async fn pick_provider(config: &mut EngineConfig, args: &ExtractArgs) -> AnyResult<()> {
+    let name = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if let Some(url) = args.base_url.as_deref().map(str::trim) {
+        let name = name.unwrap_or("local");
+        let configured = config
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.text_model.clone());
+        let model = match args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(m) => m.to_string(),
+            None if configured.is_some() => configured.unwrap_or_default(),
+            None => {
+                let models = ontology_engine::provider::openai_compatible::list_models(
+                    url,
+                    None,
+                    std::time::Duration::from_secs(10),
+                )
+                .await?;
+                let first = models.into_iter().next().ok_or_else(|| {
+                    format!("{url}/models lists no model; pass --model (e.g. --model llama3.1)")
+                })?;
+                info!(model = %first, "no --model given; using the first model the server lists");
+                first
+            }
+        };
+        match config.providers.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                p.base_url = url.to_string();
+                p.text_model = model;
+            }
+            None => config
+                .providers
+                .push(ProviderEntry::openai_compatible(name, url, &model)),
+        }
+        config.provider.default_provider = name.to_string();
+        info!(provider = %name, base_url = %url, "local model server selected");
+    } else if let Some(name) = name {
+        config.provider.default_provider = name.to_string();
+    }
+    Ok(())
+}
+
+fn doctor(json: bool, rt: &tokio::runtime::Runtime) -> AnyResult<ExitCode> {
+    let mut checks = cli::doctor();
+    if let Ok(config) = EngineConfig::from_env_or_file() {
+        checks.extend(rt.block_on(cli::provider_checks(&config)));
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&checks)?);
     } else {
