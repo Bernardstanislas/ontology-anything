@@ -647,9 +647,11 @@ pub fn schema_from_value(
             .map_err(|e| format!("JSON Schema: {e}"))?,
         _ if is_meta_ontology_schema(v) => meta_ontology_schema_from_value(v)?,
         _ => {
-            super::check_schema_keys(v)?;
+            let mut v = v.clone();
+            super::desugar_inline_rules(&mut v, false)?;
+            super::check_schema_keys(&v)?;
             (
-                serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+                serde_json::from_value(v).map_err(|e| e.to_string())?,
                 Vec::new(),
             )
         }
