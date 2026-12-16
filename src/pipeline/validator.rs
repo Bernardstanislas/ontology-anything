@@ -784,6 +784,34 @@ fn check_constraint(
     let (ty, _) = c.split_target();
     let prop = c.property();
     match kind {
+        ConstraintKind::Unique if c.properties().len() >= 2 => {
+            // `UNIQUE (a, b)`: the values together; a row missing one of them is not compared.
+            let props = c.properties();
+            let mut seen: HashMap<Vec<String>, &str> = HashMap::new();
+            for (k, id, item) in items_of(schema, ty, entities, relations) {
+                let Some(key) = props
+                    .iter()
+                    .map(|p| item.get(*p).filter(|v| !v.is_null()).map(unique_key))
+                    .collect::<Option<Vec<String>>>()
+                else {
+                    continue;
+                };
+                if let Some(first) = seen.get(&key) {
+                    out.push(violation(
+                        k,
+                        id,
+                        "CONSTRAINT_UNIQUE",
+                        format!(
+                            "'{ty}({})' values ({}) are also used by '{first}'",
+                            props.join(", "),
+                            key.join(", ")
+                        ),
+                    ));
+                } else {
+                    seen.insert(key, id);
+                }
+            }
+        }
         ConstraintKind::Unique => {
             let Some(p) = prop else { return };
             let mut seen: HashMap<String, &str> = HashMap::new();
@@ -1173,6 +1201,34 @@ mod tests {
         let mut c: Vec<&str> = v.iter().map(|v| v.code.as_str()).collect();
         c.sort();
         c
+    }
+
+    #[test]
+    fn composite_unique_checks_values_together() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Seat", "properties": {
+                "room": {"type": "string"}, "seat_no": {"type": "integer"}}}],
+            "constraints": [{"kind": "unique", "target": "Seat",
+                             "params": {"properties": ["room", "seat_no"]}}]
+        }))
+        .unwrap();
+        s.validate()
+            .expect("a unique rule over two properties is valid");
+        let ents = vec![
+            ent("s1", "Seat", json!({"room": "A", "seat_no": 1})),
+            ent("s2", "Seat", json!({"room": "A", "seat_no": 2})),
+            ent("s3", "Seat", json!({"room": "B", "seat_no": 1})),
+            ent("s4", "Seat", json!({"room": "a", "seat_no": 1})),
+            ent("s5", "Seat", json!({"room": "A"})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &[]);
+        let ids: Vec<&str> = v
+            .iter()
+            .filter(|v| v.code == "CONSTRAINT_UNIQUE")
+            .map(|v| v.item_id.as_str())
+            .collect();
+        // Only s4 repeats both values of s1; one shared value alone is no conflict.
+        assert_eq!(ids, ["s4"], "{v:#?}");
     }
 
     #[test]

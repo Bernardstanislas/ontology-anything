@@ -364,6 +364,8 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
             target: "Project".to_string(),
             properties: BTreeMap::new(),
             cardinality: None,
+            key_columns: Vec::new(),
+            key_name: None,
         }],
         constraints: vec![],
     };

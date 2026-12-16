@@ -3506,6 +3506,8 @@ pub async fn extract(
                 target: t.clone(),
                 properties: BTreeMap::new(),
                 cardinality: None,
+                key_columns: Vec::new(),
+                key_name: None,
             });
         }
     }

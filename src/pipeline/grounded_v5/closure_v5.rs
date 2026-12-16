@@ -396,6 +396,8 @@ mod tests {
                     description: None,
                     properties: BTreeMap::new(),
                     cardinality: None,
+                    key_columns: Vec::new(),
+                    key_name: None,
                 },
                 RelationTypeDef {
                     iri: None,
@@ -409,6 +411,8 @@ mod tests {
                     description: None,
                     properties: BTreeMap::new(),
                     cardinality: None,
+                    key_columns: Vec::new(),
+                    key_name: None,
                 },
                 RelationTypeDef {
                     iri: None,
@@ -422,6 +426,8 @@ mod tests {
                     description: None,
                     properties: BTreeMap::new(),
                     cardinality: None,
+                    key_columns: Vec::new(),
+                    key_name: None,
                 },
             ],
             constraints: vec![],

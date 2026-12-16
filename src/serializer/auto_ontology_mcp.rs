@@ -508,6 +508,33 @@ pub fn store_names(ir: &OntologyIR) -> Vec<StoreNames> {
         .collect()
 }
 
+/// The name auto-ontology-mcp gives a multi-column key (`lines(a, b) → pairs(x, y)`):
+/// the schema's `key_name` when the reader kept the source's, else one made from the
+/// store tables [`store_names`] gives both ends. `None` for a relation of one column.
+pub fn relation_key_name(
+    rt: &crate::schema::RelationTypeDef,
+    names: &[StoreNames],
+) -> Option<String> {
+    if rt.key_columns.is_empty() {
+        return None;
+    }
+    if let Some(n) = rt.key_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        return Some(n.to_string());
+    }
+    let table = |ty: &str| {
+        names
+            .iter()
+            .find(|n| n.entity_type == ty)
+            .map(|n| n.table.clone())
+            .unwrap_or_else(|| pluralize_table(ty))
+    };
+    Some(crate::schema::key_name(
+        &table(&rt.source),
+        &table(&rt.target),
+        &rt.key_columns,
+    ))
+}
+
 /// The snake_case verb auto-ontology-mcp accepts for a relation name (2 to 41 chars).
 pub(crate) fn relation_verb(name: &str) -> String {
     let verb = ident(name, "rel", 41);
@@ -887,6 +914,29 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
             })
             .map(|c| constraint_json(c, true))
             .collect();
+        // A multi-column foreign key: the store keeps the Term's `ontology.constraints` as
+        // given, so the key's pairs and auto-ontology-mcp's name for it travel there.
+        let mut entity_constraints = entity_constraints;
+        for rt in ir
+            .schema
+            .relation_types
+            .iter()
+            .filter(|r| r.source == type_name)
+        {
+            let Some(key) = relation_key_name(rt, &names) else {
+                continue;
+            };
+            entity_constraints.push(json!({
+                "kind": "foreign_key",
+                "target": type_name,
+                "params": {
+                    "relation": rt.name,
+                    "references": rt.target,
+                    "constraints": [key],
+                    "key_columns": rt.key_columns,
+                }
+            }));
+        }
         if !entity_constraints.is_empty() {
             ontology.insert("constraints".into(), json!(entity_constraints));
         }

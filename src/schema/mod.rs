@@ -704,6 +704,33 @@ pub struct RelationTypeDef {
     /// same time (`owl:propertyDisjointWith`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disjoint_with: Vec<String>,
+    /// The column pairs of a foreign key with more than one column, in the key's order:
+    /// one relation is one join on all of them (`FOREIGN KEY (a, b) REFERENCES pairs (x, y)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_columns: Vec<KeyColumn>,
+    /// That key's name as auto-ontology-mcp writes it: `lines(a, b) → pairs(x, y)`,
+    /// with `schema.` before a table when the source names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+}
+
+/// One column pair of a multi-column foreign key: `source` on the relation's source
+/// type, `target` on its target type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KeyColumn {
+    pub source: String,
+    pub target: String,
+}
+
+/// auto-ontology-mcp's name of a key: `src(a, b) → dst(x, y)`.
+pub fn key_name(source_table: &str, target_table: &str, columns: &[KeyColumn]) -> String {
+    let side = |f: fn(&KeyColumn) -> &str| columns.iter().map(f).collect::<Vec<_>>().join(", ");
+    format!(
+        "{source_table}({}) \u{2192} {target_table}({})",
+        side(|k| k.source.as_str()),
+        side(|k| k.target.as_str())
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1188,7 +1215,8 @@ impl OntologySchema {
                 | ConstraintKind::Range
                 | ConstraintKind::Pattern
         );
-        if needs_prop && c.property().is_none() && prop.is_none() {
+        let together = kind == ConstraintKind::Unique && c.properties().len() >= 2;
+        if needs_prop && c.property().is_none() && prop.is_none() && !together {
             return bad("needs a property: target `Type.property` or params.property".into());
         }
         match kind {
@@ -1598,6 +1626,16 @@ impl SchemaConstraint {
             .and_then(Value::as_str)
             .or_else(|| self.split_target().1)
     }
+
+    /// The properties a `unique` over several columns keeps unique together
+    /// (`UNIQUE (a, b)`), in order; empty for any other constraint.
+    pub fn properties(&self) -> Vec<&str> {
+        self.params
+            .get("properties")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
 }
 
 pub fn is_valid_property_type(t: &str) -> bool {
@@ -1648,6 +1686,8 @@ const RELATION_KEYS: &[&str] = &[
     "same_as",
     "subclass_of",
     "disjoint_with",
+    "key_columns",
+    "key_name",
 ];
 const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values", "unit"];
 const CONSTRAINT_KEYS: &[&str] = &["kind", "target", "params"];

@@ -22,6 +22,11 @@
 //! checked mappings this way), and any other verb a relation type, named from its
 //! `Relation type <NAME> from ...` description when our output wrote it. A `## Ontology`
 //! section in an entity Term's body gives back the `iri` and `same_as` the user declared.
+//! A declared key of the export's `relationships` (auto-ontology-mcp lists its name under
+//! `constraints`, `lines(a, b) → pairs(x, y)`) between two entity tables is one relation
+//! type: its pairs in the key's order in `key_columns`, a pair shared by two keys in
+//! both, and a key with a rejected pair dropped. The `foreign_key` rule our own output
+//! keeps on a Term puts `key_columns` back on its relation type.
 //! What the export holds but this reader does not turn into schema (an unknown rule key,
 //! a constraint the schema cannot check, a link to a type that is not there) is listed
 //! in the warnings by kind and count, never dropped quietly.
@@ -33,7 +38,8 @@ use tracing::info;
 use crate::serializer::auto_ontology_mcp::{ONTOLOGY_HEADING, RELATION_TYPE_PREFIX};
 
 use super::{
-    EntityTypeDef, IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+    EntityTypeDef, IriSource, KeyColumn, OntologySchema, PropertyDef, RelationTypeDef,
+    SchemaConstraint,
 };
 
 /// The `format` value of an auto-ontology-mcp export.
@@ -335,6 +341,8 @@ fn entity_from_columns(
                     same_as,
                     subclass_of,
                     disjoint_with: Vec::new(),
+                    key_columns: Vec::new(),
+                    key_name: None,
                 });
             }
             if let Some(cons) = c.get("constraints") {
@@ -702,6 +710,14 @@ fn read_constraints(schema: &mut OntologySchema, raw: Vec<(String, Value)>, unre
             unread.add("constraints", format!("{owner}: {c}"));
             continue;
         };
+        // A multi-column key our `auto_ontology_mcp` output kept on the source Term: its
+        // pairs and name go back on the relation type it belongs to.
+        if opt_str(obj.get("kind")).as_deref() == Some("foreign_key") {
+            if !restore_key(schema, &owner, obj.get("params").unwrap_or(&Value::Null)) {
+                unread.add("constraints", format!("{owner}: {c}"));
+            }
+            continue;
+        }
         let default_target = opt_str(obj.get("target"))
             .or_else(|| opt_str(obj.get("on")))
             .or_else(|| opt_str(obj.get("column")))
@@ -848,6 +864,155 @@ fn read_constraints(schema: &mut OntologySchema, raw: Vec<(String, Value)>, unre
     }
 }
 
+/// Puts a `foreign_key` constraint's `key_columns` and name (`constraints[0]`) on the
+/// relation type of `owner` named by `params.relation`; false when there is none.
+fn restore_key(schema: &mut OntologySchema, owner: &str, params: &Value) -> bool {
+    let Some(rel) = opt_str(params.get("relation")) else {
+        return false;
+    };
+    let Ok(cols) = serde_json::from_value::<Vec<KeyColumn>>(params["key_columns"].clone()) else {
+        return false;
+    };
+    let Some(rt) = schema
+        .relation_types
+        .iter_mut()
+        .find(|r| r.name == rel && (r.source == owner || owner.is_empty()))
+    else {
+        return false;
+    };
+    if cols.is_empty() {
+        return false;
+    }
+    rt.key_columns = cols;
+    rt.key_name = str_or_list(params.get("constraints"))
+        .into_iter()
+        .next()
+        .or_else(|| opt_str(params.get("key_name")));
+    true
+}
+
+/// The pairs of each declared key of an export's `relationships`, in the key's column
+/// order: auto-ontology-mcp lists the key names a pair belongs to under `constraints`
+/// (`lines(a, b) → pairs(x, y)`), and a pair shared by two keys (`tenant_id`) under both.
+struct DeclaredKey {
+    name: String,
+    /// (`table.column`, `table.column`, cardinality)
+    pairs: Vec<(String, String, Option<String>)>,
+}
+
+/// The source columns a key name lists, `a, b` of `lines(a, b) → pairs(x, y)`.
+fn key_source_columns(name: &str) -> Vec<String> {
+    let Some((src, _)) = name.split_once('\u{2192}') else {
+        return Vec::new();
+    };
+    let (Some(open), Some(close)) = (src.find('('), src.rfind(')')) else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+    src[open + 1..close]
+        .split(',')
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// `public.lines.a` -> (`public.lines`, `a`).
+fn split_column(side: &str) -> (&str, &str) {
+    side.rsplit_once('.').unwrap_or(("", side))
+}
+
+/// One relation type per declared key whose two tables are entity types; the pairs of a
+/// key with an end outside them are reported as `table relationships`.
+fn relations_from_keys(
+    keys: Vec<DeclaredKey>,
+    entity_of_table: &HashMap<String, String>,
+    relation_types: &mut Vec<RelationTypeDef>,
+    unread: &mut Unread,
+) {
+    let mut used: HashSet<String> = relation_types.iter().map(|r| r.name.clone()).collect();
+    for mut key in keys {
+        // Position in the key: the order its name lists the source columns in.
+        let order = key_source_columns(&key.name);
+        key.pairs.sort_by_key(|(src, ..)| {
+            order
+                .iter()
+                .position(|c| c == split_column(src).1)
+                .unwrap_or(usize::MAX)
+        });
+        let (src_table, _) = split_column(&key.pairs[0].0);
+        let (dst_table, _) = split_column(&key.pairs[0].1);
+        let same_ends = key
+            .pairs
+            .iter()
+            .all(|(s, d, _)| split_column(s).0 == src_table && split_column(d).0 == dst_table);
+        let (Some(source), Some(target)) = (
+            entity_of_table.get(src_table),
+            entity_of_table.get(dst_table),
+        ) else {
+            for (s, d, _) in &key.pairs {
+                unread.add("table relationships", format!("{s} = {d}"));
+            }
+            continue;
+        };
+        if !same_ends {
+            unread.add("keys over more than two tables", key.name);
+            continue;
+        }
+        let composite = key.pairs.len() > 1;
+        let base = if composite {
+            super::turtle::upper_snake(dst_table.rsplit('.').next().unwrap_or(dst_table))
+        } else {
+            relation_name(split_column(&key.pairs[0].0).1)
+        };
+        let mut name = base.clone();
+        if !used.insert(name.clone()) {
+            let prefixed = format!(
+                "{}_{base}",
+                super::turtle::upper_snake(src_table.rsplit('.').next().unwrap_or(src_table))
+            );
+            name = prefixed.clone();
+            let mut n = 2usize;
+            while !used.insert(name.clone()) {
+                name = format!("{prefixed}_{n}");
+                n += 1;
+            }
+        }
+        let cardinality = key.pairs[0]
+            .2
+            .clone()
+            .filter(|c| super::Cardinality::parse(c).is_some())
+            .or_else(|| Some("many_to_one".into()));
+        let key_columns: Vec<KeyColumn> = if composite {
+            key.pairs
+                .iter()
+                .map(|(s, d, _)| KeyColumn {
+                    source: split_column(s).1.to_string(),
+                    target: split_column(d).1.to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        relation_types.push(RelationTypeDef {
+            name,
+            description: None,
+            source: source.clone(),
+            target: target.clone(),
+            properties: BTreeMap::new(),
+            cardinality,
+            iri: None,
+            iri_source: None,
+            same_as: Vec::new(),
+            subclass_of: None,
+            disjoint_with: Vec::new(),
+            key_name: composite.then(|| key.name.clone()),
+            key_columns,
+        });
+    }
+}
+
 /// Turns links between entity types into `subclass_of`, `same_as` and relation types,
 /// and body sections into IRIs; everything else is counted in `unread`.
 fn apply_links(
@@ -931,6 +1096,8 @@ fn apply_links(
                         same_as: Vec::new(),
                         subclass_of: None,
                         disjoint_with: Vec::new(),
+                        key_columns: Vec::new(),
+                        key_name: None,
                     });
                 }
             }
@@ -1122,6 +1289,8 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
         // Joins between the user's own tables (a `set_relationship`), not the store's
         // bookkeeping columns (`_source_id`) or its built-in tables.
         let table_of = |side: &str| side.split('.').next().unwrap_or_default().to_string();
+        let mut keys: Vec<DeclaredKey> = Vec::new();
+        let mut dropped: HashSet<String> = HashSet::new();
         for r in v
             .get("relationships")
             .and_then(Value::as_array)
@@ -1155,8 +1324,46 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                         rel.cardinality = Some(c);
                     }
                 }
-                None => unread.add("table relationships", format!("{src} = {dst}")),
+                None => {
+                    let names = str_or_list(r.get("constraints"));
+                    // A pair a person rejected is no join, and drops every key it is in
+                    // (as auto-ontology-mcp drops the key from its join paths).
+                    if opt_str(r.get("status")).as_deref() == Some("rejected") {
+                        unread.add("table relationships", format!("{src} = {dst}"));
+                        dropped.extend(names);
+                        continue;
+                    }
+                    if names.is_empty() {
+                        unread.add("table relationships", format!("{src} = {dst}"));
+                    }
+                    let cardinality = opt_str(r.get("cardinality"));
+                    for name in names {
+                        let pair = (src.clone(), dst.clone(), cardinality.clone());
+                        match keys.iter_mut().find(|k| k.name == name) {
+                            Some(k) => k.pairs.push(pair),
+                            None => keys.push(DeclaredKey {
+                                name,
+                                pairs: vec![pair],
+                            }),
+                        }
+                    }
+                }
             }
+        }
+        keys.retain(|k| {
+            let keep = !dropped.contains(&k.name);
+            if !keep {
+                unread.add("keys with a rejected pair", k.name.clone());
+            }
+            keep
+        });
+        let key_count = keys.len();
+        relations_from_keys(keys, &entity_of_table, &mut relation_types, &mut unread);
+        if key_count > 0 {
+            info!(
+                keys = key_count,
+                "auto-ontology-mcp declared keys read as relation types"
+            );
         }
         for (key, kind) in [
             ("glossary", "glossary entries"),
@@ -1214,6 +1421,8 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                 same_as: Vec::new(),
                 subclass_of: None,
                 disjoint_with: Vec::new(),
+                key_columns: Vec::new(),
+                key_name: None,
             });
         }
     }

@@ -5,6 +5,13 @@
 //! told apart by an XSD range) with `rdfs:domain` and `rdfs:range`, `owl:FunctionalProperty`
 //! (each source has one target) and `rdfs:subPropertyOf`.
 //!
+//! OBO Foundry ontologies (BFO, RO, CL...): a class or object property whose IRI is
+//! `.../obo/PREFIX_digits` and that has an `rdfs:label` goes by that label (`TCell`,
+//! `PART_OF`; a label taken already gets the id after it), `IAO:0000115` is the
+//! description before `rdfs:comment`, and the oboInOwl exact, related, broad and narrow
+//! synonyms are the type's `synonyms`. Lookups go through a per-subject [`Index`], so
+//! reading grows with the triple count, not its square.
+//!
 //! Rules kept in the schema: `owl:disjointWith` and `owl:AllDisjointClasses`
 //! (`disjoint_with`), `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to
 //! a named term (`same_as`), `owl:hasKey` (`keys`), `owl:oneOf` on a datatype range
@@ -637,9 +644,61 @@ const OWL_RESTRICTION_PARTS: &[&str] = &[
 
 pub(crate) type Triple = (Term, String, Term);
 
+/// The triples about each subject, in file order: what a subject says is one lookup
+/// instead of a pass over every triple, so a schema of 300,000 triples (an OBO ontology
+/// such as CL) reads in about the time it takes to parse.
+pub(crate) struct Index<'a> {
+    by_subject: HashMap<&'a Term, Vec<u32>>,
+    triples: &'a [Triple],
+}
+
+impl<'a> Index<'a> {
+    pub(crate) fn new(triples: &'a [Triple]) -> Self {
+        let mut by_subject: HashMap<&'a Term, Vec<u32>> = HashMap::with_capacity(triples.len() / 3);
+        for (i, t) in triples.iter().enumerate() {
+            by_subject.entry(&t.0).or_default().push(i as u32);
+        }
+        Self {
+            by_subject,
+            triples,
+        }
+    }
+
+    /// Every triple whose subject is `s`, in file order.
+    pub(crate) fn about<'s>(&'s self, s: &Term) -> impl Iterator<Item = &'a Triple> + 's {
+        let triples = self.triples;
+        self.by_subject
+            .get(s)
+            .into_iter()
+            .flatten()
+            .map(move |&i| &triples[i as usize])
+    }
+
+    fn about_iri<'s>(&'s self, s: &str) -> impl Iterator<Item = &'a Triple> + 's {
+        self.about(&Term::Iri(s.to_string()))
+    }
+
+    /// The objects of `s pred ?o`, in file order.
+    fn objects(&self, s: &str, pred: &str) -> Vec<Term> {
+        self.about_iri(s)
+            .filter(|(_, p, _)| p == pred)
+            .map(|(.., o)| o.clone())
+            .collect()
+    }
+
+    /// The first triple `s pred ?o`.
+    fn first(&self, s: &Term, pred: &str) -> Option<&'a Triple> {
+        self.about(s).find(|(_, p, _)| p == pred)
+    }
+}
+
 /// One warning per kind of OWL rule the schema cannot hold: its kind, how many and on
 /// what, such as `owl:disjointWith not read (2): Employee disjointWith Team; ...`.
-fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec<String> {
+fn unread_owl_rules(
+    all: &[(Term, String, Term)],
+    idx: &Index,
+    read: &HashSet<Triple>,
+) -> Vec<String> {
     let triples: Vec<&Triple> = all.iter().filter(|t| !read.contains(*t)).collect();
     let triples = &triples[..];
     let rdf_type = format!("{RDF}type");
@@ -661,9 +720,9 @@ fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec
     // An RDF list (`owl:propertyChainAxiom`, `owl:members`) shows its items.
     let rdf_first = format!("{RDF}first");
     let name = |t: &Term| match t {
-        Term::Blank(_) if all.iter().any(|(s, p, _)| s == t && *p == rdf_first) => format!(
+        Term::Blank(_) if idx.first(t, &rdf_first).is_some() => format!(
             "( {} )",
-            list_items(all, t)
+            list_items_in(idx, t)
                 .iter()
                 .map(&simple)
                 .collect::<Vec<_>>()
@@ -671,37 +730,43 @@ fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec
         ),
         other => simple(other),
     };
+    let restriction_iri = Term::Iri(format!("{OWL}Restriction"));
     let restrictions: Vec<&Term> = triples
         .iter()
-        .filter(|(_, p, o)| {
-            *p == rdf_type && matches!(o, Term::Iri(i) if *i == format!("{OWL}Restriction"))
-        })
+        .filter(|(_, p, o)| *p == rdf_type && *o == restriction_iri)
         .map(|(s, ..)| s)
         .collect();
+    let restriction_set: HashSet<&Term> = restrictions.iter().copied().collect();
+    // The first named subject that points at each restriction.
+    let mut owners: HashMap<&Term, &Term> = HashMap::new();
+    for (s, _, o) in triples.iter() {
+        if matches!(s, Term::Iri(_)) && restriction_set.contains(o) {
+            owners.entry(o).or_insert(s);
+        }
+    }
     let owner = |b: &Term| -> String {
-        triples
-            .iter()
-            .find(|(s, _, o)| o == b && matches!(s, Term::Iri(_)))
-            .map(|(s, ..)| name(s))
+        owners
+            .get(b)
+            .map(|s| name(s))
             .unwrap_or_else(|| "an anonymous class".into())
     };
+    let unread_about = |r: &Term| idx.about(r).filter(|t| !read.contains(*t));
     // kind -> targets, in file order.
     let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
     let mut add = |kind: String, target: String| match kinds.iter_mut().find(|(k, _)| *k == kind) {
         Some((_, t)) => t.push(target),
         None => kinds.push((kind, vec![target])),
     };
+    let on_property = format!("{OWL}onProperty");
     for r in &restrictions {
-        let parts: Vec<String> = triples
-            .iter()
-            .filter(|(s, p, _)| s == *r && *p != rdf_type)
+        let parts: Vec<String> = unread_about(r)
+            .filter(|(_, p, _)| *p != rdf_type)
             .filter_map(|(_, p, o)| owl_local(p).map(|l| (l, o)))
             .filter(|(l, _)| l != "onProperty")
             .map(|(l, o)| format!("{l} {}", name(o)))
             .collect();
-        let on = triples
-            .iter()
-            .find(|(s, p, _)| s == *r && *p == format!("{OWL}onProperty"))
+        let on = unread_about(r)
+            .find(|(_, p, _)| *p == on_property)
             .map(|(.., o)| name(o))
             .unwrap_or_default();
         add(
@@ -709,8 +774,8 @@ fn unread_owl_rules(all: &[(Term, String, Term)], read: &HashSet<Triple>) -> Vec
             format!("{} ({on} {})", owner(r), parts.join(", ")).replace(" )", ")"),
         );
     }
-    for (s, p, o) in triples {
-        if restrictions.contains(&s) || restrictions.contains(&o) {
+    for (s, p, o) in triples.iter().copied() {
+        if restriction_set.contains(s) || restriction_set.contains(o) {
             continue;
         }
         if *p == rdf_type {
@@ -784,6 +849,8 @@ pub(crate) fn schema_from_triples(
     triples: Vec<Triple>,
     format: &str,
 ) -> Result<(OntologySchema, Vec<String>), String> {
+    let started = std::time::Instant::now();
+    let idx = Index::new(&triples);
     // Triples turned into schema; whatever OWL / SHACL is left is reported as not read.
     let mut read: HashSet<Triple> = HashSet::new();
     let rdf_type = format!("{RDF}type");
@@ -792,30 +859,30 @@ pub(crate) fn schema_from_triples(
         _ => None,
     };
     let types_of = |s: &str| -> Vec<String> {
-        triples
-            .iter()
-            .filter(|(a, pr, _)| iri_of(a).as_deref() == Some(s) && *pr == rdf_type)
+        idx.about_iri(s)
+            .filter(|(_, pr, _)| *pr == rdf_type)
             .filter_map(|(_, _, o)| iri_of(o))
             .collect()
     };
-    let objects = |s: &str, pred: &str| -> Vec<Term> {
-        triples
-            .iter()
-            .filter(|(a, pr, _)| iri_of(a).as_deref() == Some(s) && pr == pred)
-            .map(|(_, _, o)| o.clone())
-            .collect()
-    };
+    let objects = |s: &str, pred: &str| -> Vec<Term> { idx.objects(s, pred) };
+    // An OBO definition (`IAO:0000115`) first, then a comment, then the label.
     let text_of = |s: &str| -> Option<String> {
-        [format!("{RDFS}comment"), format!("{RDFS}label")]
-            .iter()
-            .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
+        [
+            OBO_DEFINITION.to_string(),
+            format!("{RDFS}comment"),
+            format!("{RDFS}label"),
+        ]
+        .iter()
+        .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
     };
+    let label_of = |s: &str| pick_preferred_literal(&objects(s, &format!("{RDFS}label")));
 
     let mut subjects: Vec<String> = Vec::new();
+    let mut seen_subjects: HashSet<&str> = HashSet::new();
     for (s, _, _) in &triples {
-        if let Some(i) = iri_of(s) {
-            if !subjects.contains(&i) {
-                subjects.push(i);
+        if let Term::Iri(i) = s {
+            if seen_subjects.insert(i.as_str()) {
+                subjects.push(i.clone());
             }
         }
     }
@@ -825,33 +892,55 @@ pub(crate) fn schema_from_triples(
         .filter(|s| types_of(s).iter().any(|t| class_kinds.contains(t)))
         .cloned()
         .collect();
+    let mut class_set: HashSet<String> = classes.iter().cloned().collect();
     // Classes SHACL shapes target or point to, for a file that has shapes only.
     for c in super::shacl::shape_classes(&triples) {
-        if !classes.contains(&c) {
+        if class_set.insert(c.clone()) {
             classes.push(c);
         }
     }
     // Classes only named as a parent, domain or range still count.
+    let named_by = [
+        format!("{RDFS}subClassOf"),
+        format!("{RDFS}domain"),
+        format!("{RDFS}range"),
+    ];
     for (_, pr, o) in &triples {
-        if [
-            format!("{RDFS}subClassOf"),
-            format!("{RDFS}domain"),
-            format!("{RDFS}range"),
-        ]
-        .contains(pr)
-        {
+        if named_by.contains(pr) {
             if let Some(i) = iri_of(o) {
                 if xsd_type(&i).is_none()
                     && !i.starts_with(RDFS)
                     && !i.starts_with(OWL)
-                    && !classes.contains(&i)
+                    && class_set.insert(i.clone())
                 {
                     classes.push(i);
                 }
             }
         }
     }
-    let class_name = |iri: &str| local_name(iri);
+    // An OBO class (`.../obo/CL_0000000`) goes by its label (`T cell` -> `TCell`); a
+    // label another class already goes by takes the OBO id after it (`Cell_GO_0005623`).
+    let class_names = obo_names(&classes, &label_of, label_type_name, local_name);
+    let class_name = |iri: &str| {
+        class_names
+            .get(iri)
+            .cloned()
+            .unwrap_or_else(|| local_name(iri))
+    };
+    let synonyms_of = |s: &str| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for pred in OBO_SYNONYMS {
+            for o in objects(s, &format!("{OBO_IN_OWL}{pred}")) {
+                if let Term::Literal { value, .. } = o {
+                    let v = value.trim();
+                    if !v.is_empty() && !out.iter().any(|x| x == v) {
+                        out.push(v.to_string());
+                    }
+                }
+            }
+        }
+        out
+    };
 
     let mut entity_types: Vec<EntityTypeDef> = classes
         .iter()
@@ -859,7 +948,7 @@ pub(crate) fn schema_from_triples(
             let parent = objects(c, &format!("{RDFS}subClassOf"))
                 .into_iter()
                 .filter_map(|o| iri_of(&o))
-                .find(|o| classes.contains(o));
+                .find(|o| class_set.contains(o));
             let mut properties = BTreeMap::new();
             properties.insert(
                 "name".to_string(),
@@ -876,7 +965,7 @@ pub(crate) fn schema_from_triples(
                 description: text_of(c),
                 properties,
                 keys: vec!["name".into()],
-                synonyms: Vec::new(),
+                synonyms: synonyms_of(c),
                 iri: Some(c.clone()),
                 iri_source: None,
                 same_as: Vec::new(),
@@ -895,6 +984,39 @@ pub(crate) fn schema_from_triples(
         format!("{OWL}FunctionalProperty"),
     ];
     let mut skipped = 0usize;
+    let class_at: HashMap<String, usize> = {
+        let mut m = HashMap::new();
+        for (i, e) in entity_types.iter().enumerate() {
+            if let Some(iri) = &e.iri {
+                m.entry(iri.clone()).or_insert(i);
+            }
+        }
+        m
+    };
+    let object_props: Vec<String> = subjects
+        .iter()
+        .filter(|s| {
+            let kinds = types_of(s);
+            let literal_range = objects(s, &format!("{RDFS}range"))
+                .into_iter()
+                .find_map(|o| iri_of(&o))
+                .is_some_and(|r| xsd_type(&r).is_some() || r == format!("{RDFS}Literal"));
+            kinds.iter().any(|t| prop_kinds.contains(t))
+                && !kinds.contains(&format!("{OWL}DatatypeProperty"))
+                && !literal_range
+        })
+        .cloned()
+        .collect();
+    let rel_names = obo_names(&object_props, &label_of, upper_snake, |iri| {
+        upper_snake(&local_name(iri))
+    });
+    let rel_name = |iri: &str| {
+        rel_names
+            .get(iri)
+            .cloned()
+            .unwrap_or_else(|| upper_snake(&local_name(iri)))
+    };
+    let obo_labeled = class_names.len() + rel_names.len();
     for s in &subjects {
         let kinds = types_of(s);
         if !kinds.iter().any(|t| prop_kinds.contains(t)) {
@@ -918,19 +1040,16 @@ pub(crate) fn schema_from_triples(
                 skipped += 1;
                 continue;
             };
-            if let Some(et) = entity_types
-                .iter_mut()
-                .find(|e| e.iri.as_deref() == Some(d.as_str()))
-            {
+            if let Some(et) = class_at.get(&d).map(|&i| &mut entity_types[i]) {
                 // `rdfs:range [ a rdfs:Datatype ; owl:oneOf ("a" "b") ]`: the allowed values.
                 let one_of = format!("{OWL}oneOf");
                 let one_of_items = objects(s, &format!("{RDFS}range"))
                     .into_iter()
                     .filter(|r| matches!(r, Term::Blank(_)))
                     .find_map(|r| {
-                        let t = triples.iter().find(|(a, pr, _)| *a == r && *pr == one_of)?;
+                        let t = idx.first(&r, &one_of)?;
                         read.insert(t.clone());
-                        Some(list_items(&triples, &t.2))
+                        Some(list_items_in(&idx, &t.2))
                     });
                 if ty.is_none() {
                     if let Some(ref items) = one_of_items {
@@ -955,7 +1074,7 @@ pub(crate) fn schema_from_triples(
                         required: false,
                         description: text_of(s),
                         enum_values,
-                        unit: unit_of(&triples, s),
+                        unit: unit_of(&idx, s),
                     },
                 );
             }
@@ -966,7 +1085,7 @@ pub(crate) fn schema_from_triples(
             .filter_map(|o| iri_of(&o))
             .next();
         relation_types.push(RelationTypeDef {
-            name: upper_snake(&local),
+            name: rel_name(s),
             description: text_of(s),
             // `owl:Thing`, `rdfs:Resource` or a class outside the file: any type.
             source: domain
@@ -984,21 +1103,22 @@ pub(crate) fn schema_from_triples(
             iri: Some(s.clone()),
             iri_source: None,
             same_as: Vec::new(),
-            subclass_of: parent.map(|p| upper_snake(&local_name(&p))),
+            subclass_of: parent.map(|p| rel_name(&p)),
             disjoint_with: Vec::new(),
+            key_columns: Vec::new(),
+            key_name: None,
         });
     }
     // Two vocabularies can name a class or property alike (`org:Organization` and
     // `foaf:Organization`): the first keeps the name, the others become its `same_as`.
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut merged: Vec<(String, String)> = Vec::new();
     entity_types.retain(|e| {
-        if seen.contains(&e.name) {
+        if seen.insert(e.name.clone()) {
+            true
+        } else {
             merged.push((e.name.clone(), e.iri.clone().unwrap_or_default()));
             false
-        } else {
-            seen.push(e.name.clone());
-            true
         }
     });
     for (name, iri) in merged {
@@ -1014,18 +1134,16 @@ pub(crate) fn schema_from_triples(
             e.subclass_of = None;
         }
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     relation_types.retain(|r| {
-        let fresh = !seen.contains(&r.name);
-        if fresh {
-            seen.push(r.name.clone());
-        } else {
+        let fresh = seen.insert(r.name.clone());
+        if !fresh {
             debug!(relation = %r.name, iri = ?r.iri, "property name taken by another vocabulary; skipped");
         }
         fresh
     });
     // A sub-property whose parent is not in the file keeps no parent.
-    let names: Vec<String> = relation_types.iter().map(|r| r.name.clone()).collect();
+    let names: HashSet<String> = relation_types.iter().map(|r| r.name.clone()).collect();
     for r in &mut relation_types {
         if r.subclass_of.as_ref().is_some_and(|p| !names.contains(p)) {
             r.subclass_of = None;
@@ -1038,13 +1156,13 @@ pub(crate) fn schema_from_triples(
     }
     let mut constraints = Vec::new();
     read_owl_rules(
-        &triples,
+        &idx,
         &mut entity_types,
         &mut relation_types,
         &mut constraints,
         &mut read,
     );
-    let mut warnings = unread_owl_rules(&triples, &read);
+    let mut warnings = unread_owl_rules(&triples, &idx, &read);
     let owl_not_read = warnings.len();
     let shacl = super::shacl::read_shapes(
         &triples,
@@ -1063,6 +1181,8 @@ pub(crate) fn schema_from_triples(
     }
     warnings.extend(shacl.warnings);
     info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        obo_labeled,
         classes = entity_types.len(),
         relations = relation_types.len(),
         datatype_properties_skipped = skipped,
@@ -1077,11 +1197,13 @@ pub(crate) fn schema_from_triples(
     for w in &warnings {
         debug!("{w}");
     }
-    entity_types.sort_by_key(|e| {
-        classes
-            .iter()
-            .position(|c| e.iri.as_deref() == Some(c.as_str()))
-    });
+    let class_order: HashMap<&str, usize> = classes
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, c)| (c.as_str(), i))
+        .collect();
+    entity_types.sort_by_key(|e| e.iri.as_deref().and_then(|i| class_order.get(i).copied()));
     Ok((
         OntologySchema {
             entity_types,
@@ -1092,8 +1214,110 @@ pub(crate) fn schema_from_triples(
     ))
 }
 
+/// OBO's definition annotation (`IAO:0000115`), read before `rdfs:comment`.
+const OBO_DEFINITION: &str = "http://purl.obolibrary.org/obo/IAO_0000115";
+const OBO_IN_OWL: &str = "http://www.geneontology.org/formats/oboInOwl#";
+/// The oboInOwl synonym annotations read into `synonyms`, in this order.
+const OBO_SYNONYMS: [&str; 4] = [
+    "hasExactSynonym",
+    "hasRelatedSynonym",
+    "hasBroadSynonym",
+    "hasNarrowSynonym",
+];
+
+/// An OBO Foundry term IRI: `.../obo/PREFIX_digits` (`http://purl.obolibrary.org/obo/CL_0000000`).
+fn is_obo_iri(iri: &str) -> bool {
+    let Some((base, local)) = iri.rsplit_once('/') else {
+        return false;
+    };
+    let Some((prefix, digits)) = local.split_once('_') else {
+        return false;
+    };
+    base.ends_with("/obo")
+        && prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && prefix.chars().all(|c| c.is_ascii_alphanumeric())
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// A label as a type name: each word capitalized and joined (`T cell` -> `TCell`,
+/// `native cell` -> `NativeCell`); a leading digit gets `T` before it.
+fn label_type_name(label: &str) -> String {
+    let mut out = String::new();
+    for word in label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let mut cs = word.chars();
+        if let Some(f) = cs.next() {
+            out.extend(f.to_uppercase());
+            out.push_str(cs.as_str());
+        }
+    }
+    if out.starts_with(|c: char| c.is_numeric()) {
+        format!("T{out}")
+    } else {
+        out
+    }
+}
+
+/// Names for the OBO terms among `iris` that have a label: `from_label(label)`, or that
+/// name with the term's id after it when another term already goes by it (a term without
+/// a label keeps `plain(iri)` and is not in the map).
+fn obo_names(
+    iris: &[String],
+    label_of: &dyn Fn(&str) -> Option<String>,
+    from_label: fn(&str) -> String,
+    plain: impl Fn(&str) -> String,
+) -> HashMap<String, String> {
+    let labeled: Vec<(&String, String)> = iris
+        .iter()
+        .filter(|i| is_obo_iri(i))
+        .filter_map(|i| {
+            let name = from_label(&label_of(i)?);
+            (!name.is_empty()).then_some((i, name))
+        })
+        .collect();
+    let mut out = HashMap::with_capacity(labeled.len());
+    if labeled.is_empty() {
+        return out;
+    }
+    let named: HashSet<&str> = labeled.iter().map(|(i, _)| i.as_str()).collect();
+    let mut taken: HashSet<String> = iris
+        .iter()
+        .filter(|i| !named.contains(i.as_str()))
+        .map(|i| plain(i))
+        .collect();
+    let mut clashes = 0usize;
+    for (iri, base) in labeled {
+        let mut name = base.clone();
+        if taken.contains(&name) {
+            clashes += 1;
+            let with_id = format!("{base}_{}", local_name(iri));
+            name = with_id.clone();
+            let mut n = 2usize;
+            while taken.contains(&name) {
+                name = format!("{with_id}_{n}");
+                n += 1;
+            }
+        }
+        taken.insert(name.clone());
+        out.insert(iri.clone(), name);
+    }
+    debug!(
+        labeled = out.len(),
+        clashes, "OBO terms named by their rdfs:label"
+    );
+    out
+}
+
 /// Members of the RDF list that starts at `head`, in order.
 pub(crate) fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
+    list_items_in(&Index::new(triples), head)
+}
+
+/// [`list_items`] over an index built once for many lists.
+fn list_items_in(idx: &Index, head: &Term) -> Vec<Term> {
     let (first, rest, nil) = (
         format!("{RDF}first"),
         format!("{RDF}rest"),
@@ -1102,15 +1326,15 @@ pub(crate) fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = head.clone();
     // Bounded by the triple count, so a cyclic list cannot loop forever.
-    for _ in 0..triples.len() {
+    for _ in 0..idx.triples.len() {
         if cur == nil {
             break;
         }
-        let Some(item) = triples.iter().find(|(s, p, _)| *s == cur && *p == first) else {
+        let Some(item) = idx.first(&cur, &first) else {
             break;
         };
         out.push(item.2.clone());
-        match triples.iter().find(|(s, p, _)| *s == cur && *p == rest) {
+        match idx.first(&cur, &rest) {
             Some(next) => cur = next.2.clone(),
             None => break,
         }
@@ -1123,10 +1347,8 @@ pub(crate) fn list_items(triples: &[Triple], head: &Term) -> Vec<Term> {
 const UNIT_PREDICATES: &[&str] = &["unit", "hasUnit", "unitOfMeasure", "unitCode", "unitText"];
 
 /// The unit a property declares, as written: a literal's text or the unit's full IRI.
-fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
-    triples
-        .iter()
-        .filter(|(s, ..)| matches!(s, Term::Iri(i) if i == property))
+fn unit_of(idx: &Index, property: &str) -> Option<String> {
+    idx.about_iri(property)
         .filter(|(_, p, _)| UNIT_PREDICATES.contains(&local_name(p).as_str()))
         .find_map(|(.., o)| match o {
             Term::Literal { value, .. } | Term::Iri(value) => Some(value.clone()),
@@ -1148,18 +1370,29 @@ fn unit_of(triples: &[Triple], property: &str) -> Option<String> {
 /// object property -> a `relation_count` constraint, or with a minimum of one on a
 /// datatype property -> `required`.
 fn read_owl_rules(
-    triples: &[Triple],
+    idx: &Index,
     entity_types: &mut [EntityTypeDef],
     relation_types: &mut [RelationTypeDef],
     constraints: &mut Vec<SchemaConstraint>,
     read: &mut HashSet<Triple>,
 ) {
+    let triples = idx.triples;
     let owl = |l: &str| format!("{OWL}{l}");
     let rdf_type = format!("{RDF}type");
-    let class_at =
-        |iri: &str, ets: &[EntityTypeDef]| ets.iter().position(|e| e.iri.as_deref() == Some(iri));
-    let rel_at =
-        |iri: &str, rts: &[RelationTypeDef]| rts.iter().position(|r| r.iri.as_deref() == Some(iri));
+    // Types by IRI, first one first; the lists keep their length and order below.
+    let by_iri = |iris: Vec<Option<&String>>| {
+        let mut m: HashMap<String, usize> = HashMap::with_capacity(iris.len());
+        for (i, iri) in iris.into_iter().enumerate() {
+            if let Some(iri) = iri {
+                m.entry(iri.clone()).or_insert(i);
+            }
+        }
+        m
+    };
+    let class_ix = by_iri(entity_types.iter().map(|e| e.iri.as_ref()).collect());
+    let rel_ix = by_iri(relation_types.iter().map(|r| r.iri.as_ref()).collect());
+    let class_at = |iri: &str, _: &[EntityTypeDef]| class_ix.get(iri).copied();
+    let rel_at = |iri: &str, _: &[RelationTypeDef]| rel_ix.get(iri).copied();
     let iri = |t: &Term| match t {
         Term::Iri(i) => Some(i.clone()),
         _ => None,
@@ -1208,7 +1441,7 @@ fn read_owl_rules(
             let Some(a) = rel_at(&si, relation_types) else {
                 continue;
             };
-            let items = list_items(triples, o);
+            let items = list_items_in(idx, o);
             let chain: Vec<String> = items
                 .iter()
                 .filter_map(|m| iri(m).and_then(|m| rel_at(&m, relation_types)))
@@ -1245,7 +1478,7 @@ fn read_owl_rules(
             }
         } else if *p == owl("hasKey") {
             if let Some(a) = class_at(&si, entity_types) {
-                let keys: Vec<String> = list_items(triples, o)
+                let keys: Vec<String> = list_items_in(idx, o)
                     .iter()
                     .filter_map(iri)
                     .map(|k| to_snake(&local_name(&k)))
@@ -1260,8 +1493,8 @@ fn read_owl_rules(
                 continue;
             };
             if oi.as_deref() == Some(owl("InverseFunctionalProperty").as_str()) {
-                let functional = triples.iter().any(|(s2, p2, o2)| {
-                    s2 == s && *p2 == rdf_type && iri(o2) == Some(owl("FunctionalProperty"))
+                let functional = idx.about(s).any(|(_, p2, o2)| {
+                    *p2 == rdf_type && iri(o2) == Some(owl("FunctionalProperty"))
                 });
                 relation_types[a].cardinality = Some(
                     if functional {
@@ -1298,13 +1531,10 @@ fn read_owl_rules(
         .iter()
         .filter(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("AllDisjointClasses")))
     {
-        let Some(members) = triples
-            .iter()
-            .find(|(s, p, _)| *s == t.0 && *p == owl("members"))
-        else {
+        let Some(members) = idx.first(&t.0, &owl("members")) else {
             continue;
         };
-        let idx: Vec<usize> = list_items(triples, &members.2)
+        let idx: Vec<usize> = list_items_in(idx, &members.2)
             .iter()
             .filter_map(|m| iri(m).and_then(|m| class_at(&m, entity_types)))
             .collect();
@@ -1325,13 +1555,10 @@ fn read_owl_rules(
         .iter()
         .filter(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("AllDisjointProperties")))
     {
-        let Some(members) = triples
-            .iter()
-            .find(|(s, p, _)| *s == t.0 && *p == owl("members"))
-        else {
+        let Some(members) = idx.first(&t.0, &owl("members")) else {
             continue;
         };
-        let items = list_items(triples, &members.2);
+        let items = list_items_in(idx, &members.2);
         let mut idx: Vec<usize> = Vec::new();
         for m in &items {
             if let Some(i) = iri(m).and_then(|m| rel_at(&m, relation_types)) {
@@ -1359,7 +1586,7 @@ fn read_owl_rules(
         *p == sub_class_of && matches!(s, Term::Iri(_)) && matches!(o, Term::Blank(_))
     }) {
         let r = &link.2;
-        let parts: Vec<&Triple> = triples.iter().filter(|(s, ..)| s == r).collect();
+        let parts: Vec<&Triple> = idx.about(r).collect();
         let is_restriction = parts
             .iter()
             .any(|(_, p, o)| *p == rdf_type && *o == Term::Iri(owl("Restriction")));
@@ -1469,15 +1696,15 @@ fn read_owl_rules(
     let eq_class_pred = owl("equivalentClass");
     let rdfs_label = format!("{RDFS}label");
     let individual_name = |ind_iri: &str| -> String {
-        let labels: Vec<Term> = triples
-            .iter()
-            .filter(|(s, p, _)| matches!(s, Term::Iri(i) if i == ind_iri) && *p == rdfs_label)
+        let labels: Vec<Term> = idx
+            .about_iri(ind_iri)
+            .filter(|(_, p, _)| *p == rdfs_label)
             .map(|(.., o)| o.clone())
             .collect();
         pick_preferred_literal(&labels).unwrap_or_else(|| local_name(ind_iri))
     };
     let extract_individuals = |head: &Term| -> Option<Vec<String>> {
-        let items = list_items(triples, head);
+        let items = list_items_in(idx, head);
         if items.is_empty() {
             return None;
         }
@@ -1538,7 +1765,7 @@ fn read_owl_rules(
             continue;
         };
         let b = &link.2;
-        let parts: Vec<&Triple> = triples.iter().filter(|(s, ..)| s == b).collect();
+        let parts: Vec<&Triple> = idx.about(b).collect();
         let Some(one_of_triple) = parts.iter().find(|(_, p, _)| *p == one_of_pred) else {
             continue;
         };
@@ -1580,9 +1807,9 @@ fn read_owl_rules(
         false
     };
     let class_of = |node: &Term| -> Option<usize> {
-        let mut types: Vec<usize> = triples
-            .iter()
-            .filter(|(s, p, _)| s == node && *p == rdf_type)
+        let mut types: Vec<usize> = idx
+            .about(node)
+            .filter(|(_, p, _)| *p == rdf_type)
             .filter_map(|(_, _, o)| iri(o).as_deref().and_then(|i| class_at(i, entity_types)))
             .collect();
         types.sort();
@@ -1600,9 +1827,9 @@ fn read_owl_rules(
     let ind_name = |node: &Term| -> Option<String> {
         match node {
             Term::Iri(i) => {
-                let labels: Vec<Term> = triples
-                    .iter()
-                    .filter(|(s, p, _)| matches!(s, Term::Iri(x) if x == i) && *p == rdfs_label)
+                let labels: Vec<Term> = idx
+                    .about(node)
+                    .filter(|(_, p, _)| *p == rdfs_label)
                     .map(|(.., o)| o.clone())
                     .collect();
                 Some(pick_preferred_literal(&labels).unwrap_or_else(|| local_name(i)))
@@ -1655,20 +1882,17 @@ fn read_owl_rules(
     for t in triples.iter().filter(|(_, p, o)| {
         *p == rdf_type && matches!(o, Term::Iri(i) if *i == owl("AllDifferent"))
     }) {
-        let Some(list) = triples
-            .iter()
-            .find(|(s, p, _)| *s == t.0 && (*p == distinct_members || *p == members_pred))
+        let Some(list) = idx
+            .about(&t.0)
+            .find(|(_, p, _)| *p == distinct_members || *p == members_pred)
         else {
             continue;
         };
         // `distinctMembers` wins when both are present.
-        let list = triples
-            .iter()
-            .find(|(s, p, _)| *s == t.0 && *p == distinct_members)
-            .unwrap_or(list);
+        let list = idx.first(&t.0, &distinct_members).unwrap_or(list);
         let mut unknown = false;
         let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
-        for item in list_items(triples, &list.2) {
+        for item in list_items_in(idx, &list.2) {
             let (Some(name), Some(cls)) = (ind_name(&item), class_of(&item)) else {
                 unknown = true;
                 continue;
@@ -1947,5 +2171,48 @@ mod tests {
             "{w:?}"
         );
         assert!(!w.iter().any(|x| x.contains("Asymmetric")), "{w:?}");
+    }
+
+    #[test]
+    fn obo_labels_name_terms_and_the_index_keeps_file_order() {
+        let ttl = r#"
+@prefix obo: <http://purl.obolibrary.org/obo/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix oio: <http://www.geneontology.org/formats/oboInOwl#> .
+obo:CL_0000000 a owl:Class ; rdfs:label "cell" ; rdfs:comment "a comment" ;
+    obo:IAO_0000115 "the definition" ; oio:hasNarrowSynonym "n" ; oio:hasExactSynonym "e" .
+obo:GO_0005623 a owl:Class ; rdfs:label "cell" .
+obo:CL_0000001 a owl:Class ; rdfs:subClassOf obo:CL_0000000 .
+"#;
+        let triples = parse_terms(ttl).unwrap();
+        let idx = Index::new(&triples);
+        let cell = Term::Iri("http://purl.obolibrary.org/obo/CL_0000000".into());
+        let order: Vec<String> = idx.about(&cell).map(|(_, p, _)| local_name(p)).collect();
+        assert_eq!(
+            order,
+            [
+                "type",
+                "label",
+                "comment",
+                "IAO_0000115",
+                "hasNarrowSynonym",
+                "hasExactSynonym"
+            ]
+        );
+        let (s, _) = schema_from_triples(triples.clone(), "Turtle").unwrap();
+        let names: Vec<&str> = s.entity_types.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Cell", "Cell_GO_0005623", "CL_0000001"]);
+        let c = &s.entity_types[0];
+        assert_eq!(c.description.as_deref(), Some("the definition"));
+        // Exact before narrow, whatever the file order.
+        assert_eq!(c.synonyms, ["e", "n"]);
+        assert_eq!(s.entity_types[2].subclass_of.as_deref(), Some("Cell"));
+        assert!(is_obo_iri("http://purl.obolibrary.org/obo/BFO_0000050"));
+        assert!(!is_obo_iri("http://example.org/obo#CL_1"));
+        assert_eq!(
+            label_type_name("CD4-positive, alpha-beta T cell"),
+            "CD4PositiveAlphaBetaTCell"
+        );
     }
 }
