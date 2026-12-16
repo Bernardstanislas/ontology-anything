@@ -1,7 +1,7 @@
 //! `oa-convert` turns documents into **located segments**: text (or a page image) plus
-//! where it came from, such as a PDF page number, a DOCX paragraph, a PPTX slide, an
-//! XLSX sheet and cell range, an HWP or HWPX paragraph, an EPUB chapter or an e-mail
-//! header block.
+//! where it came from, such as a PDF page number, a DOCX or DOC paragraph, a PPTX or
+//! PPT slide, an XLSX or XLS sheet and cell range, an HWP or HWPX paragraph, an EPUB
+//! chapter or an e-mail (EML or Outlook MSG) header block.
 //!
 //! It is pure Rust with no system libraries, and it never flattens a document into one
 //! Markdown blob, so every fact extracted downstream can point back at its source.
@@ -20,6 +20,7 @@ mod cfb;
 mod chat;
 mod cid_tables;
 mod code;
+mod doc;
 mod eml;
 mod epub;
 mod feed;
@@ -28,17 +29,21 @@ pub mod graph;
 mod html;
 mod hwp;
 mod mbox;
+mod msg;
 mod notebook;
 mod odt;
+mod ole;
 mod ooxml;
 mod pdf;
 mod pdf_cjk;
 mod pdf_layout;
 mod pdf_vertical;
 mod pim;
+mod ppt;
 mod rtf;
 pub mod sqlite;
 pub mod structured;
+mod xls;
 mod xml;
 mod zipx;
 
@@ -73,10 +78,18 @@ pub enum Format {
     Odp,
     /// Rich Text Format.
     Rtf,
+    /// Word 97-2003 binary document.
+    Doc,
+    /// Excel 97-2003 (BIFF8) or Excel 5/95 (BIFF5) binary workbook.
+    Xls,
+    /// PowerPoint 97-2003 binary presentation.
+    Ppt,
+    /// Outlook message.
+    Msg,
 }
 
 impl Format {
-    pub const ALL: [Format; 12] = [
+    pub const ALL: [Format; 16] = [
         Format::Pdf,
         Format::Docx,
         Format::Pptx,
@@ -89,6 +102,10 @@ impl Format {
         Format::Ods,
         Format::Odp,
         Format::Rtf,
+        Format::Doc,
+        Format::Xls,
+        Format::Ppt,
+        Format::Msg,
     ];
 
     pub fn mime(&self) -> &'static str {
@@ -109,6 +126,10 @@ impl Format {
             Format::Ods => odt::ODS_MIMETYPE,
             Format::Odp => odt::ODP_MIMETYPE,
             Format::Rtf => "application/rtf",
+            Format::Doc => "application/msword",
+            Format::Xls => "application/vnd.ms-excel",
+            Format::Ppt => "application/vnd.ms-powerpoint",
+            Format::Msg => "application/vnd.ms-outlook",
         }
     }
 
@@ -126,6 +147,10 @@ impl Format {
             Format::Ods => "ods",
             Format::Odp => "odp",
             Format::Rtf => "rtf",
+            Format::Doc => "doc",
+            Format::Xls => "xls",
+            Format::Ppt => "ppt",
+            Format::Msg => "msg",
         }
     }
 
@@ -142,6 +167,12 @@ impl Format {
             }
             "application/haansofthwpx" | "application/vnd.hancom.hwpx" => Some(Format::Hwpx),
             "text/rtf" | "application/x-rtf" => Some(Format::Rtf),
+            "application/x-msword" | "application/doc" => Some(Format::Doc),
+            "application/x-msexcel" | "application/x-excel" | "application/excel" => {
+                Some(Format::Xls)
+            }
+            "application/mspowerpoint" | "application/x-mspowerpoint" => Some(Format::Ppt),
+            "application/x-outlook-msg" => Some(Format::Msg),
             _ => Format::ALL.into_iter().find(|f| f.mime() == base),
         }
     }
@@ -158,16 +189,17 @@ pub struct Locator {
     /// 1-based PDF page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
-    /// 1-based PPTX slide, in presentation order.
+    /// 1-based PPTX, PPT or ODP slide, in presentation order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slide: Option<u32>,
-    /// XLSX sheet name.
+    /// XLSX, XLS or ODS sheet name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
     /// XLSX cell range such as `A1:D20`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_range: Option<String>,
-    /// 1-based DOCX, HWP or HWPX block (paragraph or table row) among the non-empty ones.
+    /// 1-based DOCX, DOC, HWP or HWPX block (paragraph or table row) among the non-empty
+    /// ones.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paragraph: Option<u32>,
     /// 1-based EPUB chapter (spine item).
@@ -536,7 +568,9 @@ impl Document {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not a PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, ODT, ODS, ODP or RTF file")]
+    #[error(
+        "not a PDF, DOCX, DOC, PPTX, PPT, XLSX, XLS, HWP, HWPX, EPUB, EML, MSG, ODT, ODS, ODP or RTF file"
+    )]
     Unsupported,
     #[error("cannot read this {format} file: {reason}")]
     Protected {
@@ -562,8 +596,8 @@ pub(crate) fn malformed(format: &'static str, detail: impl std::fmt::Display) ->
 }
 
 /// Detects a document format from its bytes: `%PDF-`, a ZIP holding OOXML parts, an
-/// HWPX or EPUB `mimetype`, a compound file with an HWP 5.0 header, or an RFC 822
-/// header block.
+/// HWPX or EPUB `mimetype`, a compound file with an HWP 5.0 header or the streams of
+/// a Word, Excel, PowerPoint or Outlook file, or an RFC 822 header block.
 pub fn sniff(data: &[u8]) -> Option<Format> {
     if data.len() >= 5 && &data[..5] == b"%PDF-" {
         return Some(Format::Pdf);
@@ -572,7 +606,12 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
         return zipx::sniff(data);
     }
     if data.starts_with(&cfb::MAGIC) {
-        return hwp::is_hwp5(data).then_some(Format::Hwp);
+        if hwp::is_hwp5(data) {
+            return Some(Format::Hwp);
+        }
+        return cfb::Cfb::open_as(data, "ole")
+            .ok()
+            .and_then(|c| ole::sniff(&c));
     }
     if data.starts_with(b"{\\rtf") {
         return Some(Format::Rtf);
@@ -587,8 +626,14 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
 /// bytes alone do not say what the format is.
 pub fn convert(data: &[u8], hint: Option<&str>) -> Result<Document> {
     let format = sniff(data)
-        .or_else(|| hint.and_then(|h| Format::from_mime(h).or_else(|| Format::from_extension(h))))
-        .ok_or(Error::Unsupported)?;
+        .or_else(|| hint.and_then(|h| Format::from_mime(h).or_else(|| Format::from_extension(h))));
+    let Some(format) = format else {
+        // A compound file that does not even open is damaged, not of an unknown kind.
+        if data.starts_with(&cfb::MAGIC) {
+            cfb::Cfb::open_as(data, "ole")?;
+        }
+        return Err(Error::Unsupported);
+    };
     convert_as(data, format)
 }
 
@@ -608,6 +653,10 @@ pub fn convert_as(data: &[u8], format: Format) -> Result<Document> {
         Format::Ods => odt::ods(data)?,
         Format::Odp => odt::odp(data)?,
         Format::Rtf => rtf::convert(data)?,
+        Format::Doc => doc::convert(data)?,
+        Format::Xls => xls::convert(data)?,
+        Format::Ppt => ppt::convert(data)?,
+        Format::Msg => msg::convert(data)?,
     };
     if doc.segments.is_empty() {
         return Err(Error::Empty(format.extension()));

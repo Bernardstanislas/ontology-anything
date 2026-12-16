@@ -183,9 +183,12 @@ fn hwp5_password_and_damage_give_clear_errors() {
 
 #[test]
 fn sniff_hwp_needs_the_file_header_and_hints_resolve() {
-    // A compound file without the HWP FileHeader (an old .doc, say) is not HWP.
+    // A compound file without the HWP FileHeader is not HWP: one with a WordDocument
+    // stream is a Word 97-2003 .doc.
     let other = fixtures::cfb(&[("WordDocument", vec![1, 2, 3])]);
-    assert_eq!(sniff(&other), None);
+    assert_eq!(sniff(&other), Some(Format::Doc));
+    let unknown = fixtures::cfb(&[("Contents", vec![1, 2, 3])]);
+    assert_eq!(sniff(&unknown), None);
     assert_eq!(Format::from_extension("HWP"), Some(Format::Hwp));
     assert_eq!(Format::from_extension(".hwpx"), Some(Format::Hwpx));
     assert_eq!(Format::from_mime("application/x-hwp"), Some(Format::Hwp));

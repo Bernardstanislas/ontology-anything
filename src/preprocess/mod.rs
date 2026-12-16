@@ -174,7 +174,7 @@ fn modality_from_mime(mime: &str) -> Option<Modality> {
     }
 }
 
-/// PDF, OOXML (DOCX/PPTX/XLSX), HWP/HWPX, EPUB and e-mail. A document is text-modality input
+/// PDF, OOXML (DOCX/PPTX/XLSX), legacy Office (DOC/XLS/PPT/MSG), HWP/HWPX, EPUB and e-mail. A document is text-modality input
 /// with its own MIME type; [`preprocess_parts`] converts it. An e-mail is only sniffed
 /// when the caller did not claim a text type, so plain notes that open with
 /// `Subject:` stay text.

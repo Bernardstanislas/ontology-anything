@@ -1,4 +1,5 @@
-//! A read-only Compound File Binary (OLE2) reader, the container of HWP 5.0 files.
+//! A read-only Compound File Binary (OLE2) reader, the container of HWP 5.0 files and
+//! of the legacy Office formats (.doc, .xls, .ppt, .msg).
 //!
 //! Written from the published [MS-CFB] layout: a 512-byte header, a FAT of sector
 //! chains (located through the DIFAT), a directory of 128-byte entries kept as a
@@ -26,6 +27,8 @@ struct Entry {
 
 pub(crate) struct Cfb<'a> {
     data: &'a [u8],
+    /// Format name used in error messages (`hwp`, `doc`, `xls`, ...).
+    format: &'static str,
     sector: usize,
     mini_sector: usize,
     cutoff: u64,
@@ -46,14 +49,20 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn err(detail: impl std::fmt::Display) -> crate::Error {
-    crate::malformed("hwp", format!("compound file: {detail}"))
+fn err_as(format: &'static str, detail: impl std::fmt::Display) -> crate::Error {
+    crate::malformed(format, format!("compound file: {detail}"))
 }
 
 impl<'a> Cfb<'a> {
     pub(crate) fn open(data: &'a [u8]) -> crate::Result<Self> {
+        Self::open_as(data, "hwp")
+    }
+
+    /// Opens a compound file; errors name `format`.
+    pub(crate) fn open_as(data: &'a [u8], format: &'static str) -> crate::Result<Self> {
+        let err = |detail: String| err_as(format, detail);
         if data.len() < 512 || data[..8] != MAGIC {
-            return Err(err("bad signature"));
+            return Err(err("bad signature".to_string()));
         }
         let major = u16_at(data, 0x1A).unwrap_or(0);
         let shift = u16_at(data, 0x1E).unwrap_or(0);
@@ -64,6 +73,7 @@ impl<'a> Cfb<'a> {
         let mini_sector = 1usize << u16_at(data, 0x20).unwrap_or(6).min(12);
         let mut cfb = Cfb {
             data,
+            format,
             sector,
             mini_sector,
             cutoff: u32_at(data, 0x38).unwrap_or(4096) as u64,
@@ -86,7 +96,7 @@ impl<'a> Cfb<'a> {
         while difat < END && hops < max_sectors {
             let s = cfb
                 .sector_bytes(difat)
-                .ok_or_else(|| err("DIFAT sector out of range"))?;
+                .ok_or_else(|| err("DIFAT sector out of range".to_string()))?;
             fat_sectors.extend(
                 (0..per - 1)
                     .filter_map(|i| u32_at(s, i * 4))
@@ -98,7 +108,7 @@ impl<'a> Cfb<'a> {
         for sid in fat_sectors {
             let s = cfb
                 .sector_bytes(sid)
-                .ok_or_else(|| err("FAT sector out of range"))?;
+                .ok_or_else(|| err("FAT sector out of range".to_string()))?;
             cfb.fat.extend((0..per).filter_map(|i| u32_at(s, i * 4)));
         }
 
@@ -123,7 +133,7 @@ impl<'a> Cfb<'a> {
             .entries
             .first()
             .filter(|r| r.kind == 5)
-            .ok_or_else(|| err("no root entry"))?;
+            .ok_or_else(|| err("no root entry".to_string()))?;
         let (root_start, root_size, root_child) = (root.start, root.size, root.child);
 
         let minifat = cfb.read_chain(u32_at(data, 0x3C).unwrap_or(END), None)?;
@@ -192,21 +202,21 @@ impl<'a> Cfb<'a> {
         while sid != END && sid != FREE {
             if hops > self.fat.len() || out.len() as u64 > limit.saturating_add(self.sector as u64)
             {
-                return Err(err("sector chain loops or is too long"));
+                return Err(self.err("sector chain loops or is too long"));
             }
             out.extend_from_slice(
                 self.sector_bytes(sid)
-                    .ok_or_else(|| err(format!("sector {sid} out of range")))?,
+                    .ok_or_else(|| self.err(format!("sector {sid} out of range")))?,
             );
             sid = *self
                 .fat
                 .get(sid as usize)
-                .ok_or_else(|| err(format!("sector {sid} not in FAT")))?;
+                .ok_or_else(|| self.err(format!("sector {sid} not in FAT")))?;
             hops += 1;
         }
         if let Some(s) = size {
             if (out.len() as u64) < s {
-                return Err(err("stream is shorter than its directory size"));
+                return Err(self.err("stream is shorter than its directory size"));
             }
             out.truncate(s as usize);
         }
@@ -218,40 +228,63 @@ impl<'a> Cfb<'a> {
         let mut hops = 0usize;
         while sid != END && sid != FREE && (out.len() as u64) < size {
             if hops > self.minifat.len() {
-                return Err(err("mini chain loops"));
+                return Err(self.err("mini chain loops"));
             }
             let start = sid as usize * self.mini_sector;
             let chunk = self
                 .mini_stream
                 .get(start..start + self.mini_sector)
-                .ok_or_else(|| err(format!("mini sector {sid} out of range")))?;
+                .ok_or_else(|| self.err(format!("mini sector {sid} out of range")))?;
             out.extend_from_slice(chunk);
             sid = *self
                 .minifat
                 .get(sid as usize)
-                .ok_or_else(|| err(format!("mini sector {sid} not in mini FAT")))?;
+                .ok_or_else(|| self.err(format!("mini sector {sid} not in mini FAT")))?;
             hops += 1;
         }
         if (out.len() as u64) < size {
-            return Err(err("mini stream is shorter than its directory size"));
+            return Err(self.err("mini stream is shorter than its directory size"));
         }
         out.truncate(size as usize);
         Ok(out)
+    }
+
+    fn err(&self, detail: impl std::fmt::Display) -> crate::Error {
+        err_as(self.format, detail)
     }
 
     pub(crate) fn has(&self, path: &str) -> bool {
         self.paths.contains_key(path)
     }
 
+    /// The stored spelling of `path`, matched without regard to ASCII case as CFB
+    /// names are compared.
+    pub(crate) fn find(&self, path: &str) -> Option<&str> {
+        if let Some((k, _)) = self.paths.get_key_value(path) {
+            return Some(k.as_str());
+        }
+        self.paths
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(path))
+            .map(String::as_str)
+    }
+
+    /// Every stream path, sorted, such as `__recip_version1.0_#00000000/__substg1.0_3001001F`.
+    pub(crate) fn streams(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.paths.keys().map(String::as_str).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Reads a stream by its `/`-joined path, such as `BodyText/Section0`.
     pub(crate) fn read(&self, path: &str) -> crate::Result<Vec<u8>> {
         let e = self
-            .paths
-            .get(path)
+            .find(path)
+            .and_then(|p| self.paths.get(p))
             .map(|&i| &self.entries[i])
-            .ok_or_else(|| err(format!("missing stream {path}")))?;
+            .ok_or_else(|| self.err(format!("missing stream {path}")))?;
         if e.size > MAX_ENTRY_BYTES {
-            return Err(err(format!(
+            return Err(self.err(format!(
                 "stream {path} is larger than {MAX_ENTRY_BYTES} bytes"
             )));
         }

@@ -65,7 +65,7 @@ Ontology Anything is chapter I of the Ontology Trilogy: three open projects that
 
 |   |   |
 |---|---|
-| **One endpoint for documents and media** | Upload text, PDF, Word, PowerPoint, Excel, Hancom HWP and HWPX, OpenDocument (ODT, ODS, ODP), RTF, EPUB, e-mail (EML, MBOX), ZIP/TAR/TAR.GZ archives, SQLite databases, SQL schemas, source code, chat exports, calendars, contacts, notebooks, RSS/Atom feeds, BibTeX, maps, Parquet, images, audio, or video over HTTP or gRPC. Magic-byte detection routes each file to a Rust-native preprocessor. |
+| **One endpoint for documents and media** | Upload text, PDF, Word, PowerPoint, Excel (including 97-2003 DOC, PPT and XLS), Outlook MSG, Hancom HWP and HWPX, OpenDocument (ODT, ODS, ODP), RTF, EPUB, e-mail (EML, MBOX), ZIP/TAR/TAR.GZ archives, SQLite databases, SQL schemas, source code, chat exports, calendars, contacts, notebooks, RSS/Atom feeds, BibTeX, maps, Parquet, images, audio, or video over HTTP or gRPC. Magic-byte detection routes each file to a Rust-native preprocessor. |
 | **Schema-first** | Any domain, not just people and places. Types, descriptions, typed properties, enums, cardinality and constraints all come from your schema. `strict` enforces it, `hybrid` adds model-suggested extensions on the side, `auto` induces one for you, and `open` extracts as if there were no schema, so you can set its facts beside a `strict` run and catch a rule that bent them. |
 | **Grounded provenance** | Every entity and relation keeps its source: character offsets, PDF pages, slides, sheet cells, frame indices, audio and video timestamps. |
 | **Proof before output** | Rust parsers and a schema-compiled symbolic pass handle tables and plain declarative sentences with zero AI calls. A model's fact survives only if Rust finds it in the cited source; anything else lands in `held` with a reason. |
@@ -194,11 +194,15 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 | Text | TXT, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, HTML, XHTML, TOML, in UTF-8, UTF-16 or a legacy encoding such as CP949 or Shift_JIS. Tables and records parse deterministically with zero model calls. | Character offsets |
 | Documents | PDF | Page, in reading order across columns; table rows as `cell \| cell`. Charts, diagrams and photos on a text page go to the vision model with their page, picture number and box (`image`, `image_bbox`); icons, thin rules and a logo repeated on every page are skipped. A scanned page goes through the image path. |
 | | DOCX | Paragraph and the heading above it. Multi-row tables go through the table parser with zero model calls. |
+| | DOC (Word 97-2003) | Paragraph. Table rows come out as `cell \| cell`, including empty cells, and go through the table parser with zero model calls. A link or other field keeps only its visible text. |
 | | PPTX | Slide, slide tables, or speaker notes |
+| | PPT (PowerPoint 97-2003) | Slide (placeholders and text boxes) or speaker notes |
 | | XLSX, ODS | Sheet and cell range. Rust parses each sheet as a CSV table, decodes Excel serial dates to ISO 8601, and keeps the leading zeros of a number format that is only zeros (`00000` shows 123 as `00123`). |
+| | XLS (Excel 97-2003 and 5/95) | Sheet and cell range, the same as XLSX: one CSV table per sheet, dates in ISO 8601, cached formula results, and text in the workbook's code page (CP949 included) |
 | | HWP, HWPX | Paragraph and the outline heading above it. Multi-row tables go through the table parser with zero model calls. |
 | | EPUB | Chapter |
 | | EML | Header block, body (UTF-8, EUC-KR/CP949, Shift_JIS, GBK, Latin-1), or attachment list |
+| | MSG (Outlook) | Same as EML: header block (sender, To and Cc recipients, sent time, subject), body (plain text, else HTML as text), or attachment list |
 | | MBOX | File, line and timestamp. Email threads (`In-Reply-To`), senders, recipients, CC and attachments with zero model calls. |
 | | ODT, ODP, RTF | Paragraph, slide, speaker notes and the heading above them. Tables go through the table parser. |
 | Archives | ZIP, TAR, TAR.GZ / TGZ (nested up to 3 levels) | Path of the file inside the archive, then that file's own locator. At most 10,000 entries and 512 MB unpacked; entries compressed more than 250:1, `../` paths and absolute paths are skipped. |
@@ -1010,7 +1014,7 @@ A strategy wins when its mean per-category F1 is strictly higher, no category F1
 ├── .claude-plugin/          # Optional Claude Code plugin and marketplace manifests
 ├── .github/workflows/       # CI (Linux, macOS, Windows), benchmark gates, release binaries
 ├── config.example.toml      # Reference config
-├── crates/oa-convert/       # PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB and EML to located segments (lib + CLI)
+├── crates/oa-convert/       # PDF, DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, EPUB and EML to located segments (lib + CLI)
 ├── Dockerfile               # Server image with ffmpeg
 ├── examples/                # Sample table and YAML schema to try --offline
 ├── skills/ontology-anything # Cross-agent Agent Skill (SKILL.md), embedded in the binary

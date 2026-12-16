@@ -275,25 +275,62 @@ fn visit(part: &Part, found: &mut Found, depth: usize) {
 }
 
 pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
-    let mut doc = Document::new(Format::Eml);
     let root = parse_part(data);
     if root.headers.is_empty() {
         return Err(crate::malformed("eml", "no header block"));
     }
 
-    let mut header_lines = Vec::new();
-    for name in ["From", "To", "Cc", "Date", "Subject"] {
-        if let Some(v) = root.header(name) {
-            let v = decode_words(v);
-            if !v.trim().is_empty() {
-                header_lines.push(format!("{name}: {}", v.trim()));
-            }
-        }
-    }
-    doc.title = root
-        .header("subject")
-        .map(decode_words)
-        .filter(|s| !s.trim().is_empty());
+    let headers = ["From", "To", "Cc", "Date", "Subject"]
+        .into_iter()
+        .filter_map(|name| root.header(name).map(|v| (name, decode_words(v))))
+        .collect();
+    let mut found = Found::default();
+    visit(&root, &mut found, 0);
+    let body = match (found.plain.filter(|p| !p.trim().is_empty()), found.html) {
+        (Some(p), _) => Some(p.replace("\r\n", "\n").trim().to_string()),
+        (None, Some(h)) => Some(html_text(&h)),
+        (None, None) => None,
+    };
+    Ok(mail_document(
+        Format::Eml,
+        Mail {
+            headers,
+            subject: root.header("subject").map(decode_words),
+            body,
+            attachments: found.attachments,
+        },
+    ))
+}
+
+/// The parts of a message that become segments, whatever file it came from.
+pub(crate) struct Mail {
+    /// `(name, value)` in display order: `From`, `To`, `Cc`, `Date`, `Subject`.
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) subject: Option<String>,
+    pub(crate) body: Option<String>,
+    pub(crate) attachments: Vec<String>,
+}
+
+/// HTML mail body as plain text blocks, one per line.
+pub(crate) fn html_text(html: &str) -> String {
+    html_to_blocks(html)
+        .into_iter()
+        .map(|b| b.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Builds the e-mail segments shared by EML and Outlook MSG: a `headers` block, the
+/// `body`, and the `attachments` list, with the subject as the title.
+pub(crate) fn mail_document(format: Format, mail: Mail) -> Document {
+    let mut doc = Document::new(format);
+    let header_lines: Vec<String> = mail
+        .headers
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| format!("{k}: {}", v.trim()))
+        .collect();
+    doc.title = mail.subject.filter(|s| !s.trim().is_empty());
     if !header_lines.is_empty() {
         doc.segments.push(Segment::text(
             Role::Headers,
@@ -304,21 +341,7 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
             header_lines.join("\n"),
         ));
     }
-
-    let mut found = Found::default();
-    visit(&root, &mut found, 0);
-    let body = match (found.plain.filter(|p| !p.trim().is_empty()), found.html) {
-        (Some(p), _) => Some(p.replace("\r\n", "\n").trim().to_string()),
-        (None, Some(h)) => Some(
-            html_to_blocks(&h)
-                .into_iter()
-                .map(|b| b.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        (None, None) => None,
-    };
-    if let Some(b) = body.filter(|b| !b.is_empty()) {
+    if let Some(b) = mail.body.filter(|b| !b.is_empty()) {
         doc.segments.push(Segment::text(
             Role::Body,
             Locator {
@@ -328,23 +351,24 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
             b,
         ));
     }
-    if !found.attachments.is_empty() {
+    if !mail.attachments.is_empty() {
         doc.segments.push(Segment::text(
             Role::Attachments,
             Locator {
                 section: Some("attachments".into()),
                 ..Locator::default()
             },
-            format!("Attachments: {}", found.attachments.join(", ")),
+            format!("Attachments: {}", mail.attachments.join(", ")),
         ));
     }
     info!(
+        format = format.extension(),
         headers = header_lines.len(),
-        attachments = found.attachments.len(),
+        attachments = mail.attachments.len(),
         segments = doc.segments.len(),
-        "eml read"
+        "mail read"
     );
-    Ok(doc)
+    doc
 }
 
 /// Quoted-printable decoding. `header` mode also turns `_` into a space (RFC 2047 Q).

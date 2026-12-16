@@ -23,7 +23,7 @@ ontology-anything extract notes.md --schema schema.json           # hybrid: your
 ontology-anything extract notes.md --schema schema.json -m strict # only your schema
 ontology-anything extract table.csv --schema schema.json --offline  # no model, no network
 ontology-anything extract meeting.mp4 -f auto_ontology_mcp --title "Weekly sync" -o sync.json
-ontology-anything extract report.pdf                              # also DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML
+ontology-anything extract report.pdf                              # also DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, EPUB, EML
 ontology-anything extract inbox/ -o inbox.jsonl                   # every supported file in a folder
 ontology-anything extract inbox/ --merge -f turtle -o inbox.ttl   # merge folder files into one unified graph
 ontology-anything extract repo.tar.gz --offline                   # archives, SQLite, code, chats, calendars, contacts, maps: no model
@@ -32,7 +32,7 @@ ontology-anything extract notes.md --known-entities known.yaml -f auto_ontology_
 ontology-anything extract https://example.com/q4.xlsx --offline   # download, then extract
 ```
 
-- Input: text, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, TOML, HTML, PDF, DOCX, PPTX, XLSX, HWP, HWPX, ODT, ODS, ODP, RTF, EPUB, EML, MBOX, ZIP, TAR, TAR.GZ, SQLite 3, SQL, RSS/Atom, BibTeX, Parquet, PNG, JPEG, WebP, GIF, BMP, TIFF, WAV, MP3, OGG, MP4 and more, in UTF-8, UTF-16 or legacy encodings such as CP949. Use `-` to read stdin, and `--content-type` when the extension is missing.
+- Input: text, Markdown, CSV, TSV, JSON, JSONL, YAML, XML, TOML, HTML, PDF, DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, ODT, ODS, ODP, RTF, EPUB, EML, MBOX, ZIP, TAR, TAR.GZ, SQLite 3, SQL, RSS/Atom, BibTeX, Parquet, PNG, JPEG, WebP, GIF, BMP, TIFF, WAV, MP3, OGG, MP4 and more, in UTF-8, UTF-16 or legacy encodings such as CP949. Use `-` to read stdin, and `--content-type` when the extension is missing.
 - Read with zero model calls, so `--offline` works without `--schema`: SQLite 3 databases (`.sqlite`, `.db`), SQL scripts (`.sql`), source code (Python, JavaScript, TypeScript, Rust, Go, Java, C, C++, C#, Kotlin, Swift: modules, classes, functions, `CALLS`, `IMPORTS`), chat exports (Slack, Discord, Telegram, KakaoTalk including macOS CSV, WhatsApp: speakers, messages, replies, threads), MBOX mailboxes, RSS 2.0 / Atom feeds, BibTeX (`.bib`), ICS (`VEVENT`, `VTODO`), vCard, GeoJSON, GPX, KML, and the code cells of `.ipynb` notebooks. ZIP, TAR and TAR.GZ archives are unpacked in memory (at most 10,000 entries, 512 MB, 3 levels; bombs and `../` paths are skipped) and each file inside is read as if uploaded alone.
 - An image whose file name says it is a diagram (`architecture.png`, `org-chart.jpg`, `flowchart.webp`, `조직도.png`) is read with its arrows and lines as relations.
 - A folder prints JSON Lines: `{"file": ..., "ontology": ...}` per file, or `{"file": ..., "error": ...}`. Pass `--merge` to combine every file in the folder into one unified ontology with cross-file entity linking (matching by name, alias, email, DOI, UID or schema keys) in any `-f` format. It skips hidden files and unknown types.
@@ -45,7 +45,7 @@ ontology-anything extract https://example.com/q4.xlsx --offline   # download, th
 - `--verification-level`: layered evidence and logic verification (`l0`, `l1`, `l2`, `l3`, `l4`). `l3` requires corroboration across at least two independent sources (works across multi-part documents, archives, and `--merge` folders); `l4` enforces logical and schema constraints on both entities and relations.
 - `--verification-policy`: how `--verification-level` handles failing facts (`warn`, `hold` default, `reject`).
 - `--execution-mode`: rule/model/verification routing mode (`fast`, `economical`, `balanced`, `verified`).
-- `--offline`: Rust parses CSV, TSV, JSON, JSONL, YAML, TOML, XML, HTML and Markdown tables, XLSX/ODS sheets, and DOCX/PPTX/HWP/HWPX/ODT/ODP/RTF tables with zero model calls. Titles and paragraphs next to a table are skipped with a warning; a file with no table fails with an error that says so.
+- `--offline`: Rust parses CSV, TSV, JSON, JSONL, YAML, TOML, XML, HTML and Markdown tables, XLSX/XLS/ODS sheets, and DOCX/DOC/PPTX/HWP/HWPX/ODT/ODP/RTF tables with zero model calls. Titles and paragraphs next to a table are skipped with a warning; a file with no table fails with an error that says so.
 - `--model`: override the OpenRouter model, e.g. `google/gemini-2.5-flash`. Without it, `text_model` from the config is used.
 - `--pin-models`: keep the benchmark backbone (`google/gemini-3-flash-preview` + `typesafe/jev-1.14`) for reproducible runs; ignores `--model`.
 - `--strategy`: extraction strategy, `grounded_v17` by default (see below). Also takes the path to your own algorithm script (`--strategy ./my_algo.py`); `ontology-anything strategies` lists every name.
