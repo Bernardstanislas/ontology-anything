@@ -200,7 +200,9 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
 /// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
 /// e-mail (`.eml`, `.msg`, mbox: people, messages and replies from the headers, each
-/// attachment read like a ZIP entry, the body skipped offline)
+/// attachment read like a ZIP entry, the body skipped offline),
+/// pictures, audio and video (what their embedded EXIF, ID3, Vorbis, MP4 or MOV tags say;
+/// one with no tags gives an empty result and a warning)
 /// and any of these compressed on its own (`.gz`, `.zst`, `.bz2`, `.xz`).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
@@ -244,9 +246,12 @@ fn bytes_read_without_model(
     name: Option<&str>,
     depth: usize,
 ) -> bool {
-    let Ok((_, mime)) = crate::preprocess::detect_modality(data, ct) else {
+    let Ok((modality, mime)) = crate::preprocess::detect_modality(data, ct) else {
         return false;
     };
+    if modality != crate::ir::Modality::Text {
+        return true;
+    }
     if crate::preprocess::structured::compressed_codec(&mime).is_some() {
         let limits = oa_convert::archive::ZipLimits::default();
         if depth >= limits.max_depth {

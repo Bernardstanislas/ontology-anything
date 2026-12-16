@@ -207,9 +207,14 @@ struct ExtractArgs {
     pin_models: bool,
     /// Parse tables only and never call a model; prose beside a table is skipped with a warning.
     /// E-mail (.eml, .msg, mbox) works too: people, messages and replies come from the headers
-    /// and each attachment is read like a ZIP entry (`deal.eml/orders.csv`)
+    /// and each attachment is read like a ZIP entry (`deal.eml/orders.csv`). Photos, audio and
+    /// video give what their EXIF, ID3, Vorbis, MP4 or MOV tags say (when, where, with what, by whom)
     #[arg(long)]
     offline: bool,
+    /// Leave every position out of photo, audio and video metadata: no GPS coordinates,
+    /// `Place` or `CAPTURED_AT` in any output format (a photo's GPS tag can give away a home)
+    #[arg(long)]
+    no_location: bool,
     /// Entities you already know (JSON or YAML list of {type, name, aliases, keys}): a
     /// match gets your name, keys and a document-independent id
     #[arg(long, value_name = "FILE")]
@@ -531,7 +536,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
             "--offline needs --schema for prose: offline mode has no model to read it \
              with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL), nested JSON, YAML, \
              TOML and XML documents, databases, code, subtitles, e-mail (.eml, .msg, \
-             mbox) and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
+             mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),
         );
     }
@@ -580,6 +585,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
             .map(CliVerificationPolicy::into_policy),
         loss_report: args.loss_report,
         current_only: args.current_only,
+        no_location: args.no_location,
         ..Default::default()
     };
 
@@ -1249,6 +1255,9 @@ async fn extract_dir_merged(
         merged.meta.partial = true;
         merged.meta.warnings.extend(warnings);
     }
+    // One line for every file that carried a GPS position, not one per file.
+    #[cfg(feature = "documents")]
+    ontology_engine::preprocess::media::collapse_location_warnings(&mut merged.meta.warnings);
     if args.title.is_none() {
         if let Some(dir_name) = args
             .file

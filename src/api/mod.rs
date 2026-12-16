@@ -354,6 +354,10 @@ impl OntologyEngine {
         if options.current_only {
             model_key.push_str("+current_only");
         }
+        // Without positions, a photo's result is another output.
+        if options.no_location {
+            model_key.push_str("+no_location");
+        }
         if let Some(create_missing_refs) = options.create_missing_refs {
             model_key.push_str("+create_missing_refs=");
             model_key.push_str(if create_missing_refs { "true" } else { "false" });
@@ -395,7 +399,10 @@ impl OntologyEngine {
         // Preprocess on blocking pool (CPU bound: image resize, ffmpeg, WAV split, UTF-8
         // check, document conversion). Move `data` in without copying and drop it right
         // after preprocessing so the raw upload buffer is freed before model calls.
-        let cfg_pre = self.config.preprocessing.clone();
+        let mut cfg_pre = self.config.preprocessing.clone();
+        // Offline no model reads pixels or sound: media is read for its metadata only.
+        cfg_pre.media_metadata_only = provider.name() == crate::provider::offline::OFFLINE_PROVIDER;
+        cfg_pre.no_location = options.no_location;
         let ct_owned = content_type.clone();
         let name_owned = filename.clone();
         let parts = tokio::task::spawn_blocking(move || {
@@ -824,6 +831,10 @@ impl OntologyEngine {
         if !archive_failures.is_empty() {
             ir.meta.partial = true;
             ir.meta.warnings.extend(archive_failures);
+        }
+        #[cfg(feature = "documents")]
+        if n_parts > 1 {
+            crate::preprocess::media::collapse_location_warnings(&mut ir.meta.warnings);
         }
         mark_cut_off(&mut ir, watch.cut_off());
         stages.strategy_ms = ms_since(strategy_started);
@@ -1444,6 +1455,8 @@ fn names_file(mime: &str) -> bool {
             || crate::preprocess::structured::compressed_codec(mime).is_some()
             || mime == crate::preprocess::structured::SQLITE_MIME
             || oa_convert::Kind::from_mime(mime).is_some()
+            // A picture, recording or video names itself in its metadata facts.
+            || ["image/", "audio/", "video/"].iter().any(|p| mime.starts_with(p))
     }
     #[cfg(not(feature = "documents"))]
     {

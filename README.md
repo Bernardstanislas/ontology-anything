@@ -88,9 +88,10 @@ You can try it without an API key. From a clone, run it offline and Rust parses 
 ```bash
 ontology-anything extract examples/team.csv --offline                                 # schema induced from the columns
 ontology-anything extract examples/team.csv --schema examples/team.schema.yaml --offline  # or your own types
+ontology-anything extract ~/Pictures/trip/ --offline --merge --no-location             # who shot what, when, with which camera
 ```
 
-Prose, images, audio, and video go through a model on OpenRouter. Video also needs **`ffmpeg`** on your `PATH`.
+Prose, images, audio, and video go through a model on OpenRouter; offline, photos, audio and video give only what their embedded tags say. Video also needs **`ffmpeg`** on your `PATH`.
 
 ```bash
 export OPENROUTER_API_KEY="sk-or-v1-..."
@@ -217,11 +218,11 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 | Notebooks | Jupyter `.ipynb` | Cell and line. Code cells go through the code parser, Markdown cells through the model. |
 | Maps | GeoJSON, GPX, KML | Feature pointer, or file and line. Features, placemarks, waypoints, tracks, routes and point-in-polygon `LOCATED_IN` with zero model calls. |
 | Tables | Parquet | Character offsets of the row, read like a CSV file |
-| Images | PNG, JPEG, WebP, GIF, BMP, TIFF | OCR line box. A file named as a diagram (`architecture.png`, `org-chart.jpg`, `조직도.png`) is read with its arrows and lines as relations. |
-| Audio | WAV, MP3, M4A, OGG, Opus, FLAC | Timestamps |
-| Video | MP4, MOV, WebM, MKV, OGV | Keyframe and timestamps |
+| Images | PNG, JPEG, WebP, GIF, BMP, TIFF | OCR line box. A file named as a diagram (`architecture.png`, `org-chart.jpg`, `조직도.png`) is read with its arrows and lines as relations. EXIF and PNG text tags (`exif:IFD0/Model`, `exif:GPS/GPSLatitude`): a `Photo` with its capture time, `Device`, `Place` and `Person`, with zero model calls. |
+| Audio | WAV, MP3, M4A, OGG, Opus, FLAC | Timestamps. ID3, Vorbis comments, MP4 and RIFF tags (`id3:TPE1`, `vorbis:ALBUM`): a `Recording` with its `Person`, `Album` and `Genre`, with zero model calls. |
+| Video | MP4, MOV, WebM, MKV, OGV | Keyframe and timestamps. `mvhd`, `ilst` and QuickTime tags (`mp4:moov/mvhd/creation_time`, `mp4:moov/udta/©xyz`): a `Video` with its capture time, length, `Device` and `Place`, with zero model calls. |
 
-Each provenance records where the fact came from (`page`, `image`, `image_bbox`, `slide`, `sheet`, `cell_range`, `paragraph`, `chapter`, `section`, `file`, `line`, `cell`, `timestamp`, `thread`, `pointer`, `start_ms`, `end_ms`), and every output format includes it, down to `_locator` for auto-ontology-mcp. The [`oa-convert`](crates/oa-convert) crate reads the documents. It is pure Rust and needs no system libraries. With `--offline` there is no vision model, so pictures inside a document are skipped, the text is still read, and `meta.warnings` says how many were skipped.
+Each provenance records where the fact came from (`page`, `image`, `image_bbox`, `slide`, `sheet`, `cell_range`, `paragraph`, `chapter`, `section`, `file`, `line`, `cell`, `timestamp`, `thread`, `pointer`, `start_ms`, `end_ms`), and every output format includes it, down to `_locator` for auto-ontology-mcp. The [`oa-convert`](crates/oa-convert) crate reads the documents. It is pure Rust and needs no system libraries. With `--offline` there is no vision model, so pictures inside a document are skipped, the text is still read, and `meta.warnings` says how many were skipped. A photo, recording or video on its own still gives what its tags say offline, each fact citing its tag as `pointer`; a file with no tags gives an empty result and a warning. A photo's GPS tag can give away a home address: `--no-location` (HTTP and gRPC `options.no_location`) leaves every position, `Place` and `CAPTURED_AT` out of every format, and when positions are kept `meta.warnings` says how many files carried one.
 
 ### Use the converter on its own
 
