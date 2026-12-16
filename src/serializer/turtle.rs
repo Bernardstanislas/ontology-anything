@@ -665,6 +665,8 @@ fn write_shapes(
     }
     let mut written = 0usize;
     for et in &ir.schema.entity_types {
+        // One `# ...` line above the shape per pattern MOL's XPath regex does not read.
+        let mut comments: Vec<String> = Vec::new();
         let blocks: Vec<String> = shapes
             .iter()
             .filter(|s| s.entity_type == et.name)
@@ -685,6 +687,17 @@ fn write_shapes(
                     .get(&s.path)
                     .map(|d| xsd_range(&d.prop_type))
                     .unwrap_or("xsd:string");
+                if let Some(q) = &s.qualified_class {
+                    // A class-qualified `relation_count`: only edges that end at a `q` count.
+                    facets.push(format!("sh:qualifiedValueShape [ sh:class {} ]", class(q)));
+                    if let Some(n) = s.min_count {
+                        facets.push(format!("sh:qualifiedMinCount {n}"));
+                    }
+                    if let Some(n) = s.max_count {
+                        facets.push(format!("sh:qualifiedMaxCount {n}"));
+                    }
+                    return format!("[ {} ]", facets.join(" ; "));
+                }
                 if s.relation {
                     let far = ir
                         .schema
@@ -718,12 +731,32 @@ fn write_shapes(
                     facets.push(format!("sh:{facet} {lit}"));
                 }
                 if let Some(p) = &s.pattern {
+                    let flags = p.get("flags").and_then(Value::as_str);
                     if let Some(re) = p.get("pattern").and_then(Value::as_str) {
                         facets.push(format!("sh:pattern {}", literal(re)));
+                        let unread = crate::schema::shacl::xpath_unread(re, flags);
+                        if !unread.is_empty() {
+                            tracing::warn!(
+                                format = "turtle",
+                                target = %format!("{}.{}", s.entity_type, s.path),
+                                pattern = re,
+                                syntax = %unread.join(", "),
+                                "SHACL: sh:pattern uses syntax outside XPath regex; Meta Ontology Lean will not read it"
+                            );
+                            comments.push(format!(
+                                "# sh:pattern on {}.{} uses {}, which XPath regex (Meta Ontology Lean) does not read",
+                                s.entity_type,
+                                s.path,
+                                unread.join(", ")
+                            ));
+                        }
                     }
-                    if let Some(f) = p.get("flags").and_then(Value::as_str) {
+                    if let Some(f) = flags {
                         facets.push(format!("sh:flags {}", literal(f)));
                     }
+                }
+                if let Some((facet, other)) = s.less_than_facet() {
+                    facets.push(format!("sh:{facet} {}", own_prop(other)));
                 }
                 format!("[ {} ]", facets.join(" ; "))
             })
@@ -738,6 +771,10 @@ fn write_shapes(
             targets.push(public);
         }
         let name = crate::schema::shacl::shape_name(&ir.schema, &et.name);
+        for c in &comments {
+            out.push_str(c);
+            out.push('\n');
+        }
         // One block per line: `sh:property [ ... ] ,\n        [ ... ]`.
         let blocks = vec![blocks.join(" ,\n        ")];
         block(

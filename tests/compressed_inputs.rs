@@ -6,7 +6,6 @@
 #![cfg(feature = "documents")]
 
 #[path = "../crates/oa-convert/tests/fixtures/mod.rs"]
-#[allow(dead_code)]
 mod fixtures;
 
 use std::io::Write;

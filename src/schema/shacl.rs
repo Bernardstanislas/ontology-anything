@@ -9,20 +9,29 @@
 //!   more makes it `required`, `sh:maxCount 1` is the single value it already holds,
 //!   `sh:in` sets `enum_values`, `sh:pattern` (with `sh:flags`) a `pattern` constraint,
 //!   `sh:minInclusive` / `sh:maxInclusive` / `sh:minExclusive` / `sh:maxExclusive` /
-//!   `sh:minLength` / `sh:maxLength` a `range` constraint, `sh:description` or
-//!   `sh:name` its description;
+//!   `sh:minLength` / `sh:maxLength` a `range` constraint, `sh:lessThan` /
+//!   `sh:lessThanOrEquals` a `less_than` constraint, `sh:description` or `sh:name` its
+//!   description;
 //! * or a relation, when the path is an object property or the block has `sh:class` /
-//!   `sh:node`: the class is the far end, `sh:maxCount 1` on the near end is a
-//!   `many_to_one` (inverse path: `one_to_many`) cardinality, and other counts a
-//!   `relation_count` constraint.
+//!   `sh:node` / `sh:qualifiedValueShape`: the class is the far end, `sh:maxCount 1` on
+//!   the near end is a `many_to_one` (inverse path: `one_to_many`) cardinality, other
+//!   counts a `relation_count` constraint, and `sh:qualifiedValueShape [ sh:class C ]`
+//!   (or `[ sh:node S ]` with `S` targeting `C`) with `sh:qualifiedMinCount` /
+//!   `sh:qualifiedMaxCount` a `relation_count` constraint with `class: C`.
 //!
 //! When a shape gives a type that differs from the OWL definition in the same file, the
-//! OWL definition is kept and the clash is a warning. Rules a schema cannot hold
-//! (`sh:or`, `sh:xone`, `sh:and`, `sh:not`, `sh:sparql`, `sh:qualifiedValueShape`,
-//! `sh:closed`, complex paths, other targets...) are reported by kind, count and shape.
+//! OWL definition is kept and the clash is a warning. Rules a schema cannot hold are
+//! reported by kind, count and shape: `sh:or`, `sh:xone`, `sh:and`, `sh:not`, `sh:closed`,
+//! `sh:qualifiedValueShapesDisjoint` and a qualified shape that is more than a class,
+//! complex paths (sequences, `sh:alternativePath`, `sh:zeroOrMorePath`,
+//! `sh:oneOrMorePath`, `sh:zeroOrOnePath`, nested inverse paths), `sh:sparql` and other
+//! targets. Meta Ontology Lean (MOL-95, `f97976a`) checks every SHACL Core rule among
+//! them, so the warning says so.
 //!
 //! Write: [`property_shapes`] lists the rules SHACL carries, one `sh:property` block each,
 //! so the Turtle and JSON-LD writers emit the same shapes and a reader gets the same list.
+//! A pattern's leading inline flags (`(?i)`) move to `sh:flags`, and [`xpath_unread`]
+//! names the syntax MOL's XPath regex does not read, which the writers warn about.
 
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
@@ -196,10 +205,115 @@ pub(crate) fn shape_classes(triples: &[Triple]) -> Vec<String> {
                     add(c);
                 }
             }
+            if let Some(q) = qualified_of(&g, block) {
+                add(&q.class);
+            }
         }
     }
     out
 }
+
+/// A `sh:qualifiedValueShape` the schema can hold: a class (`[ sh:class C ]`, or
+/// `[ sh:node S ]` with `S` targeting `C`) and the qualified counts.
+struct Qualified {
+    /// Triples of the qualified rule, read once it maps.
+    triples: Vec<usize>,
+    class: String,
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+/// The qualified count rule of a property block, when it is only a class with counts.
+/// `sh:qualifiedValueShapesDisjoint true`, a qualified shape with more than a class, and
+/// one without counts give `None`, so they stay unread and are warned about.
+fn qualified_of(g: &Graph, block: &Term) -> Option<Qualified> {
+    let (qi, q) = g.first(block, &sh("qualifiedValueShape"))?;
+    let mut triples = vec![qi];
+    let rdf_type = format!("{RDF}type");
+    let mut class: Option<String> = None;
+    for &i in g.by_subject.get(q).map(Vec::as_slice).unwrap_or_default() {
+        let (_, p, o) = &g.triples[i];
+        let typed = *p == rdf_type && iri(o) == Some(sh("NodeShape").as_str());
+        if !typed {
+            // Anything but one `sh:class` / `sh:node` is more than the schema can hold.
+            class = match class {
+                None if *p == sh("class") => Some(iri(o)?.to_string()),
+                None if *p == sh("node") => Some(target_iris(g, o).into_iter().next()?.1),
+                _ => return None,
+            };
+        }
+        triples.push(i);
+    }
+    let class = class?;
+    if let Some((i, o)) = g.first(block, &sh("qualifiedValueShapesDisjoint")) {
+        if literal(o) != Some("false") {
+            return None;
+        }
+        triples.push(i);
+    }
+    let count = |facet: &str, triples: &mut Vec<usize>| -> Option<Option<u64>> {
+        match g.first(block, &sh(facet)) {
+            None => Some(None),
+            Some((i, o)) => {
+                triples.push(i);
+                Some(Some(count_of(o)?))
+            }
+        }
+    };
+    let min = count("qualifiedMinCount", &mut triples)?.filter(|n| *n > 0);
+    let max = count("qualifiedMaxCount", &mut triples)?;
+    if min.is_none() && max.is_none() {
+        return None;
+    }
+    Some(Qualified {
+        triples,
+        class,
+        min,
+        max,
+    })
+}
+
+/// What a complex `sh:path` is: `sequence`, `sh:alternativePath`, `sh:zeroOrMorePath`...
+fn path_kind(g: &Graph, path: &Term) -> String {
+    if g.first(path, &format!("{RDF}first")).is_some() {
+        return "sequence".into();
+    }
+    g.by_subject
+        .get(path)
+        .and_then(|v| {
+            v.iter()
+                .find_map(|&i| g.triples[i].1.strip_prefix(SH).map(|l| format!("sh:{l}")))
+        })
+        .map(|k| {
+            if k == "sh:inversePath" {
+                "nested sh:inversePath".into()
+            } else {
+                k
+            }
+        })
+        .unwrap_or_else(|| "unknown path".into())
+}
+
+/// SHACL Core rules Meta Ontology Lean checks (MOL-95) that a schema cannot hold.
+const MOL_CHECKS: &[&str] = &[
+    "sh:or",
+    "sh:and",
+    "sh:not",
+    "sh:xone",
+    "sh:closed",
+    "sh:ignoredProperties",
+    "sh:qualifiedValueShape",
+    "sh:qualifiedMinCount",
+    "sh:qualifiedMaxCount",
+    "sh:qualifiedValueShapesDisjoint",
+    "sh:lessThan",
+    "sh:lessThanOrEquals",
+    "sh:equals",
+    "sh:disjoint",
+    "sh:hasValue",
+    "sh:languageIn",
+    "sh:uniqueLang",
+];
 
 /// What [`read_shapes`] did, for the log and `meta.warnings`.
 pub(crate) struct ShaclRead {
@@ -318,6 +432,7 @@ pub(crate) fn read_shapes(
     };
     // Shapes and blocks that were read, with the name a warning gives them.
     let mut owners: HashMap<Term, String> = HashMap::new();
+    let mut complex: Vec<String> = Vec::new();
     let shapes = node_shapes(&g);
     let rdf_type = format!("{RDF}type");
     for shape in &shapes {
@@ -358,6 +473,14 @@ pub(crate) fn read_shapes(
         }
         for (pi, block) in g.of(shape, &sh("property")) {
             let Some((path_i, inv_i, path, inverse)) = simple_path(&g, block) else {
+                if let Some((_, p)) = g.first(block, &sh("path")) {
+                    // A complex path: the schema holds a property or its inverse only.
+                    cx.read.insert(pi);
+                    for i in reach(&g, block, &owners) {
+                        cx.read.insert(i);
+                    }
+                    complex.push(format!("{name} ({})", path_kind(&g, p)));
+                }
                 continue;
             };
             cx.read.insert(pi);
@@ -387,8 +510,20 @@ pub(crate) fn read_shapes(
             }
         }
     }
-    let (warnings, not_read) = unread(&g, &cx.read, &owners);
+    let (warnings, mut not_read) = unread(&g, &cx.read, &owners);
     let mut all = warnings;
+    if !complex.is_empty() {
+        debug!(
+            count = complex.len(),
+            "SHACL: property blocks with a complex sh:path not read"
+        );
+        not_read += complex.len();
+        all.push(format!(
+            "SHACL shapes: complex sh:path not read ({}): {}; the schema holds a property or [ sh:inversePath p ] only, and Meta Ontology Lean still checks it",
+            complex.len(),
+            complex.join("; ")
+        ));
+    }
     all.extend(cx.conflicts);
     ShaclRead {
         shapes: shapes.len(),
@@ -452,6 +587,7 @@ fn read_block(
             }
         }
     }
+    let qualified = qualified_of(g, block).filter(|q| class_at(&q.class, ets).is_some());
     let far = class.as_ref().and_then(|(_, c)| class_at(c, ets));
     let iri_kind = g
         .first(block, &sh("nodeKind"))
@@ -464,10 +600,10 @@ fn read_block(
     let mut rel = rts
         .iter()
         .position(|r| r.iri.as_deref() == Some(path) || r.same_as.iter().any(|s| s == path));
-    if rel.is_none() && (class.is_some() || inverse) {
+    if rel.is_none() && (class.is_some() || inverse || qualified.is_some()) {
         rel = rts.iter().position(|r| r.name == upper_snake(&local));
     }
-    let wants_relation = class.is_some() || inverse || iri_kind;
+    let wants_relation = class.is_some() || inverse || iri_kind || qualified.is_some();
     if rel.is_none() && wants_relation {
         if let Some(owner) = declared_prop {
             if let Some((i, c)) = &class {
@@ -517,6 +653,7 @@ fn read_block(
             ty,
             far,
             class,
+            qualified,
             text,
             ets,
             rts,
@@ -547,6 +684,7 @@ fn read_relation_block(
     ty: usize,
     far: Option<usize>,
     class: Option<(usize, String)>,
+    qualified: Option<Qualified>,
     text: Option<String>,
     ets: &[EntityTypeDef],
     rts: &mut [RelationTypeDef],
@@ -627,6 +765,32 @@ fn read_relation_block(
         if inverse {
             params.insert("direction".into(), json!("in"));
         }
+        constraints.push(SchemaConstraint {
+            kind: "relation_count".into(),
+            target: ty_name.clone(),
+            params: Value::Object(params),
+        });
+        cx.mapped += 1;
+    }
+    // `sh:qualifiedValueShape [ sh:class C ]`: a count of the edges that end at a `C`.
+    if let Some(q) = qualified {
+        let Some(c) = class_at(&q.class, ets) else {
+            return;
+        };
+        cx.read.extend(q.triples.iter().copied());
+        let mut params = Map::new();
+        params.insert("relation".into(), json!(rel_name));
+        params.insert("class".into(), json!(ets[c].name));
+        if let Some(n) = q.min {
+            params.insert("min".into(), json!(n));
+        }
+        if let Some(n) = q.max {
+            params.insert("max".into(), json!(n));
+        }
+        if inverse {
+            params.insert("direction".into(), json!("in"));
+        }
+        debug!(shape, relation = %rel_name, class = %ets[c].name, "SHACL: qualified count read as a class-qualified relation_count");
         constraints.push(SchemaConstraint {
             kind: "relation_count".into(),
             target: ty_name,
@@ -782,6 +946,22 @@ fn read_property_block(
         });
         cx.mapped += 1;
     }
+    for (facet, or_equals) in [("lessThan", false), ("lessThanOrEquals", true)] {
+        for (i, o) in g.of(block, &sh(facet)) {
+            let Some(other) = iri(o) else { continue };
+            let other = to_snake(&local_name(other));
+            if other == prop {
+                continue;
+            }
+            cx.read.insert(i);
+            constraints.push(SchemaConstraint {
+                kind: "less_than".into(),
+                target: target.clone(),
+                params: json!({ "other": other, "or_equals": or_equals }),
+            });
+            cx.mapped += 1;
+        }
+    }
     for (i, p) in g.of(block, &sh("pattern")) {
         let Some(p) = literal(p) else { continue };
         let flags = g.first(block, &sh("flags"));
@@ -892,8 +1072,13 @@ fn unread(
     let warnings = kinds
         .into_iter()
         .map(|(kind, targets)| {
+            let mol = if MOL_CHECKS.contains(&kind.as_str()) {
+                "; Meta Ontology Lean still checks it"
+            } else {
+                ""
+            };
             format!(
-                "SHACL shapes: {kind} not read ({}): {}",
+                "SHACL shapes: {kind} not read ({}): {}{mol}",
                 targets.len(),
                 targets.join("; ")
             )
@@ -923,9 +1108,17 @@ pub struct PropertyShape {
     /// A `range` constraint's bound params.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<Value>,
-    /// A `pattern` constraint's params (`pattern`, `flags`).
+    /// A `pattern` constraint's params (`pattern`, `flags`), with leading inline flags
+    /// moved to `flags` ([`xpath_flags`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Value>,
+    /// The class a relation block counts (`sh:qualifiedValueShape [ sh:class C ]`):
+    /// `min_count` / `max_count` are then `sh:qualifiedMinCount` / `sh:qualifiedMaxCount`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualified_class: Option<String>,
+    /// A `less_than` constraint's params (`other`, `or_equals`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub less_than: Option<Value>,
 }
 
 impl PropertyShape {
@@ -940,7 +1133,21 @@ impl PropertyShape {
             values: None,
             range: None,
             pattern: None,
+            qualified_class: None,
+            less_than: None,
         }
+    }
+
+    /// `(facet, other property)` of a `less_than` rule: `lessThan` or `lessThanOrEquals`.
+    pub fn less_than_facet(&self) -> Option<(&'static str, &str)> {
+        let l = self.less_than.as_ref()?;
+        let other = l.get("other").and_then(Value::as_str)?;
+        let facet = if l.get("or_equals").and_then(Value::as_bool) == Some(true) {
+            "lessThanOrEquals"
+        } else {
+            "lessThan"
+        };
+        Some((facet, other))
     }
 
     /// `(facet, value)` of each range bound: `minInclusive`, `maxExclusive`, `minLength`...
@@ -980,6 +1187,109 @@ impl PropertyShape {
     }
 }
 
+/// A pattern and its SHACL flags with the pattern's leading inline flags (`(?i)`,
+/// `(?is)`, `(?i)(?m)`) moved to the flags, since XPath regexes (and so `sh:pattern` in
+/// Meta Ontology Lean) have no inline flags. A pattern with the `q` flag is plain text and
+/// stays as it is.
+pub fn xpath_flags(pattern: &str, flags: Option<&str>) -> (String, Option<String>) {
+    let mut out: String = flags.unwrap_or("").to_string();
+    if out.contains('q') {
+        return (pattern.to_string(), flags.map(str::to_string));
+    }
+    let mut rest = pattern;
+    while let Some(body) = rest.strip_prefix("(?") {
+        let Some(end) = body.find(')') else { break };
+        let group = &body[..end];
+        if group.is_empty() || !group.chars().all(|c| "imsx".contains(c)) {
+            break;
+        }
+        for f in group.chars() {
+            if !out.contains(f) {
+                out.push(f);
+            }
+        }
+        rest = &body[end + 1..];
+    }
+    if rest.len() != pattern.len() {
+        debug!(pattern, flags = %out, "SHACL: leading inline flags moved to sh:flags");
+    }
+    (rest.to_string(), (!out.is_empty()).then_some(out))
+}
+
+/// The syntax of `pattern` that Meta Ontology Lean's XPath regex (MOL-95) does not read,
+/// in the order found: `\p{..}` (Unicode classes, also `\P{..}`), `\b` (word boundaries,
+/// also `\B`), backreferences (`\1`, `\k<n>`), lazy quantifiers (`*?`, `+?`, `??`,
+/// `{n,m}?`), lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`), named groups and inline flags
+/// after the start. MOL reports such a pattern as `shacl: sh:pattern (syntax not read)`.
+/// Empty for a `q` (plain text) pattern.
+pub fn xpath_unread(pattern: &str, flags: Option<&str>) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = Vec::new();
+    if flags.is_some_and(|f| f.contains('q')) {
+        return found;
+    }
+    let mut add = |k: &'static str| {
+        if !found.contains(&k) {
+            found.push(k);
+        }
+    };
+    let c: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut class_start: Option<usize> = None;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' {
+            match c.get(i + 1).copied() {
+                Some('p' | 'P') => add("\\p{..}"),
+                Some('b' | 'B') if class_start.is_none() => add("\\b"),
+                Some('1'..='9') if class_start.is_none() => add("backreference"),
+                Some('k') if class_start.is_none() && c.get(i + 2) == Some(&'<') => {
+                    add("backreference")
+                }
+                _ => {}
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(start) = class_start {
+            // `[]a]` and `[^]a]`: a `]` first in the class is a literal.
+            let first = i == start + 1 || (i == start + 2 && c[start + 1] == '^');
+            if ch == ']' && !first {
+                class_start = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => class_start = Some(i),
+            '(' if c.get(i + 1) == Some(&'?') => {
+                let rest: String = c[i + 2..].iter().take(3).collect();
+                if rest.starts_with('=')
+                    || rest.starts_with('!')
+                    || rest.starts_with("<=")
+                    || rest.starts_with("<!")
+                {
+                    add("lookaround");
+                } else if rest.starts_with("P<") || rest.starts_with('<') || rest.starts_with('\'')
+                {
+                    add("named group");
+                } else if !rest.starts_with(':') {
+                    add("inline flags");
+                }
+                i += 2;
+                continue;
+            }
+            '*' | '+' | '?' | '}' if c.get(i + 1) == Some(&'?') => {
+                add("lazy quantifier");
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
 /// The name of an entity type's node shape: `PersonShape`, or `PersonNodeShape` when a
 /// type is already called `PersonShape`.
 pub fn shape_name(schema: &OntologySchema, entity_type: &str) -> String {
@@ -992,11 +1302,12 @@ pub fn shape_name(schema: &OntologySchema, entity_type: &str) -> String {
 }
 
 /// The rules of `schema` that SHACL carries, one block each, in a stable order: required
-/// and enum properties, `required` / `enum` / `range` / `pattern` constraints on entity
-/// properties, `relation_count` constraints without a `class`, and relation cardinality
-/// (at most one target per source is `sh:maxCount 1` on the source type). Constraints on
-/// relation properties and class-qualified counts have no block. The Turtle and JSON-LD
-/// writers emit exactly this list, so reading their shapes back gives it again.
+/// and enum properties, `required` / `enum` / `range` / `pattern` / `less_than`
+/// constraints on entity properties, `relation_count` constraints (with a `class`, a
+/// block of its own with `sh:qualifiedValueShape`), and relation cardinality (at most one
+/// target per source is `sh:maxCount 1` on the source type). Constraints on relation
+/// properties have no block. The Turtle and JSON-LD writers emit exactly this list, so
+/// reading their shapes back gives it again.
 pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
     let entity: HashSet<&str> = schema
         .entity_types
@@ -1011,13 +1322,29 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
         relation: bool,
         inverse: bool,
     ) -> &'a mut PropertyShape {
+        qualified_slot(out, ty, path, relation, inverse, None)
+    }
+    fn qualified_slot<'a>(
+        out: &'a mut Vec<PropertyShape>,
+        ty: &str,
+        path: &str,
+        relation: bool,
+        inverse: bool,
+        class: Option<&str>,
+    ) -> &'a mut PropertyShape {
         let at = out.iter().position(|s| {
-            s.entity_type == ty && s.path == path && s.relation == relation && s.inverse == inverse
+            s.entity_type == ty
+                && s.path == path
+                && s.relation == relation
+                && s.inverse == inverse
+                && s.qualified_class.as_deref() == class
         });
         match at {
             Some(i) => &mut out[i],
             None => {
-                out.push(PropertyShape::new(ty, path, relation, inverse));
+                let mut s = PropertyShape::new(ty, path, relation, inverse);
+                s.qualified_class = class.map(str::to_string);
+                out.push(s);
                 out.last_mut().unwrap()
             }
         }
@@ -1050,6 +1377,7 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
                     | ConstraintKind::Enum
                     | ConstraintKind::Range
                     | ConstraintKind::Pattern
+                    | ConstraintKind::LessThan
             ) {
                 skipped += 1;
             }
@@ -1107,14 +1435,17 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
                 }
             }
             (ConstraintKind::Pattern, Some(p)) => {
-                let mut params =
-                    json!({ "pattern": c.params.get("pattern").cloned().unwrap_or(Value::Null) });
-                if let Some(f) = c
+                let Some(re) = c.params.get("pattern").and_then(Value::as_str) else {
+                    continue;
+                };
+                let flags = c
                     .params
                     .get("flags")
                     .and_then(Value::as_str)
-                    .filter(|f| !f.is_empty())
-                {
+                    .filter(|f| !f.is_empty());
+                let (re, flags) = xpath_flags(re, flags);
+                let mut params = json!({ "pattern": re });
+                if let Some(f) = flags {
                     params["flags"] = json!(f);
                 }
                 let s = slot(&mut out, ty, p, false, false);
@@ -1124,16 +1455,26 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
                     Some(_) => extra(&mut out, ty, p).pattern = Some(params),
                 }
             }
+            (ConstraintKind::LessThan, Some(p)) => {
+                let Some(other) = c.less_than_other() else {
+                    continue;
+                };
+                let params = json!({ "other": other, "or_equals": c.less_than_or_equals() });
+                let s = slot(&mut out, ty, p, false, false);
+                match &s.less_than {
+                    None => s.less_than = Some(params),
+                    Some(x) if *x == params => {}
+                    Some(_) => extra(&mut out, ty, p).less_than = Some(params),
+                }
+            }
             (ConstraintKind::RelationCount, _) => {
                 let Some(rel) = c.params.get("relation").and_then(Value::as_str) else {
                     continue;
                 };
-                if c.params.get("class").is_some_and(|v| !v.is_null()) {
-                    skipped += 1;
-                    continue;
-                }
+                // `class`: a qualified count (`sh:qualifiedValueShape [ sh:class C ]`).
+                let class = c.params.get("class").and_then(Value::as_str);
                 let inverse = c.params.get("direction").and_then(Value::as_str) == Some("in");
-                let s = slot(&mut out, ty, rel, true, inverse);
+                let s = qualified_slot(&mut out, ty, rel, true, inverse, class);
                 if let Some(m) = c
                     .params
                     .get("min")
@@ -1168,6 +1509,7 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
             || s.values.is_some()
             || s.range.is_some()
             || s.pattern.is_some()
+            || s.less_than.is_some()
     });
     out.sort_by(|a, b| {
         let key = |s: &PropertyShape| {
@@ -1184,8 +1526,61 @@ pub fn property_shapes(schema: &OntologySchema) -> Vec<PropertyShape> {
     if skipped > 0 {
         debug!(
             skipped,
-            "SHACL: rules on relation properties or class-qualified counts have no property shape"
+            "SHACL: rules on relation properties have no property shape"
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xpath_unread_names_syntax_mol_does_not_read() {
+        let cases: [(&str, &[&str]); 14] = [
+            ("^[A-Z]{3}-\\d+$", &[]),
+            ("^(ab|cd)?x*.+\\s\\W[^a-c]{2,4}$", &[]),
+            ("^\\p{Lu}\\P{N}", &["\\p{..}"]),
+            ("\\bword\\B", &["\\b"]),
+            ("(a)\\1", &["backreference"]),
+            ("(?<y>a)\\k<y>", &["named group", "backreference"]),
+            ("(?P<year>\\d{4})", &["named group"]),
+            ("a*?b+?c??d{1,2}?", &["lazy quantifier"]),
+            ("foo(?=bar)", &["lookaround"]),
+            ("(?!x)(?<=y)(?<!z)", &["lookaround"]),
+            ("ab(?i)cd", &["inline flags"]),
+            // Inside a class, `\b` and `?` are not boundaries or quantifiers.
+            ("[\\b?*]+", &[]),
+            ("[]?]x", &[]),
+            ("(?:ab)+", &[]),
+        ];
+        for (pattern, want) in cases {
+            assert_eq!(xpath_unread(pattern, None), want, "{pattern}");
+        }
+        // A `q` pattern is plain text.
+        assert!(xpath_unread("\\p{Lu}(?=x)", Some("q")).is_empty());
+    }
+
+    #[test]
+    fn xpath_flags_move_leading_inline_flags() {
+        let f = |p: &str, fl: Option<&str>| xpath_flags(p, fl);
+        assert_eq!(f("(?i)^abc$", None), ("^abc$".into(), Some("i".into())));
+        assert_eq!(f("(?is)a.b", None), ("a.b".into(), Some("is".into())));
+        assert_eq!(
+            f("(?i)(?m)^a", Some("x")),
+            ("^a".into(), Some("xim".into()))
+        );
+        assert_eq!(f("(?i)a", Some("i")), ("a".into(), Some("i".into())));
+        // Not a leading flag group: left alone.
+        assert_eq!(f("a(?i)b", None), ("a(?i)b".into(), None));
+        assert_eq!(f("(?:ab)", None), ("(?:ab)".into(), None));
+        assert_eq!(f("(?-i)a", None), ("(?-i)a".into(), None));
+        assert_eq!(f("(?U)a+", None), ("(?U)a+".into(), None));
+        // `q`: the pattern is plain text, so `(?i)` is text too.
+        assert_eq!(f("(?i)a", Some("q")), ("(?i)a".into(), Some("q".into())));
+        // After moving, nothing is left for the XPath check to warn about.
+        let (p, fl) = f("(?is)^[a-z]+$", None);
+        assert!(xpath_unread(&p, fl.as_deref()).is_empty());
+    }
 }
