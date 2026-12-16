@@ -48,16 +48,59 @@ fn name_key(e: &Entity) -> &'static str {
     "name"
 }
 
+/// Adds the name of each retired item whose successor has another name to the index as
+/// a form of the successor's current known entity (same type, and the successor's name or
+/// keys). A name a current entity of that type already uses keeps pointing there. Returns
+/// how many names were added.
+fn alias_retired_names(known: &[KnownEntity], index: &mut HashMap<String, Vec<usize>>) -> usize {
+    let mut added = 0usize;
+    for k in known.iter().filter(|k| !k.is_current()) {
+        let Some(next) = &k.superseded_by else {
+            continue;
+        };
+        let old = normalize_name(&k.name);
+        let new = normalize_name(&next.name);
+        if old.is_empty() || old == new {
+            continue;
+        }
+        let Some(c) = known.iter().position(|cur| {
+            cur.is_current()
+                && cur.entity_type == k.entity_type
+                && (normalize_name(&cur.name) == new
+                    || (!next.keys.is_empty() && cur.keys == next.keys))
+        }) else {
+            debug!(name = %k.name, successor = %next.name, "retired known entity: successor not listed");
+            continue;
+        };
+        let slot = index.entry(old).or_default();
+        if slot
+            .iter()
+            .any(|&i| known[i].entity_type == known[c].entity_type)
+        {
+            continue;
+        }
+        slot.push(c);
+        added += 1;
+        debug!(name = %k.name, successor = %known[c].name, "retired known entity mapped to its successor");
+    }
+    added
+}
+
 /// Rewrites entities that match a known one: the known name, its key values and the
 /// id they derive ([`stable_entity_id`]); the surface form stays as an alias. Entities
 /// that end up with one id are merged and relation ends follow. Returns how many
 /// extracted entities matched.
+///
+/// Retired items (auto-ontology-mcp's `retired_entities`, with a `status`) are never
+/// matched themselves: a retired name that differs from its successor's becomes an alias
+/// of the successor's known entity, and the rest are only counted. A warning in
+/// `meta.warnings` gives both counts.
 pub fn apply_known_entities(ir: &mut OntologyIR, known: &[KnownEntity]) -> usize {
-    if known.is_empty() || ir.entities.is_empty() {
+    if known.is_empty() {
         return 0;
     }
     let mut index: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, k) in known.iter().enumerate() {
+    for (i, k) in known.iter().enumerate().filter(|(_, k)| k.is_current()) {
         for form in std::iter::once(&k.name)
             .chain(k.aliases.iter())
             .chain(k.canonical_key.iter())
@@ -70,6 +113,24 @@ pub fn apply_known_entities(ir: &mut OntologyIR, known: &[KnownEntity]) -> usize
                 }
             }
         }
+    }
+    let retired = known.len() - known.iter().filter(|k| k.is_current()).count();
+    if retired > 0 {
+        let aliased = alias_retired_names(known, &mut index);
+        let msg = format!(
+            "known entities: {retired} retired (superseded or retracted) entit{} kept apart from the current ones; {aliased} old name(s) map to their successor as aliases",
+            if retired == 1 { "y" } else { "ies" }
+        );
+        info!(
+            retired,
+            aliased, "known entities: retired entities kept apart"
+        );
+        if !ir.meta.warnings.contains(&msg) {
+            ir.meta.warnings.push(msg);
+        }
+    }
+    if ir.entities.is_empty() {
+        return 0;
     }
 
     let mut remap: HashMap<String, String> = HashMap::new();

@@ -337,26 +337,8 @@ fn read_aom(ir: &OntologyIR, v: &Value, f: &mut Facts) {
             continue;
         };
         let rows = batch.get("records").and_then(Value::as_array);
-        // Superseded and retracted versions come first in a batch (and some are left out).
-        let keys: Vec<String> = batch
-            .get("entity")
-            .and_then(|t| {
-                v.get("entities")?
-                    .as_array()?
-                    .iter()
-                    .find(|d| d.get("name") == Some(t))
-            })
-            .and_then(|d| d.get("keys")?.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|k| k.as_str().map(str::to_string))
-            .collect();
-        let update = batch
-            .get("on_conflict")
-            .and_then(Value::as_str)
-            .unwrap_or("update")
-            == "update";
-        let order = super::auto_ontology_mcp::record_order(ir, idx, &keys, update);
+        // Current records come first in a batch, superseded and retracted versions after.
+        let order = super::auto_ontology_mcp::record_order(ir, idx);
         for (row, &i) in rows.into_iter().flatten().zip(&order) {
             let Some(row) = row.as_object() else { continue };
             let seen = &mut f.ents[i];

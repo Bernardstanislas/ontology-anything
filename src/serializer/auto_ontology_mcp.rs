@@ -6,9 +6,18 @@
 //! shape changes.
 //!
 //! Since 1.4 a superseded or retracted fact carries its status: records `_status` and
-//! `_retracted_reason`, `save_concept` relations `status` and `retracted_reason`. The
-//! store matches records by key whatever their status, so an old version is sent before
-//! the current record of its key, which then updates the row (see `fold_versions`).
+//! `_retracted_reason`, `save_concept` relations `status` and `retracted_reason`.
+//!
+//! Since 1.5 (auto-ontology-mcp AOM-231) every superseded or retracted version is a row of
+//! its own with its own `_valid_from` / `_valid_until`, sent after the current records of
+//! its batch, and names the current record of its key as a portable
+//! `_superseded_by: {"keys": {...}}` (see `version_rows`). The store matches a record's
+//! keys to the current row and puts a record that states a retired `_status` only on a
+//! retired row with the same values, or on a new one, never on the current row. So every
+//! `on_conflict` mode sends the versions: `skip` leaves a version the store already holds
+//! as it is and `error` refuses it like any other existing record. An older value sent as
+//! a current record comes back from `trilogy ingest` in `stale_facts` instead of
+//! overwriting the newer one.
 
 use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde_json::{json, Map, Value};
@@ -22,7 +31,7 @@ use crate::pipeline::resolver::to_snake_case;
 /// The consumer this output is written for, stated in `meta.contract`.
 pub const CONTRACT: &str = "auto-ontology-mcp";
 /// Version of the tool-argument contract, stated in `meta.contract_version`.
-pub const CONTRACT_VERSION: &str = "1.4";
+pub const CONTRACT_VERSION: &str = "1.5";
 
 /// One line a downstream store can keep with a record: where the fact comes from and
 /// what accepted it.
@@ -746,178 +755,66 @@ fn record_key(row: &Map<String, Value>, keys: &[String]) -> Option<Vec<String>> 
         .collect()
 }
 
-/// The non-key, non-metadata values of a row, as `amount=1000; paid_on=2026-11-02`.
-fn row_values(row: &Map<String, Value>, keys: &[String]) -> String {
-    row.iter()
-        .filter(|(k, _)| !k.starts_with('_') && !keys.contains(k))
-        .map(|(k, v)| match v {
-            Value::String(s) => format!("{k}={s}"),
-            other => format!("{k}={other}"),
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 /// One record and the status of the fact it was written from.
 type VersionedRow = (Map<String, Value>, Option<FactStatus>);
 
-/// Where one record goes in its `add_records` batch ([`version_order`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    /// A current record, or a retired one with a key of its own.
-    Own,
-    /// A retired version sent before the current record of its key.
-    Folded,
-    /// A retired version left out (named in the current record's `_note`).
-    Omitted,
-}
-
-/// The order of one type's records, as indices into `statuses` / `keys` with their
-/// [`Slot`]: retired versions first, then current records, in source order.
-/// auto-ontology-mcp's `add_records` matches a row by its keys whatever its `_status`, so
-/// a superseded or retracted version that shares its key with a current record cannot be
-/// a second row: it is sent first and the current record updates that row, which moves the
-/// old values into the store's `_value_history`. With `on_conflict` other than `update`
-/// the current record would be skipped or refused, so such a version is left out.
-fn version_order(
-    statuses: &[Option<FactStatus>],
-    keys: &[Option<Vec<String>>],
-    update: bool,
-) -> Vec<(usize, Slot)> {
-    let current: BTreeSet<&Vec<String>> = statuses
-        .iter()
-        .zip(keys)
-        .filter(|(st, _)| st.is_none())
-        .filter_map(|(_, k)| k.as_ref())
-        .collect();
-    let mut out: Vec<(usize, Slot)> = Vec::with_capacity(statuses.len());
-    for (i, st) in statuses.iter().enumerate() {
-        if st.is_some() {
-            let shared = keys[i].as_ref().is_some_and(|k| current.contains(k));
-            out.push((
-                i,
-                match (shared, update) {
-                    (false, _) => Slot::Own,
-                    (true, true) => Slot::Folded,
-                    (true, false) => Slot::Omitted,
-                },
-            ));
-        }
-    }
-    out.extend(
-        statuses
-            .iter()
-            .enumerate()
-            .filter(|(_, st)| st.is_none())
-            .map(|(i, _)| (i, Slot::Own)),
-    );
+/// The order of one type's records, as indices into `statuses`: current records first,
+/// then superseded and retracted versions, each in source order. auto-ontology-mcp's
+/// `trilogy ingest` chunks records the same way (`_record_chunks`), so a retired row's
+/// `_superseded_by` finds its successor already stored.
+fn version_order(statuses: &[Option<FactStatus>]) -> Vec<usize> {
+    let (mut out, mut retired): (Vec<usize>, Vec<usize>) =
+        (0..statuses.len()).partition(|&i| statuses[i].is_none());
+    out.append(&mut retired);
     out
 }
 
 /// The IR entity indices of `of_type` in the order their records appear in the
-/// `add_records` batch (left-out versions are not in it), for the loss report.
-pub(crate) fn record_order(
-    ir: &OntologyIR,
-    of_type: &[usize],
-    keys: &[String],
-    update: bool,
-) -> Vec<usize> {
+/// `add_records` batch, for the loss report.
+pub(crate) fn record_order(ir: &OntologyIR, of_type: &[usize]) -> Vec<usize> {
     let statuses: Vec<Option<FactStatus>> =
         of_type.iter().map(|&i| ir.entities[i].status).collect();
-    if statuses.iter().all(Option::is_none) {
-        return of_type.to_vec();
-    }
-    let rec_keys: Vec<Option<Vec<String>>> = of_type
-        .iter()
-        .map(|&i| {
-            let row: Map<String, Value> = ir.entities[i]
-                .properties
-                .iter()
-                .map(|(k, v)| (column_name(k), canonical_key_value(v)))
-                .collect();
-            record_key(&row, keys)
-        })
-        .collect();
-    version_order(&statuses, &rec_keys, update)
+    version_order(&statuses)
         .into_iter()
-        .filter(|(_, slot)| *slot != Slot::Omitted)
-        .map(|(i, _)| of_type[i])
+        .map(|i| of_type[i])
         .collect()
 }
 
-/// One type's `add_records` rows in [`version_order`]. A current record whose key a
-/// folded version shares says `_status: "unverified"` (the row held the old status), sets
-/// to `null` the columns only the old version had, drops nothing of its own validity, and
-/// names the old values in `_note`; the folded version leaves its `_valid_from` /
-/// `_valid_until` to the current record.
-fn fold_versions(
-    entity: &str,
-    rows: Vec<VersionedRow>,
-    keys: &[String],
-    on_conflict: crate::schema::AomOnConflict,
-    folded: &mut usize,
-    omitted: &mut Vec<String>,
-) -> Vec<Value> {
-    if rows.iter().all(|(_, st)| st.is_none()) {
-        return rows.into_iter().map(|(r, _)| Value::Object(r)).collect();
-    }
-    let update = on_conflict == crate::schema::AomOnConflict::Update;
+/// One type's `add_records` rows in [`version_order`]. Every superseded or retracted
+/// version is a row of its own with its `_status`, `_retracted_reason`, `_valid_from` and
+/// `_valid_until`; when a current record shares its key, the version also names it as
+/// `_superseded_by: {"keys": {...}}`, which the store resolves after the whole batch is
+/// written. Returns the rows and how many versions name a successor.
+fn version_rows(rows: Vec<VersionedRow>, keys: &[String]) -> (Vec<Value>, usize) {
     let statuses: Vec<Option<FactStatus>> = rows.iter().map(|(_, st)| *st).collect();
-    let rec_keys: Vec<Option<Vec<String>>> =
-        rows.iter().map(|(r, _)| record_key(r, keys)).collect();
-    let order = version_order(&statuses, &rec_keys, update);
     let mut rows: Vec<Option<Map<String, Value>>> =
         rows.into_iter().map(|(r, _)| Some(r)).collect();
-    // key -> (columns the old versions set, "earlier value" notes)
-    let mut history: BTreeMap<Vec<String>, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    // key as the store matches it -> the current record's own key values
+    let mut successors: HashMap<Vec<String>, Map<String, Value>> = HashMap::new();
+    let mut linked = 0usize;
     let mut out: Vec<Value> = Vec::with_capacity(rows.len());
-    for (i, slot) in order {
+    for i in version_order(&statuses) {
         let mut row = rows[i].take().unwrap_or_default();
-        if let (Some(st), Some(key), Slot::Folded | Slot::Omitted) =
-            (statuses[i], &rec_keys[i], slot)
-        {
-            let mut note = format!(
-                "earlier value ({}): {}",
-                st.as_str(),
-                row_values(&row, keys)
-            );
-            if let Some(r) = row
-                .remove("_retracted_reason")
-                .and_then(|r| r.as_str().map(str::to_string))
-            {
-                note.push_str(&format!(" (reason: {r})"));
+        let key = record_key(&row, keys);
+        match (statuses[i], key) {
+            (None, Some(key)) => {
+                successors.entry(key).or_insert_with(|| {
+                    keys.iter()
+                        .filter_map(|k| row.get(k).map(|v| (k.clone(), v.clone())))
+                        .collect()
+                });
             }
-            let h = history.entry(key.clone()).or_default();
-            h.1.push(note.clone());
-            if slot == Slot::Omitted {
-                omitted.push(format!("{entity} {note}"));
-                continue;
-            }
-            // The current record writes the row's validity itself.
-            row.remove("_valid_from");
-            row.remove("_valid_until");
-            h.0.extend(row.keys().filter(|k| !k.starts_with('_')).cloned());
-            *folded += 1;
-        } else if statuses[i].is_none() {
-            if let Some((cols, notes)) = rec_keys[i].as_ref().and_then(|k| history.get(k)) {
-                if update {
-                    row.insert("_status".into(), json!("unverified"));
-                    for c in cols {
-                        row.entry(c.clone()).or_insert(Value::Null);
-                    }
+            (Some(_), Some(key)) => {
+                if let Some(cur) = successors.get(&key) {
+                    row.insert("_superseded_by".into(), json!({ "keys": cur }));
+                    linked += 1;
                 }
-                let mut note = row
-                    .get("_note")
-                    .and_then(Value::as_str)
-                    .map(|n| format!("{n}; "))
-                    .unwrap_or_default();
-                note.push_str(&notes.join("; "));
-                row.insert("_note".into(), json!(note));
             }
+            _ => {}
         }
         out.push(Value::Object(row));
     }
-    out
+    (out, linked)
 }
 
 pub fn serialize(ir: &OntologyIR) -> Value {
@@ -1225,8 +1122,7 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
             .push((row, ent.status));
     }
 
-    let mut folded = 0usize;
-    let mut omitted_versions: Vec<String> = Vec::new();
+    let (mut retired_rows, mut linked_rows) = (0usize, 0usize);
     let records: Vec<Value> = rows_by_entity
         .into_iter()
         .map(|(entity_name, rows)| {
@@ -1234,14 +1130,9 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 .get(entity_name.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let rows = fold_versions(
-                &entity_name,
-                rows,
-                keys,
-                opts.on_conflict,
-                &mut folded,
-                &mut omitted_versions,
-            );
+            retired_rows += rows.iter().filter(|(_, st)| st.is_some()).count();
+            let (rows, linked) = version_rows(rows, keys);
+            linked_rows += linked;
             json!({
                 "entity": entity_name,
                 "on_conflict": opts.on_conflict.as_str(),
@@ -1516,14 +1407,6 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
                 omitted_temporal.join("; ")
             ));
         }
-        if !omitted_versions.is_empty() {
-            extra_warnings.push(format!(
-                "auto_ontology_mcp: on_conflict={} keeps no second row of one key, so {} superseded or retracted version(s) travel in the current record's _note: {}",
-                opts.on_conflict.as_str(),
-                omitted_versions.len(),
-                omitted_versions.join("; ")
-            ));
-        }
         if omitted_glossary > 0 {
             extra_warnings.push(format!(
                 "auto_ontology_mcp: omitted {omitted_glossary} blank glossary entry(ies)"
@@ -1542,7 +1425,8 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         concepts = concepts.len(),
         passages = passages.len(),
         held = held.len(),
-        folded_versions = folded,
+        retired_rows,
+        linked_rows,
         contract_version = CONTRACT_VERSION,
         "auto_ontology_mcp serialized"
     );
@@ -1613,7 +1497,6 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::AomOnConflict;
 
     fn row(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
@@ -1621,12 +1504,14 @@ mod tests {
 
     fn versions() -> Vec<VersionedRow> {
         vec![
-            (row(json!({"name": "Rent", "amount": 1200})), None),
             (
-                row(json!({"name": "rent ", "amount": 1000, "memo": "typo",
-                    "_valid_from": "2026-11-01"})),
+                row(
+                    json!({"name": "rent ", "amount": 1000, "_status": "superseded",
+                    "_valid_from": "2026-11-01", "_valid_until": "2026-11-15"}),
+                ),
                 Some(FactStatus::Superseded),
             ),
+            (row(json!({"name": "Rent", "amount": 1200})), None),
             (
                 row(json!({"name": "Taxi", "amount": 50, "_status": "retracted"})),
                 Some(FactStatus::Retracted),
@@ -1635,51 +1520,31 @@ mod tests {
     }
 
     #[test]
-    fn an_old_version_goes_before_the_current_record_of_its_key() {
-        let (mut folded, mut omitted) = (0, Vec::new());
+    fn current_records_go_first_and_old_versions_name_their_successor() {
         let keys = vec!["name".to_string()];
-        let out = fold_versions(
-            "Expense",
-            versions(),
-            &keys,
-            AomOnConflict::Update,
-            &mut folded,
-            &mut omitted,
-        );
+        let (out, linked) = version_rows(versions(), &keys);
         let names: Vec<&str> = out.iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["rent ", "Taxi", "Rent"]);
-        assert_eq!((folded, omitted.len()), (1, 0));
-        // The old version leaves its validity to the current record.
-        assert!(out[0].get("_valid_from").is_none());
-        let current = &out[2];
-        assert_eq!(current["_status"], "unverified");
+        assert_eq!(names, ["Rent", "rent ", "Taxi"]);
+        assert_eq!(linked, 1);
+        let current = &out[0];
+        assert!(current.get("_status").is_none() && current.get("_note").is_none());
+        let old = &out[1];
+        assert_eq!(old["_superseded_by"], json!({"keys": {"name": "Rent"}}));
+        assert_eq!(old["amount"], 1000);
         assert_eq!(
-            current["memo"],
-            Value::Null,
-            "a column only the old version had is cleared"
+            (old["_valid_from"].as_str(), old["_valid_until"].as_str()),
+            (Some("2026-11-01"), Some("2026-11-15")),
+            "a version keeps its own validity"
         );
-        assert!(current["_note"].as_str().unwrap().contains("amount=1000"));
-        // A withdrawn fact without a current version is its own row.
-        assert_eq!(out[1]["_status"], "retracted");
+        // A withdrawn fact without a current version names no successor.
+        assert_eq!(out[2]["_status"], "retracted");
+        assert!(out[2].get("_superseded_by").is_none());
     }
 
     #[test]
-    fn without_update_the_old_version_is_named_not_sent() {
-        let (mut folded, mut omitted) = (0, Vec::new());
-        let keys = vec!["name".to_string()];
-        let out = fold_versions(
-            "Expense",
-            versions(),
-            &keys,
-            AomOnConflict::Skip,
-            &mut folded,
-            &mut omitted,
-        );
-        let names: Vec<&str> = out.iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["Taxi", "Rent"]);
-        assert_eq!((folded, omitted.len()), (0, 1));
-        assert!(out[1].get("_status").is_none());
-        assert!(out[1].get("memo").is_none());
-        assert!(out[1]["_note"].as_str().unwrap().contains("superseded"));
+    fn without_keys_no_successor_is_named() {
+        let (out, linked) = version_rows(versions(), &[]);
+        assert_eq!(linked, 0);
+        assert!(out.iter().all(|r| r.get("_superseded_by").is_none()));
     }
 }
