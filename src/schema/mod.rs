@@ -475,6 +475,12 @@ pub struct ExtractionOptions {
     /// counts go to `meta.warnings`. Off by default; other formats keep their history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub current_only: bool,
+    /// Leave every position out of what pictures, audio and video say about themselves:
+    /// no GPS coordinates, no `Place`, no `CAPTURED_AT`, no `©xyz`, in any output format.
+    /// A photo's GPS tag can give away a home address. Off by default; when a result does
+    /// carry positions, `meta.warnings` says how many files did (never the values).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_location: bool,
 }
 
 impl Default for ExtractionOptions {
@@ -503,6 +509,7 @@ impl Default for ExtractionOptions {
             create_missing_refs: None,
             loss_report: false,
             current_only: false,
+            no_location: false,
         }
     }
 }

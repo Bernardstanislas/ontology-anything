@@ -186,6 +186,14 @@ pub struct PreprocessingConfig {
     pub audio_window_secs: u64,
     pub audio_overlap_secs: u64,
     pub video_keyframe_interval_secs: u64,
+    /// Read pictures, audio and video for their embedded metadata only, without decoding
+    /// pixels or sound (offline: no model could read them). Set per run, never from a file.
+    #[serde(skip)]
+    pub media_metadata_only: bool,
+    /// Leave GPS positions and place names out of media metadata (`no_location`). Set per
+    /// request, never from a file.
+    #[serde(skip)]
+    pub no_location: bool,
 }
 
 impl Default for PreprocessingConfig {
@@ -197,6 +205,8 @@ impl Default for PreprocessingConfig {
             audio_window_secs: 30,
             audio_overlap_secs: 3,
             video_keyframe_interval_secs: 5,
+            media_metadata_only: false,
+            no_location: false,
         }
     }
 }

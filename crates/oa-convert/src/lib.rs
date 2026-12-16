@@ -31,6 +31,7 @@ mod html;
 mod hwp;
 pub mod mail;
 mod mbox;
+pub mod media_meta;
 mod msg;
 mod notebook;
 mod odt;

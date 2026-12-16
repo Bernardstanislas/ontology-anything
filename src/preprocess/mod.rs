@@ -6,6 +6,8 @@ pub mod image;
 pub mod locator;
 #[cfg(feature = "documents")]
 pub mod mail;
+#[cfg(feature = "documents")]
+pub mod media;
 pub mod parquet;
 #[cfg(feature = "documents")]
 pub mod structured;
@@ -481,7 +483,53 @@ pub(crate) fn parts_at(
             r => r,
         };
     }
+    if modality != Modality::Text {
+        return media_parts(data, modality, detected_mime, file, cfg);
+    }
     plain_parts(data, claimed_content_type, modality, detected_mime, cfg)
+}
+
+/// A picture, recording or video: the media for a model to read, first so its reading
+/// leads, and a part with the facts its embedded metadata states (EXIF, ID3, Vorbis
+/// comments, MP4 and MOV tags), read without a model. With `media_metadata_only`
+/// (offline) the media is not decoded at all. A file whose media cannot be decoded
+/// keeps its metadata facts, with a warning.
+#[cfg(feature = "documents")]
+fn media_parts(
+    data: &[u8],
+    modality: Modality,
+    detected_mime: String,
+    file: Option<&str>,
+    cfg: &PreprocessingConfig,
+) -> Result<Vec<LocatedInput>> {
+    if cfg.media_metadata_only {
+        return Ok(vec![media::metadata_only(
+            data,
+            modality,
+            &detected_mime,
+            file,
+            cfg.no_location,
+        )]);
+    }
+    let facts = media::metadata_part(data, modality, &detected_mime, file, cfg.no_location);
+    match preprocess_media(data, modality, detected_mime, cfg) {
+        Ok(input) => {
+            let mut parts = vec![LocatedInput::new(input, None)];
+            parts.extend(facts);
+            Ok(parts)
+        }
+        Err(e) => match facts {
+            Some(mut facts) => {
+                tracing::warn!(file = file.unwrap_or(""), error = %e, "media not decoded; embedded metadata kept");
+                facts.warnings.push(format!(
+                    "{}: not decoded for a model ({e}); only its embedded metadata was read",
+                    file.unwrap_or("media")
+                ));
+                Ok(vec![facts])
+            }
+            None => Err(e),
+        },
+    }
 }
 
 #[cfg(not(feature = "documents"))]
