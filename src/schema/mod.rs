@@ -469,6 +469,12 @@ pub struct ExtractionOptions {
     /// neither the cached result nor its cache key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loss_report: bool,
+    /// `property_graph` only: leave out every entity and relation with a `status`
+    /// (`superseded` or `retracted`) and every relation with an end left out, so a
+    /// closed-world reader that ignores `status` sees only the facts that hold now. The
+    /// counts go to `meta.warnings`. Off by default; other formats keep their history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_only: bool,
 }
 
 impl Default for ExtractionOptions {
@@ -496,6 +502,7 @@ impl Default for ExtractionOptions {
             on_conflict: None,
             create_missing_refs: None,
             loss_report: false,
+            current_only: false,
         }
     }
 }
