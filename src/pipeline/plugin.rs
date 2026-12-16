@@ -522,6 +522,8 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             });
         }

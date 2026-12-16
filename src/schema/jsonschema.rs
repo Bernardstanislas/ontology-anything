@@ -162,6 +162,8 @@ impl Reader<'_> {
             disjoint_with: Vec::new(),
             implied_name: false,
             related_synonyms: Vec::new(),
+            broad_synonyms: Vec::new(),
+            narrow_synonyms: Vec::new(),
             label: None,
         };
         self.scan_unread(d, name);

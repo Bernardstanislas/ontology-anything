@@ -242,6 +242,8 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             },
             EntityTypeDef {
@@ -257,6 +259,8 @@ async fn v3_routes_novel_prose_to_llm_with_anchors_and_supports_all_output_forma
                 disjoint_with: Vec::new(),
                 implied_name: false,
                 related_synonyms: Vec::new(),
+                broad_synonyms: Vec::new(),
+                narrow_synonyms: Vec::new(),
                 label: None,
             },
         ],

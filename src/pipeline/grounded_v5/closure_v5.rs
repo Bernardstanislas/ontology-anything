@@ -369,6 +369,8 @@ mod tests {
                     disjoint_with: Vec::new(),
                     implied_name: false,
                     related_synonyms: Vec::new(),
+                    broad_synonyms: Vec::new(),
+                    narrow_synonyms: Vec::new(),
                     label: None,
                 },
                 EntityTypeDef {
@@ -384,6 +386,8 @@ mod tests {
                     disjoint_with: Vec::new(),
                     implied_name: false,
                     related_synonyms: Vec::new(),
+                    broad_synonyms: Vec::new(),
+                    narrow_synonyms: Vec::new(),
                     label: None,
                 },
             ],

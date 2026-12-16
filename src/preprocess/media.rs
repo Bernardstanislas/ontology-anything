@@ -333,6 +333,8 @@ fn entity(name: &str, description: &str, props: &[(&str, &str)], keys: &[&str]) 
         keys: keys.iter().map(|k| k.to_string()).collect(),
         synonyms: Vec::new(),
         related_synonyms: Vec::new(),
+        broad_synonyms: Vec::new(),
+        narrow_synonyms: Vec::new(),
         label: None,
         iri: None,
         iri_source: None,

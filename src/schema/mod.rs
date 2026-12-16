@@ -669,13 +669,24 @@ pub struct EntityTypeDef {
     #[serde(default)]
     pub keys: Vec<String>,
     /// Other names of the type: exact synonyms (`oboInOwl:hasExactSynonym`) in an OBO
-    /// ontology. Related, broad and narrow synonyms are in `related_synonyms`.
+    /// ontology. Related synonyms are in `related_synonyms`, broad and narrow ones in
+    /// `broad_synonyms` and `narrow_synonyms`.
     #[serde(default)]
     pub synonyms: Vec<String>,
-    /// Terms related to the type that are not its names (`oboInOwl:hasRelatedSynonym`,
-    /// broad and narrow synonyms). Never used to name or match the type.
+    /// Related terms that are not names of the type: `oboInOwl:hasRelatedSynonym` and
+    /// `skos:altLabel`, written back as `oboInOwl:hasRelatedSynonym`. Never used to name the
+    /// type here; Meta Ontology Lean (MOL-99) reads them as weaker synonym evidence (a
+    /// `same` candidate `from: "synonym"`, below a label match).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_synonyms: Vec<String>,
+    /// Broader terms (`oboInOwl:hasBroadSynonym`), written back as such. Not equivalent to
+    /// the type, so never a name or synonym evidence: Meta Ontology Lean does not read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broad_synonyms: Vec<String>,
+    /// Narrower terms (`oboInOwl:hasNarrowSynonym`), written back as such; like
+    /// `broad_synonyms`, never a name or synonym evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrow_synonyms: Vec<String>,
     /// The label text the type's name was made from when its IRI is a numbered id
     /// (`T cell` for `CL_0000084`, named `TCell`); written back as `skos:prefLabel`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,6 +730,10 @@ struct EntityTypeDefIn {
     #[serde(default)]
     related_synonyms: Vec<String>,
     #[serde(default)]
+    broad_synonyms: Vec<String>,
+    #[serde(default)]
+    narrow_synonyms: Vec<String>,
+    #[serde(default)]
     label: Option<String>,
     #[serde(default)]
     iri: Option<String>,
@@ -744,6 +759,8 @@ impl From<EntityTypeDefIn> for EntityTypeDef {
             keys: d.keys,
             synonyms: d.synonyms,
             related_synonyms: d.related_synonyms,
+            broad_synonyms: d.broad_synonyms,
+            narrow_synonyms: d.narrow_synonyms,
             label: d.label,
             iri: d.iri,
             iri_source: d.iri_source,
@@ -752,6 +769,21 @@ impl From<EntityTypeDefIn> for EntityTypeDef {
             disjoint_with: d.disjoint_with,
             implied_name: false,
         }
+    }
+}
+
+impl EntityTypeDef {
+    /// The oboInOwl synonym predicates (local names) the type is written with, each with
+    /// its texts: exact synonyms are names; related ones (with `skos:altLabel` read in) are
+    /// weaker synonym evidence for Meta Ontology Lean (MOL-99); broad and narrow ones are
+    /// kept apart and are neither.
+    pub fn synonym_predicates(&self) -> [(&'static str, &[String]); 4] {
+        [
+            ("hasExactSynonym", &self.synonyms),
+            ("hasRelatedSynonym", &self.related_synonyms),
+            ("hasBroadSynonym", &self.broad_synonyms),
+            ("hasNarrowSynonym", &self.narrow_synonyms),
+        ]
     }
 }
 
@@ -1844,6 +1876,8 @@ const ENTITY_KEYS: &[&str] = &[
     "keys",
     "synonyms",
     "related_synonyms",
+    "broad_synonyms",
+    "narrow_synonyms",
     "label",
     "iri",
     "iri_source",
