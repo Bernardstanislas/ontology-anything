@@ -466,3 +466,39 @@ fn held_relations_carry_both_ends_typed() {
     assert_eq!(prescribed["source_type"], "Patient");
     assert_eq!(prescribed["target_type"], "Medication");
 }
+
+/// Meta Ontology Lean (acb0c7d3) keeps `contracts/ontology-anything/different_from.example.json`,
+/// written by this engine at e645e097 from `people.csv` (`name\nAlex Chen\nChen\n`) and
+/// `people.ttl`, as the input its `different_from` -> `diffInd` reader is tested on.
+/// `different_from.json` is that file byte for byte; the same command has to write it again.
+#[test]
+fn different_from_contract_copy_matches_meta_ontology_lean() {
+    let dir = tempfile::tempdir().unwrap();
+    // Written here, not checked in: a CRLF checkout would change `source_blake3` and offsets.
+    let csv = dir.path().join("people.csv");
+    std::fs::write(&csv, "name\nAlex Chen\nChen\n").unwrap();
+    let ttl = format!("{}/{DIR}/people.ttl", env!("CARGO_MANIFEST_DIR"));
+    let mut out = extract(&[
+        csv.to_str().unwrap(),
+        "--schema",
+        &ttl,
+        "-f",
+        "property_graph",
+    ]);
+    let mut pinned = pinned("different_from.json");
+    // Values that change from run to run.
+    for doc in [&mut out, &mut pinned] {
+        doc["meta"]["elapsed_ms"] = Value::from(0);
+        doc["meta"]["cache_hit"] = Value::from(false);
+    }
+    assert_eq!(
+        out, pinned,
+        "property_graph output drifted from Meta Ontology Lean's different_from contract copy"
+    );
+    let c = &out["schema"]["constraints"][0];
+    assert_eq!(c["kind"], "different_from");
+    assert_eq!(
+        c["params"]["members"],
+        serde_json::json!(["Alex Chen", "Chen"])
+    );
+}
