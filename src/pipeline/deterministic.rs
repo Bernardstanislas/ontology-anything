@@ -155,6 +155,7 @@ fn violation_reason(code: &str) -> Option<HeldReason> {
         | "CONSTRAINT_ENUM"
         | "CONSTRAINT_RANGE"
         | "CONSTRAINT_PATTERN"
+        | "CONSTRAINT_LESS_THAN"
         | "CONSTRAINT_IRREFLEXIVE"
         | "CONSTRAINT_ASYMMETRIC"
         | "CONSTRAINT_PROPERTY_CHAIN" => Some(HeldReason::SchemaViolation),

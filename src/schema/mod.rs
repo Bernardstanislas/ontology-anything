@@ -1307,6 +1307,7 @@ impl OntologySchema {
                 | ConstraintKind::Enum
                 | ConstraintKind::Range
                 | ConstraintKind::Pattern
+                | ConstraintKind::LessThan
         );
         let together = kind == ConstraintKind::Unique && c.properties().len() >= 2;
         if needs_prop && c.property().is_none() && prop.is_none() && !together {
@@ -1421,6 +1422,29 @@ impl OntologySchema {
                     .collect();
                 if names.len() < 2 || distinct.len() < names.len() || distinct.contains("") {
                     return bad("params.members must list at least two different names".into());
+                }
+            }
+            ConstraintKind::LessThan => {
+                if let Some(obj) = c.params.as_object() {
+                    for k in obj.keys() {
+                        if !LESS_THAN_KEYS.contains(&k.as_str()) {
+                            let hint = closest(k, LESS_THAN_KEYS)
+                                .map(|c| format!(" (did you mean '{c}'?)"))
+                                .unwrap_or_else(|| {
+                                    format!(" (known: {})", LESS_THAN_KEYS.join(", "))
+                                });
+                            return bad(format!("params: unknown key '{k}'{hint}"));
+                        }
+                    }
+                }
+                let Some(other) = c.less_than_other() else {
+                    return bad("params.other must name the property to compare with".into());
+                };
+                if Some(other) == c.property() {
+                    return bad(format!("params.other '{other}' is the property itself"));
+                }
+                if c.params.get("or_equals").is_some_and(|v| !v.is_boolean()) {
+                    return bad("params.or_equals must be true or false".into());
                 }
             }
             ConstraintKind::Unique | ConstraintKind::Required => {}
@@ -1650,10 +1674,15 @@ pub enum ConstraintKind {
     /// Relation `target` never links `x` to `y` and `y` to `x` at the same time, nor an
     /// entity to itself (`owl:AsymmetricProperty`).
     Asymmetric,
+    /// `Type.prop` is less than `Type.<params.other>` on the same item (`sh:lessThan`), or
+    /// less than or equal to it when `params.or_equals` is true (`sh:lessThanOrEquals`).
+    /// Numbers and ISO dates / date-times compare as values, other values as text, and two
+    /// values that cannot be compared break the rule, as in SPARQL and Meta Ontology Lean.
+    LessThan,
 }
 
 impl ConstraintKind {
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "unique",
         "required",
         "enum",
@@ -1665,6 +1694,7 @@ impl ConstraintKind {
         "different_from",
         "property_chain",
         "asymmetric",
+        "less_than",
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -1680,6 +1710,7 @@ impl ConstraintKind {
             "different_from" | "all_different" => Self::DifferentFrom,
             "property_chain" | "chain" => Self::PropertyChain,
             "asymmetric" => Self::Asymmetric,
+            "less_than" | "less_than_or_equals" | "lessthan" => Self::LessThan,
             _ => return None,
         })
     }
@@ -1718,6 +1749,23 @@ impl SchemaConstraint {
             .get("property")
             .and_then(Value::as_str)
             .or_else(|| self.split_target().1)
+    }
+
+    /// The property a `less_than` constraint compares with (`params.other`).
+    pub fn less_than_other(&self) -> Option<&str> {
+        self.params
+            .get("other")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+    }
+
+    /// True for a `less_than` constraint that lets the two values be equal
+    /// (`sh:lessThanOrEquals`): `params.or_equals`, or the kind spelled
+    /// `less_than_or_equals`.
+    pub fn less_than_or_equals(&self) -> bool {
+        self.params.get("or_equals").and_then(Value::as_bool) == Some(true)
+            || self.kind.trim().to_lowercase().replace('-', "_") == "less_than_or_equals"
     }
 
     /// The properties a `unique` over several columns keeps unique together
@@ -1940,6 +1988,9 @@ fn normalize_model_properties(props: Value) -> Value {
         _ => Value::Object(Default::default()),
     }
 }
+
+/// Keys a `less_than` constraint's params take.
+const LESS_THAN_KEYS: &[&str] = &["other", "or_equals", "property"];
 
 /// Keys of a `range` constraint that bound a value; one of them must be present.
 pub const RANGE_BOUNDS: [&str; 4] = ["min", "max", "min_length", "max_length"];
@@ -2314,6 +2365,11 @@ mod tests {
         );
         assert!(ConstraintKind::NAMES.contains(&"property_chain"));
         assert!(ConstraintKind::NAMES.contains(&"asymmetric"));
+        assert!(ConstraintKind::NAMES.contains(&"less_than"));
+        assert_eq!(
+            ConstraintKind::parse("less-than-or-equals"),
+            Some(ConstraintKind::LessThan)
+        );
 
         for (c, why) in [
             (

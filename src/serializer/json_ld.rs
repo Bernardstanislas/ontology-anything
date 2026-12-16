@@ -584,6 +584,20 @@ fn shapes(
                     .get(&s.path)
                     .map(|d| xsd_range(&d.prop_type))
                     .unwrap_or("xsd:string");
+                if let Some(q) = &s.qualified_class {
+                    // A class-qualified `relation_count`: only edges that end at a `q` count.
+                    b.insert(
+                        "sh:qualifiedValueShape".into(),
+                        json!({"sh:class": {"@id": class_iri(q)}}),
+                    );
+                    if let Some(n) = s.min_count {
+                        b.insert("sh:qualifiedMinCount".into(), json!(n));
+                    }
+                    if let Some(n) = s.max_count {
+                        b.insert("sh:qualifiedMaxCount".into(), json!(n));
+                    }
+                    return Value::Object(b);
+                }
                 if s.relation {
                     let far = ir
                         .schema
@@ -619,10 +633,30 @@ fn shapes(
                 if let Some(p) = &s.pattern {
                     if let Some(re) = p.get("pattern") {
                         b.insert("sh:pattern".into(), re.clone());
+                        let flags = p.get("flags").and_then(Value::as_str);
+                        let unread = re
+                            .as_str()
+                            .map(|r| crate::schema::shacl::xpath_unread(r, flags))
+                            .unwrap_or_default();
+                        if !unread.is_empty() {
+                            tracing::warn!(
+                                format = "json_ld",
+                                target = %format!("{}.{}", s.entity_type, s.path),
+                                pattern = %re,
+                                syntax = %unread.join(", "),
+                                "SHACL: sh:pattern uses syntax outside XPath regex; Meta Ontology Lean will not read it"
+                            );
+                        }
                     }
                     if let Some(f) = p.get("flags") {
                         b.insert("sh:flags".into(), f.clone());
                     }
+                }
+                if let Some((facet, other)) = s.less_than_facet() {
+                    b.insert(
+                        format!("sh:{facet}"),
+                        json!({"@id": format!("{}{}", ns.vocab, other)}),
+                    );
                 }
                 Value::Object(b)
             })

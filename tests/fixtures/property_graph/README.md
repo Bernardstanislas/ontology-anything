@@ -88,7 +88,8 @@ mode withholds the schema, so `TAKES` comes out in the document's direction.
 
 `closed_world/` holds Meta Ontology Lean's closed-world fixtures at `222794eceea112f98627254abd3db0e642a3e94c`
 (MOL-93, read SHACL shapes and check constraints in closed world; unchanged at `918be7a`,
-MOL-96), copied byte for byte:
+MOL-96, and unchanged at `f97976a` (MOL-95), where MOL's SHACL reader took on all of SHACL Core),
+copied byte for byte:
 `shapes.ttl`, `data.ttl` and `property_graph.json` from `Tests/data/closed-world-ok/ontologies/`
 (`shop/shapes.ttl`, `shop/data.ttl`, `staff/property_graph.json`), and `violating/data.ttl` and
 `violating/property_graph.json` from `Tests/data/closed-world/ontologies/`, where Bob has no

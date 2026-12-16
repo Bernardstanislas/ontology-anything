@@ -345,3 +345,402 @@ fn the_same_shapes_in_json_ld_give_the_same_schema() {
     assert_eq!(constraints(&jsonld), constraints(&ttl));
     assert_eq!(jsonld_w, ttl_w);
 }
+
+/// A schema built from JSON, checked.
+fn schema_of(v: Value) -> OntologySchema {
+    let s: OntologySchema = serde_json::from_value(v).unwrap();
+    s.validate().unwrap_or_else(|e| panic!("{e}"));
+    s
+}
+
+/// The constraints of `kind`, sorted.
+fn constraints_of(s: &OntologySchema, kind: &str) -> Vec<Value> {
+    constraints(s)
+        .into_iter()
+        .filter(|c| c[0] == kind)
+        .collect()
+}
+
+/// The Turtle and JSON-LD outputs of `schema`, read back: `(format, schema, warnings)`.
+fn written_and_read_back(
+    schema: OntologySchema,
+) -> Vec<(&'static str, OntologySchema, Vec<String>)> {
+    let ir = ir_with(schema);
+    let ttl = ontology_engine::serializer::turtle::serialize(&ir, "urn:ontology-anything:");
+    let doc = ontology_engine::serializer::json_ld::serialize(&ir).to_string();
+    [("turtle", ttl, "ttl"), ("json-ld", doc, "jsonld")]
+        .into_iter()
+        .map(|(name, text, ext)| {
+            let (back, ws, _) = schema_from_text(&text, ext).unwrap_or_else(|e| panic!("{e}"));
+            back.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            (name, back, ws)
+        })
+        .collect()
+}
+
+/// Person, Manager and Team with HR relations: every `relation_count` below is valid.
+fn org_schema(constraints: Value) -> OntologySchema {
+    schema_of(json!({
+        "entity_types": [
+            {"name": "Person", "properties": {"name": {"type": "string", "required": true}}},
+            {"name": "Manager", "subclass_of": "Person"},
+            {"name": "Team", "properties": {"title": {"type": "string"}}}
+        ],
+        "relation_types": [
+            {"name": "REPORTS_TO", "source": "Person", "target": "Person"},
+            {"name": "MEMBER_OF", "source": "Person", "target": "Team"}
+        ],
+        "constraints": constraints
+    }))
+}
+
+#[test]
+fn qualified_relation_count_round_trips() {
+    let schema = org_schema(json!([
+        {"kind": "relation_count", "target": "Person",
+         "params": {"relation": "REPORTS_TO", "class": "Manager", "min": 1, "max": 1}},
+        {"kind": "relation_count", "target": "Manager",
+         "params": {"relation": "REPORTS_TO", "class": "Person", "min": 2, "direction": "in"}},
+        {"kind": "relation_count", "target": "Team",
+         "params": {"relation": "MEMBER_OF", "max": 9, "direction": "in"}}
+    ]));
+    let want = constraints_of(&schema, "relation_count");
+    let shapes = property_shapes(&schema);
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|s| s.qualified_class.is_some())
+            .count(),
+        2,
+        "{shapes:#?}"
+    );
+
+    let ir = ir_with(schema.clone());
+    let ttl = ontology_engine::serializer::turtle::serialize(&ir, "urn:ontology-anything:");
+    for line in [
+        "[ sh:path oa:reports_to ; sh:qualifiedValueShape [ sh:class oa:Manager ] ; sh:qualifiedMinCount 1 ; sh:qualifiedMaxCount 1 ]",
+        "[ sh:path [ sh:inversePath oa:reports_to ] ; sh:qualifiedValueShape [ sh:class oa:Person ] ; sh:qualifiedMinCount 2 ]",
+        "[ sh:path [ sh:inversePath oa:member_of ] ; sh:class oa:Person ; sh:maxCount 9 ]",
+    ] {
+        assert!(ttl.contains(line), "missing {line}\n{ttl}");
+    }
+    for (name, back, ws) in written_and_read_back(schema) {
+        assert!(ws.is_empty(), "{name}: {ws:#?}");
+        assert_eq!(constraints_of(&back, "relation_count"), want, "{name}");
+        assert_eq!(property_shapes(&back), shapes, "{name}");
+    }
+}
+
+/// Qualified counts from a hand-written file: `[ sh:class C ]` and `[ sh:node S ]` with `S`
+/// targeting a class read as class-qualified `relation_count`; a disjoint qualified shape
+/// and one that is more than a class stay warnings that name Meta Ontology Lean.
+#[test]
+fn qualified_value_shapes_read_from_sh_class_and_sh_node_and_warn_otherwise() {
+    let ttl = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/hr#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:Person a sh:NodeShape ; sh:targetClass ex:Person .
+ex:Team a sh:NodeShape ; sh:targetClass ex:Team .
+ex:ManagerShape a sh:NodeShape ; sh:targetClass ex:Manager .
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:reportsTo ; sh:class ex:Person ] ,
+    [ sh:path ex:reportsTo ; sh:qualifiedValueShape [ sh:class ex:Manager ] ;
+      sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint false ] ,
+    [ sh:path ex:memberOf ; sh:qualifiedValueShape [ sh:node ex:Team ] ; sh:qualifiedMaxCount 2 ] ,
+    [ sh:path ex:memberOf ; sh:qualifiedValueShape [ sh:class ex:Team ] ;
+      sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true ] ,
+    [ sh:path ex:reportsTo ; sh:qualifiedValueShape [ sh:class ex:Manager ; sh:minCount 1 ] ;
+      sh:qualifiedMaxCount 3 ] .
+"#;
+    let (s, ws, _) = schema_from_text(ttl, "ttl").unwrap();
+    s.validate().unwrap();
+    assert_eq!(
+        constraints_of(&s, "relation_count"),
+        [
+            json!(["relation_count", "Person", {"relation": "REPORTS_TO", "class": "Manager", "min": 1}]),
+            json!(["relation_count", "Person", {"relation": "MEMBER_OF", "class": "Team", "max": 2}]),
+        ]
+    );
+    let qualified: Vec<&String> = ws.iter().filter(|w| w.contains("sh:qualified")).collect();
+    assert!(
+        qualified
+            .iter()
+            .any(|w| w.contains("sh:qualifiedValueShape not read (2)")
+                && w.contains("Meta Ontology Lean still checks it")),
+        "{ws:#?}"
+    );
+}
+
+#[test]
+fn less_than_reads_from_sh_less_than_and_sh_less_than_or_equals() {
+    let ttl = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/pm#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:ProjectShape a sh:NodeShape ; sh:targetClass ex:Project ;
+  sh:property [ sh:path ex:startDate ; sh:datatype xsd:date ; sh:lessThan ex:endDate ] ,
+    [ sh:path ex:endDate ; sh:datatype xsd:date ] ,
+    [ sh:path ex:budgetSpent ; sh:datatype xsd:decimal ; sh:lessThanOrEquals ex:budget ] ,
+    [ sh:path ex:budget ; sh:datatype xsd:decimal ] .
+"#;
+    let (s, ws, _) = schema_from_text(ttl, "ttl").unwrap();
+    s.validate().unwrap();
+    assert!(!ws.iter().any(|w| w.contains("sh:")), "{ws:#?}");
+    assert_eq!(
+        constraints_of(&s, "less_than"),
+        [
+            json!(["less_than", "Project.budget_spent", {"other": "budget", "or_equals": true}]),
+            json!(["less_than", "Project.start_date", {"other": "end_date", "or_equals": false}]),
+        ]
+    );
+}
+
+fn project_schema(or_equals: bool) -> OntologySchema {
+    schema_of(json!({
+        "entity_types": [
+            {"name": "Project", "properties": {
+                "name": {"type": "string", "required": true},
+                "start_date": {"type": "date"},
+                "end_date": {"type": "date"}
+            }}
+        ],
+        "relation_types": [],
+        "constraints": [
+            {"kind": "less_than", "target": "Project.start_date",
+             "params": {"other": "end_date", "or_equals": or_equals}}
+        ]
+    }))
+}
+
+#[test]
+fn less_than_round_trips_through_turtle_and_json_ld() {
+    for or_equals in [false, true] {
+        let schema = project_schema(or_equals);
+        let want = constraints_of(&schema, "less_than");
+        let ir = ir_with(schema.clone());
+        let ttl = ontology_engine::serializer::turtle::serialize(&ir, "urn:ontology-anything:");
+        let facet = if or_equals {
+            "sh:lessThanOrEquals"
+        } else {
+            "sh:lessThan"
+        };
+        assert!(
+            ttl.contains(&format!("[ sh:path oa:start_date ; {facet} oa:end_date ]")),
+            "{ttl}"
+        );
+        for (name, back, ws) in written_and_read_back(schema.clone()) {
+            assert!(!ws.iter().any(|w| w.contains("sh:")), "{name}: {ws:#?}");
+            assert_eq!(constraints_of(&back, "less_than"), want, "{name}");
+            assert_eq!(property_shapes(&back), property_shapes(&schema), "{name}");
+        }
+    }
+}
+
+#[test]
+fn less_than_in_yaml_schema_names_a_misspelled_param() {
+    let yaml = r#"
+entity_types:
+  - name: Project
+    properties:
+      start_date: { type: date }
+      end_date: { type: date }
+relation_types: []
+constraints:
+  - { kind: less_than, target: Project.start_date, params: { othr: end_date } }
+"#;
+    let err = match schema_from_text(yaml, "yaml") {
+        Ok((s, _, _)) => s.validate().unwrap_err().to_string(),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("unknown key 'othr' (did you mean 'other'?)"),
+        "{err}"
+    );
+
+    let ok = yaml.replace("othr", "other");
+    let (s, _, _) = schema_from_text(&ok, "yaml").unwrap();
+    s.validate().unwrap();
+    assert_eq!(
+        constraints_of(&s, "less_than"),
+        [json!(["less_than", "Project.start_date", {"other": "end_date"}])]
+    );
+}
+
+#[test]
+fn less_than_holds_strictly_and_or_equals_lets_equal_values_pass() {
+    let project = |start: Value, end: Value| {
+        vec![entity(
+            "p1",
+            "Project",
+            json!({"name": "Apollo", "start_date": start, "end_date": end}),
+        )]
+    };
+    let strict = project_schema(false);
+    let loose = project_schema(true);
+    let codes = |s: &OntologySchema, es: &[Entity]| codes_for(s, es, &[], "p1");
+    let ok = Vec::<String>::new();
+    let broken = vec!["CONSTRAINT_LESS_THAN".to_string()];
+
+    let before = project(json!("2024-01-01"), json!("2024-06-30"));
+    assert_eq!(codes(&strict, &before), ok);
+    let late = project(json!("2024-07-01"), json!("2024-06-30"));
+    assert_eq!(codes(&strict, &late), broken);
+    assert_eq!(codes(&loose, &late), broken);
+    // The same day: `sh:lessThan` breaks, `sh:lessThanOrEquals` holds.
+    let same = project(json!("2024-06-30"), json!("2024-06-30"));
+    assert_eq!(codes(&strict, &same), broken);
+    assert_eq!(codes(&loose, &same), ok);
+    // A date and a date-time cannot be compared, which breaks the rule as in MOL.
+    let mixed = project(json!("2024-01-01"), json!("2024-06-30T09:00:00"));
+    assert_eq!(codes(&loose, &mixed), broken);
+    // A missing end leaves nothing to compare.
+    let open = vec![entity(
+        "p1",
+        "Project",
+        json!({"name": "Apollo", "start_date": "2024-01-01"}),
+    )];
+    assert_eq!(codes(&strict, &open), ok);
+}
+
+/// `extract projects.csv --offline -m strict`: a project whose start is after its end is
+/// held as `schema_violation`, the way a `range` break is, and the others stay.
+#[test]
+fn less_than_holds_a_project_that_starts_after_it_ends_in_strict_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("projects.csv");
+    std::fs::write(
+        &csv,
+        "name,start_date,end_date\nApollo,2024-01-01,2024-06-30\nGemini,2024-09-01,2024-03-31\nMercury,2024-05-05,2024-05-05\n",
+    )
+    .unwrap();
+    let schema = dir.path().join("schema.yaml");
+    std::fs::write(
+        &schema,
+        r#"
+entity_types:
+  - name: Project
+    keys: [name]
+    properties:
+      name: { type: string, required: true }
+      start_date: { type: date }
+      end_date: { type: date }
+relation_types: []
+constraints:
+  - { kind: less_than, target: Project.start_date, params: { other: end_date } }
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .arg("extract")
+        .arg(&csv)
+        .args(["--offline", "-m", "strict", "--schema"])
+        .arg(&schema)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kept: Vec<&str> = v["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["type"] == "Project")
+        .filter_map(|x| x["properties"]["name"].as_str())
+        .collect();
+    assert_eq!(kept, ["Apollo"], "{v:#}");
+    let held = v["held"].as_array().unwrap();
+    let reason = |name: &str| {
+        held.iter()
+            .find(|h| h["name"] == name)
+            .map(|h| (h["reason"].clone(), h["detail"]["code"].clone()))
+    };
+    let broken = Some((json!("schema_violation"), json!("CONSTRAINT_LESS_THAN")));
+    assert_eq!(reason("Gemini"), broken, "{v:#}");
+    // The same day breaks `sh:lessThan` (strictly less).
+    assert_eq!(reason("Mercury"), broken, "{v:#}");
+}
+
+/// auto_ontology_mcp keeps a `less_than` rule in `define_entity.ontology.constraints` as
+/// given (the store takes any rule there), so it raises no store loss warning.
+#[test]
+fn less_than_travels_in_auto_ontology_mcp_ontology_constraints() {
+    let ir = ir_with(project_schema(false));
+    let out = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir);
+    let text = out.to_string();
+    assert!(
+        text.contains(r#""kind":"less_than""#),
+        "less_than is not in the output: {text}"
+    );
+    let warnings = out["meta"]["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("less_than"))),
+        "{warnings:#?}"
+    );
+}
+
+/// Turtle moves a pattern's leading inline flags to `sh:flags` and puts one comment line
+/// above the shape for syntax Meta Ontology Lean's XPath regex does not read; the
+/// pattern reads back to the same rule.
+#[test]
+fn xpath_patterns_move_inline_flags_and_warn_about_unread_syntax() {
+    let schema = schema_of(json!({
+        "entity_types": [
+            {"name": "Person", "properties": {
+                "name": {"type": "string"},
+                "email": {"type": "string"},
+                "code": {"type": "string"}
+            }}
+        ],
+        "relation_types": [],
+        "constraints": [
+            {"kind": "pattern", "target": "Person.email", "params": {"pattern": "(?is)^[a-z.]+@x\\.org$"}},
+            {"kind": "pattern", "target": "Person.name", "params": {"pattern": "^\\p{Lu}\\w+\\b"}},
+            {"kind": "pattern", "target": "Person.code", "params": {"pattern": "^[A-Z]{3}-\\d+$", "flags": "m"}}
+        ]
+    }));
+    let ir = ir_with(schema.clone());
+    let ttl = ontology_engine::serializer::turtle::serialize(&ir, "urn:ontology-anything:");
+    assert!(
+        ttl.contains(r#"[ sh:path oa:email ; sh:pattern "^[a-z.]+@x\\.org$" ; sh:flags "is" ]"#),
+        "{ttl}"
+    );
+    let comments: Vec<&str> = ttl
+        .lines()
+        .filter(|l| l.starts_with("# sh:pattern"))
+        .collect();
+    assert_eq!(
+        comments,
+        ["# sh:pattern on Person.name uses \\p{..}, \\b, which XPath regex (Meta Ontology Lean) does not read"],
+        "{ttl}"
+    );
+    let at = ttl.find(comments[0]).unwrap();
+    assert!(ttl[at..]
+        .lines()
+        .nth(1)
+        .unwrap()
+        .starts_with("oa:PersonShape a sh:NodeShape"));
+    for (name, back, ws) in written_and_read_back(schema.clone()) {
+        assert!(!ws.iter().any(|w| w.contains("sh:")), "{name}: {ws:#?}");
+        assert_eq!(property_shapes(&back), property_shapes(&schema), "{name}");
+        assert!(
+            constraints_of(&back, "pattern").contains(&json!([
+                "pattern", "Person.email", {"pattern": "^[a-z.]+@x\\.org$", "flags": "is"}
+            ])),
+            "{name}"
+        );
+    }
+}
