@@ -962,6 +962,175 @@ fn mol68_export_oa_schema_loads_cleanly_and_warns_wildcard_source_in_aom() {
     );
 }
 
+/// MOL-80 `exportOaSchema`: top-level `constraints` with `different_from` (from `diffInd`),
+/// `unique` (from a key rule, `Type.prop`) and `irreflexive` (an exported relation type).
+/// `unique` and `irreflexive` carry no `params`.
+fn mol80_schema(unique_target: &str) -> Value {
+    serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "description": "Verified shared schema exported by meta-ontology for Ontology Anything (--schema).",
+        "entity_types": [{
+            "name": "Person",
+            "iri": "urn:meta-ontology:t:Person",
+            "description": "Entity type from people.",
+            "attributes": [{"name": "name", "data_type": "string", "required": true, "is_key": true}]
+        }],
+        "relation_types": [{"name": "knows", "source": "Person", "target": "Person"}],
+        "constraints": [
+            {"kind": "different_from", "target": "Person", "params": {"members": ["Alex Chen", "Chen"]}},
+            {"kind": "unique", "target": unique_target},
+            {"kind": "irreflexive", "target": "knows"}
+        ]
+    })
+}
+
+/// `extract <csv> --schema <schema> --offline -m strict -f property_graph`: output and stderr.
+fn extract_people(dir: &Path, schema: &Path) -> (Value, String) {
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "name\nAlex Chen\nChen\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .arg("extract")
+        .arg(&csv)
+        .args([
+            "--offline",
+            "-m",
+            "strict",
+            "-f",
+            "property_graph",
+            "--schema",
+        ])
+        .arg(schema)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{}: {stderr}", schema.display());
+    (serde_json::from_slice(&out.stdout).unwrap(), stderr)
+}
+
+/// Reads `schema` through `schema_from_value`, `ExtractionOptions::parse` and CLI `--schema`,
+/// asserts none of them warns, and returns the CLI's `property_graph` output.
+fn load_three_ways_without_warnings(schema: &Value, dir: &Path, file: &str) -> Value {
+    use ontology_engine::schema::ExtractionOptions;
+
+    let (loaded, warnings, _) =
+        ontology_engine::schema::load::schema_from_value(schema, false).unwrap();
+    assert!(
+        warnings.is_empty(),
+        "schema_from_value warned: {warnings:?}"
+    );
+    loaded.validate().unwrap();
+    assert_eq!(loaded.constraints.len(), 3, "{:?}", loaded.constraints);
+
+    let parsed = ExtractionOptions::parse(
+        &serde_json::json!({"schema_mode": "strict", "ontology_schema": schema}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        parsed.schema_warnings.is_empty(),
+        "ExtractionOptions::parse warned: {:?}",
+        parsed.schema_warnings
+    );
+    let api = parsed.ontology_schema.as_ref().unwrap();
+    api.validate().unwrap();
+    assert_eq!(api.constraints.len(), 3, "{:?}", api.constraints);
+
+    let path = dir.join(file);
+    std::fs::write(&path, serde_json::to_string_pretty(schema).unwrap()).unwrap();
+    let (out, stderr) = extract_people(dir, &path);
+    assert!(
+        stderr.trim().is_empty(),
+        "CLI --schema printed warnings: {stderr}"
+    );
+    assert!(
+        out["meta"]["warnings"]
+            .as_array()
+            .is_none_or(|w| w.is_empty()),
+        "meta.warnings: {}",
+        out["meta"]["warnings"]
+    );
+    out
+}
+
+/// Each input constraint appears in `schema.constraints` with the same kind, target and
+/// params (an absent `params` is written as `null`).
+fn assert_constraints_kept(input: &Value, out: &Value) {
+    let got = out["schema"]["constraints"]
+        .as_array()
+        .expect("constraints");
+    let want = input["constraints"].as_array().unwrap();
+    assert_eq!(got.len(), want.len(), "{got:#?}");
+    for w in want {
+        assert!(
+            got.iter().any(|g| g["kind"] == w["kind"]
+                && g["target"] == w["target"]
+                && g.get("params").unwrap_or(&Value::Null)
+                    == w.get("params").unwrap_or(&Value::Null)),
+            "constraint {w} is missing or changed in {got:#?}"
+        );
+    }
+}
+
+fn person_names(out: &Value) -> Vec<&str> {
+    let mut names: Vec<&str> = out["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "Person")
+        .filter_map(|e| e["properties"]["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn mol80_export_constraints_load_cleanly_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = mol80_schema("Person.name");
+    let out = load_three_ways_without_warnings(&schema, dir.path(), "mol80.json");
+    assert_constraints_kept(&schema, &out);
+    // `different_from` keeps the two names apart although `chen` is inside `alex chen`.
+    assert_eq!(person_names(&out), ["Alex Chen", "Chen"], "{out}");
+
+    // The output's `schema` goes back in through `--schema` with the rules intact.
+    let again = dir.path().join("round_trip.json");
+    std::fs::write(&again, serde_json::to_string(&out["schema"]).unwrap()).unwrap();
+    let (rt, stderr) = extract_people(dir.path(), &again);
+    assert!(stderr.trim().is_empty(), "round trip warned: {stderr}");
+    assert_eq!(rt["schema"]["constraints"], out["schema"]["constraints"]);
+    assert_eq!(person_names(&rt), ["Alex Chen", "Chen"], "{rt}");
+}
+
+/// MOL writes `unique` from a key rule even when the key column it exported as an
+/// attribute has another name (`key`), so `unique` can name a property the entity type does
+/// not declare. The rule is kept as written, with no warning, through load and round trip.
+#[test]
+fn mol80_unique_on_an_undeclared_property_is_kept_without_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = mol80_schema("Person.email");
+    let out = load_three_ways_without_warnings(&schema, dir.path(), "mol80_email.json");
+    assert_constraints_kept(&schema, &out);
+    let props = out["schema"]["entity_types"][0]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !props.contains_key("email"),
+        "email was invented: {props:?}"
+    );
+    assert_eq!(person_names(&out), ["Alex Chen", "Chen"], "{out}");
+
+    let again = dir.path().join("round_trip_email.json");
+    std::fs::write(&again, serde_json::to_string(&out["schema"]).unwrap()).unwrap();
+    let (rt, stderr) = extract_people(dir.path(), &again);
+    assert!(stderr.trim().is_empty(), "round trip warned: {stderr}");
+    assert_constraints_kept(&schema, &rt);
+}
+
 #[test]
 fn sql_ddl_parallel_prefix_families_and_cross_family_fk_warnings_surface() {
     use ontology_engine::schema::ExtractionOptions;
