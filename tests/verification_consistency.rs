@@ -116,6 +116,8 @@ fn mk_ent(id: &str, ty: &str, name: Option<&str>, extra: Value) -> Entity {
         provenance: vec![p],
         confidence: Some(0.95),
         lineage: None,
+        status: None,
+        retracted_reason: None,
     }
 }
 
@@ -137,6 +139,8 @@ fn mk_rel(id: &str, ty: &str, src: &str, dst: &str, ev: &str) -> Relation {
         provenance: vec![p1, p2],
         confidence: Some(0.9),
         lineage: None,
+        status: None,
+        retracted_reason: None,
     }
 }
 

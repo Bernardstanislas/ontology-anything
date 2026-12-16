@@ -239,6 +239,26 @@ pub fn format_timestamp(ms: u64) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}")
 }
 
+/// Whether an extracted fact still holds. A fact with no status is current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactStatus {
+    /// An older value the source corrects, amends or replaces, or one whose
+    /// `valid_until` ends where a newer fact of the same key starts.
+    Superseded,
+    /// A fact the source withdraws, cancels or voids.
+    Retracted,
+}
+
+impl FactStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FactStatus::Superseded => "superseded",
+            FactStatus::Retracted => "retracted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: String,
@@ -256,6 +276,13 @@ pub struct Entity {
     /// Where the fact comes from and what let it through; set by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<FactLineage>,
+    /// `superseded` when the source corrects or replaces this fact, `retracted` when it
+    /// withdraws it; absent for a current fact. See [`crate::pipeline::fact_status`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FactStatus>,
+    /// Why the source withdrew the fact, quoted from it (only with `status: retracted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
 }
 
 /// The audit trail of one fact: the source file, the algorithm and models that produced
@@ -328,6 +355,13 @@ pub struct Relation {
     /// Where the fact comes from and what let it through; set by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<FactLineage>,
+    /// `superseded` when the source corrects or replaces this fact, `retracted` when it
+    /// withdraws it; absent for a current fact. See [`crate::pipeline::fact_status`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FactStatus>,
+    /// Why the source withdrew the fact, quoted from it (only with `status: retracted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

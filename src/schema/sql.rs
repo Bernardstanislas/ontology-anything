@@ -887,6 +887,8 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
             subclass_of: parent,
             disjoint_with,
             implied_name: false,
+            related_synonyms: Vec::new(),
+            label: None,
         });
         for (col, target) in &t.fks {
             let target_ent = r
@@ -934,6 +936,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
                 disjoint_with: Vec::new(),
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             });
         }
         // One relation type per multi-column key: one join on every pair.
@@ -1008,6 +1011,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
                 disjoint_with: Vec::new(),
                 key_columns,
                 key_name: Some(key_name),
+                label: None,
             });
         }
     }

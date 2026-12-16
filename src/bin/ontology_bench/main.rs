@@ -337,6 +337,8 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -350,6 +352,8 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![RelationTypeDef {
@@ -366,6 +370,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
             cardinality: None,
             key_columns: Vec::new(),
             key_name: None,
+            label: None,
         }],
         constraints: vec![],
     };
@@ -444,6 +449,8 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
 
         entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             entity_type: etype,
             properties: props,
@@ -469,6 +476,8 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
     for i in 0..person_ids.len().min(project_ids.len()) {
         relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: format!("raw_r_{i}"),
             relation_type: "DESIGNS".to_string(),
             source_id: person_ids[i].clone(),

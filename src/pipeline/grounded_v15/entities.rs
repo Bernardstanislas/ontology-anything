@@ -64,6 +64,8 @@ pub fn split_acronyms(ir: &mut OntologyIR, norm_sents: &[Vec<char>]) -> usize {
                 props.insert("name".to_string(), serde_json::Value::String(a));
                 new.push(Entity {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id: String::new(),
                     entity_type: e.entity_type.clone(),
                     properties: props,

@@ -438,6 +438,8 @@ mod tests {
                     synonyms: vec![],
                     disjoint_with: Vec::new(),
                     implied_name: false,
+                    related_synonyms: Vec::new(),
+                    label: None,
                 },
                 EntityTypeDef {
                     iri: None,
@@ -451,6 +453,8 @@ mod tests {
                     synonyms: vec![],
                     disjoint_with: Vec::new(),
                     implied_name: false,
+                    related_synonyms: Vec::new(),
+                    label: None,
                 },
             ],
             relation_types: vec![
@@ -468,6 +472,7 @@ mod tests {
                     cardinality: None,
                     key_columns: Vec::new(),
                     key_name: None,
+                    label: None,
                 },
                 RelationTypeDef {
                     iri: None,
@@ -483,6 +488,7 @@ mod tests {
                     cardinality: None,
                     key_columns: Vec::new(),
                     key_name: None,
+                    label: None,
                 },
             ],
             constraints: vec![],

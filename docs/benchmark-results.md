@@ -311,19 +311,20 @@ Every document runs through the default strategy with its domain's schema in `st
 
 | Domain | Docs | Gold ent / rel | Entity P / R / F1 | Relation P / R / F1, before | Relation P / R / F1, now | Unsupported, before → now | AI calls | AI cost |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Contracts | 6 | 81 / 86 | 0.933 / 0.864 / 0.897 | 0.941 / 0.372 / 0.533 | 0.861 / 0.721 / 0.785 | 0 / 109 → 4 / 147 | 20 | $0.0125 |
-| Orders and products | 6 | 73 / 88 | 1.000 / 0.959 / 0.979 | 0.963 / 0.591 / 0.732 | 0.971 / 0.773 / 0.861 | 0 / 124 → 0 / 140 | 21 | $0.0178 |
+| Contracts | 6 | 81 / 86 | 0.934 / 0.877 / 0.904 | 0.941 / 0.372 / 0.533 | 0.917 / 0.767 / 0.835 | 0 / 109 → 0 / 148 | 20 | $0.0168 |
+| Orders and products | 6 | 73 / 88 | 1.000 / 0.973 / 0.986 | 0.963 / 0.591 / 0.732 | 0.973 / 0.807 / 0.882 | 0 / 124 → 0 / 144 | 21 | $0.0223 |
 | Research papers | 6 | 72 / 88 | 0.967 / 0.819 / 0.887 | 0.800 / 0.227 / 0.354 | 0.904 / 0.534 / 0.671 | 0 / 86 → 0 / 113 | 20 | $0.0106 |
 | Medical records | 6 | 70 / 83 | 0.952 / 0.843 / 0.894 | 0.722 / 0.157 / 0.257 | 0.974 / 0.458 / 0.623 | 15 / 80 → 2 / 101 | 18 | $0.0078 |
 | Meeting notes | 6 | 74 / 89 | 0.913 / 0.851 / 0.881 | 0.873 / 0.539 / 0.667 | 0.870 / 0.674 / 0.759 | 0 / 124 → 0 / 138 | 20 | $0.0111 |
 
-- Mean relation F1 over the five domains: `0.509` before, **`0.740`** now. Mean entity F1: `0.880` → `0.908`.
-- Unsupported facts, pooled over all 30 documents: `2.87%` before, `0.94%` now.
+- Mean relation F1 over the five domains: `0.509` before, **`0.754`** now. Mean entity F1: `0.880` → `0.911`.
+- Unsupported facts, pooled over all 30 documents: `2.87%` before, `0.31%` now.
 - What changed on the schema-driven path:
   - A relation whose quote names one end and whose sentence, neighbouring sentences or chunk names the other (a short form such as "the Agreement", a surname, the label before a colon, a header above a list) is kept only when Jev's `Noul` check gives it at least `0.5`; without a Decisions API model it is held as before.
   - Quotes are matched without the end punctuation the model added and with typographic quotes and dashes made plain.
   - Courtesy titles leave entity names (`Dr. Naomi Castell` → `Naomi Castell`, the titled form kept as an alias).
   - One more call per text chunk lists relations the first reply missed between the entities it found; they pass the same grounding.
+  - A document with a correction or withdrawal word (`contracts_03`, an amendment; `orders_04`, a Korean "정정 발행") gets one more prompt rule: write the old value as its own fact marked `superseded` or `retracted`. Their replies were recorded again: contracts went from `0.785` to `0.835` relation F1 (4 unsupported facts to 0) and orders from `0.861` to `0.882`. The other 28 documents keep the prompt and the recorded replies they had.
 - `tests/domain_bench.rs` replays the run, fails on any cassette miss or error, requires mean relation F1 above the baseline and pooled unsupported facts at or below it, and requires the numbers to equal `docs/domain-bench.json`.
 
 ```bash

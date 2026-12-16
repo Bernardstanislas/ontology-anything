@@ -521,6 +521,8 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 synonyms: Vec::new(),
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             });
         }
     }
@@ -547,6 +549,7 @@ fn observed_schema(entities: &[Entity], relations: &[Relation]) -> OntologySchem
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             });
         }
     }

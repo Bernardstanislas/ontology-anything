@@ -266,6 +266,8 @@ pub fn reconcile_bundle(files: &[BundleFile]) -> BundleReconciliation {
                 provenance: existing.provenance.clone(),
                 confidence: None,
                 lineage: None,
+                status: None,
+                retracted_reason: None,
             };
 
             if matching_strong_id(&ex_view, &ent).is_some() {

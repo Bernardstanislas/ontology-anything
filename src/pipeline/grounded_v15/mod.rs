@@ -1534,6 +1534,8 @@ impl GroundedV15Strategy {
                 props.insert("name".to_string(), serde_json::Value::String(s2));
                 ir.entities.push(crate::ir::Entity {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id,
                     entity_type: ty2,
                     properties: props,
@@ -1806,6 +1808,8 @@ impl GroundedV15Strategy {
                 prov.evidence = Some(sent.clone());
                 new_rels.push(crate::ir::Relation {
                     lineage: Default::default(),
+                    status: None,
+                    retracted_reason: None,
                     id: format!("rel_v15s_{next_rel}"),
                     relation_type: rt,
                     source_id: src.id.clone(),
@@ -1927,6 +1931,8 @@ impl GroundedV15Strategy {
             prov.evidence = raw_sents.get(sidx).cloned();
             new_rels.push(crate::ir::Relation {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: format!("rel_v15sn_{next_rel}"),
                 relation_type: rt,
                 source_id: src.id.clone(),

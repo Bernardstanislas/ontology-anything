@@ -4,6 +4,7 @@ pub mod deterministic;
 pub mod diagram;
 pub mod direction;
 pub mod evidence_levels;
+pub mod fact_status;
 pub mod grounded_v10;
 pub mod grounded_v11;
 pub mod grounded_v12;

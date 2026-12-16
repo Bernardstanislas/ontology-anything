@@ -5,12 +5,14 @@
 //! told apart by an XSD range) with `rdfs:domain` and `rdfs:range`, `owl:FunctionalProperty`
 //! (each source has one target) and `rdfs:subPropertyOf`.
 //!
-//! OBO Foundry ontologies (BFO, RO, CL...): a class or object property whose IRI is
-//! `.../obo/PREFIX_digits` and that has an `rdfs:label` goes by that label (`TCell`,
-//! `PART_OF`; a label taken already gets the id after it), `IAO:0000115` is the
-//! description before `rdfs:comment`, and the oboInOwl exact, related, broad and narrow
-//! synonyms are the type's `synonyms`. Lookups go through a per-subject [`Index`], so
-//! reading grows with the triple count, not its square.
+//! OBO Foundry ontologies (BFO, RO, CL...) and other numbered vocabularies (NCI
+//! `C12401`, MA `MA_0000001`): a class or object property whose IRI is a numbered id
+//! ([`is_numbered_iri`]) goes by its `rdfs:label`, else its `skos:prefLabel`, else its
+//! first exact synonym (`TCell`, `PART_OF`; a label taken already gets the id after it),
+//! with the label text kept in `label`. `IAO:0000115` is the description before
+//! `rdfs:comment`, `oboInOwl:hasExactSynonym` fills `synonyms`, and related, broad and
+//! narrow synonyms fill `related_synonyms`. Lookups go through a per-subject [`Index`],
+//! so reading grows with the triple count, not its square.
 //!
 //! Rules kept in the schema: `owl:disjointWith` and `owl:AllDisjointClasses`
 //! (`disjoint_with`), `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to
@@ -865,17 +867,82 @@ pub(crate) fn schema_from_triples(
             .collect()
     };
     let objects = |s: &str, pred: &str| -> Vec<Term> { idx.objects(s, pred) };
-    // An OBO definition (`IAO:0000115`) first, then a comment, then the label.
+    // An OBO definition (`IAO:0000115`) first, then a comment, then the label or the
+    // preferred label, unless that only repeats the term's IRI name (`Person`,
+    // `PART_OF` for `part_of`).
     let text_of = |s: &str| -> Option<String> {
-        [
-            OBO_DEFINITION.to_string(),
-            format!("{RDFS}comment"),
-            format!("{RDFS}label"),
-        ]
-        .iter()
-        .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
+        let fold = |t: &str| -> String {
+            t.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        [OBO_DEFINITION.to_string(), format!("{RDFS}comment")]
+            .iter()
+            .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
+            .or_else(|| {
+                [format!("{RDFS}label"), format!("{SKOS}prefLabel")]
+                    .iter()
+                    .find_map(|pred| pick_preferred_literal(&objects(s, pred)))
+                    .filter(|l| fold(l) != fold(&local_name(s)))
+            })
     };
     let label_of = |s: &str| pick_preferred_literal(&objects(s, &format!("{RDFS}label")));
+    let pref_label_of = |s: &str| pick_preferred_literal(&objects(s, &format!("{SKOS}prefLabel")));
+    // A synonym is a literal, or a node (`[ a oio:Synonym ; rdfs:label "spleen" ]`) whose
+    // label is the text.
+    let synonym_texts = |s: &str, preds: &[&str], out: &mut Vec<String>| {
+        for pred in preds {
+            for o in objects(s, &format!("{OBO_IN_OWL}{pred}")) {
+                let text = match o {
+                    Term::Literal { value, .. } => Some(value),
+                    node => pick_preferred_literal(
+                        &idx.about(&node)
+                            .filter(|(_, p, _)| *p == format!("{RDFS}label"))
+                            .map(|(.., o)| o.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                if let Some(t) = text {
+                    let t = t.trim();
+                    if !t.is_empty() && !out.iter().any(|x| x == t) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+    };
+    // Exact synonyms are names of the term; related, broad and narrow ones are not.
+    let synonyms_of = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        synonym_texts(s, &OBO_EXACT_SYNONYMS, &mut out);
+        out
+    };
+    let related_synonyms_of = |s: &str| -> Vec<String> {
+        let exact = synonyms_of(s);
+        let mut out = Vec::new();
+        synonym_texts(s, &OBO_RELATED_SYNONYMS, &mut out);
+        out.retain(|r| !exact.contains(r));
+        out
+    };
+    // What names a term with a numbered IRI: its label, else its preferred label, else its
+    // first exact synonym.
+    let name_label_of = |s: &str| {
+        label_of(s)
+            .or_else(|| pref_label_of(s))
+            .or_else(|| synonyms_of(s).into_iter().next())
+    };
+    // The label text kept beside a name made from it: a numbered term's label or preferred
+    // label, any term's preferred label (how this engine writes it back), when it is not
+    // the name itself.
+    let label_text = |s: &str, name: &str| -> Option<String> {
+        let l = if is_numbered_iri(s) {
+            label_of(s).or_else(|| pref_label_of(s))
+        } else {
+            pref_label_of(s)
+        };
+        l.filter(|l| l != name && !l.trim().is_empty())
+    };
 
     let mut subjects: Vec<String> = Vec::new();
     let mut seen_subjects: HashSet<&str> = HashSet::new();
@@ -918,28 +985,15 @@ pub(crate) fn schema_from_triples(
             }
         }
     }
-    // An OBO class (`.../obo/CL_0000000`) goes by its label (`T cell` -> `TCell`); a
-    // label another class already goes by takes the OBO id after it (`Cell_GO_0005623`).
-    let class_names = obo_names(&classes, &label_of, label_type_name, local_name);
+    // A class with a numbered IRI (`.../obo/CL_0000000`, `nci#NCI_C12727`) goes by its
+    // label (`T cell` -> `TCell`); a label another class already goes by takes the id
+    // after it (`Cell_GO_0005623`).
+    let class_names = obo_names(&classes, &name_label_of, label_type_name, local_name);
     let class_name = |iri: &str| {
         class_names
             .get(iri)
             .cloned()
             .unwrap_or_else(|| local_name(iri))
-    };
-    let synonyms_of = |s: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for pred in OBO_SYNONYMS {
-            for o in objects(s, &format!("{OBO_IN_OWL}{pred}")) {
-                if let Term::Literal { value, .. } = o {
-                    let v = value.trim();
-                    if !v.is_empty() && !out.iter().any(|x| x == v) {
-                        out.push(v.to_string());
-                    }
-                }
-            }
-        }
-        out
     };
 
     let mut entity_types: Vec<EntityTypeDef> = classes
@@ -960,12 +1014,15 @@ pub(crate) fn schema_from_triples(
                     unit: None,
                 },
             );
+            let name = class_name(c);
             EntityTypeDef {
-                name: class_name(c),
+                label: label_text(c, &name),
+                name,
                 description: text_of(c),
                 properties,
                 keys: vec!["name".into()],
                 synonyms: synonyms_of(c),
+                related_synonyms: related_synonyms_of(c),
                 iri: Some(c.clone()),
                 iri_source: None,
                 same_as: Vec::new(),
@@ -1007,7 +1064,7 @@ pub(crate) fn schema_from_triples(
         })
         .cloned()
         .collect();
-    let rel_names = obo_names(&object_props, &label_of, upper_snake, |iri| {
+    let rel_names = obo_names(&object_props, &name_label_of, upper_snake, |iri| {
         upper_snake(&local_name(iri))
     });
     let rel_name = |iri: &str| {
@@ -1084,8 +1141,10 @@ pub(crate) fn schema_from_triples(
             .into_iter()
             .filter_map(|o| iri_of(&o))
             .next();
+        let name = rel_name(s);
         relation_types.push(RelationTypeDef {
-            name: rel_name(s),
+            label: label_text(s, &name),
+            name,
             description: text_of(s),
             // `owl:Thing`, `rdfs:Resource` or a class outside the file: any type.
             source: domain
@@ -1216,14 +1275,37 @@ pub(crate) fn schema_from_triples(
 
 /// OBO's definition annotation (`IAO:0000115`), read before `rdfs:comment`.
 const OBO_DEFINITION: &str = "http://purl.obolibrary.org/obo/IAO_0000115";
-const OBO_IN_OWL: &str = "http://www.geneontology.org/formats/oboInOwl#";
-/// The oboInOwl synonym annotations read into `synonyms`, in this order.
-const OBO_SYNONYMS: [&str; 4] = [
-    "hasExactSynonym",
-    "hasRelatedSynonym",
-    "hasBroadSynonym",
-    "hasNarrowSynonym",
-];
+pub(crate) const OBO_IN_OWL: &str = "http://www.geneontology.org/formats/oboInOwl#";
+pub(crate) const SKOS: &str = "http://www.w3.org/2004/02/skos/core#";
+/// The oboInOwl synonyms that name a term, read into `synonyms`.
+const OBO_EXACT_SYNONYMS: [&str; 1] = ["hasExactSynonym"];
+/// The oboInOwl synonyms that do not name it, read into `related_synonyms`, in this order.
+const OBO_RELATED_SYNONYMS: [&str; 3] =
+    ["hasRelatedSynonym", "hasBroadSynonym", "hasNarrowSynonym"];
+
+/// An IRI whose local name is an opaque numbered id rather than a word: OBO
+/// (`.../obo/CL_0000000`, `MA_0000001`), `PREFIX_` ids such as `NCI_C12727`, and bare ids
+/// such as `C12727` (one to three letters, at least four digits) or `12727`.
+pub(crate) fn is_numbered_iri(iri: &str) -> bool {
+    if is_obo_iri(iri) {
+        return true;
+    }
+    let local = iri.rsplit(['#', '/']).next().unwrap_or("");
+    let id = match local.split_once('_') {
+        Some((prefix, rest))
+            if prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+                && prefix.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            rest
+        }
+        _ => local,
+    };
+    let letters = id.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = &id[letters..];
+    let numbered = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+    let prefixed = id.len() < local.len();
+    numbered && letters <= 3 && (prefixed || letters == 0 || digits.len() >= 4)
+}
 
 /// An OBO Foundry term IRI: `.../obo/PREFIX_digits` (`http://purl.obolibrary.org/obo/CL_0000000`).
 fn is_obo_iri(iri: &str) -> bool {
@@ -1261,9 +1343,9 @@ fn label_type_name(label: &str) -> String {
     }
 }
 
-/// Names for the OBO terms among `iris` that have a label: `from_label(label)`, or that
-/// name with the term's id after it when another term already goes by it (a term without
-/// a label keeps `plain(iri)` and is not in the map).
+/// Names for the numbered terms among `iris` ([`is_numbered_iri`]) that have a label:
+/// `from_label(label)`, or that name with the term's id after it when another term already
+/// goes by it (a term without a label keeps `plain(iri)` and is not in the map).
 fn obo_names(
     iris: &[String],
     label_of: &dyn Fn(&str) -> Option<String>,
@@ -1272,9 +1354,15 @@ fn obo_names(
 ) -> HashMap<String, String> {
     let labeled: Vec<(&String, String)> = iris
         .iter()
-        .filter(|i| is_obo_iri(i))
+        .filter(|i| is_numbered_iri(i))
         .filter_map(|i| {
-            let name = from_label(&label_of(i)?);
+            let label = label_of(i)?;
+            // A term labelled with its own name (`CL_0000001` written back by this
+            // engine) keeps that name.
+            if label == plain(i) {
+                return None;
+            }
+            let name = from_label(&label);
             (!name.is_empty()).then_some((i, name))
         })
         .collect();
@@ -1306,7 +1394,7 @@ fn obo_names(
     }
     debug!(
         labeled = out.len(),
-        clashes, "OBO terms named by their rdfs:label"
+        clashes, "numbered terms named by their label"
     );
     out
 }
@@ -2062,7 +2150,9 @@ mod tests {
 :Cheese a owl:Class ;
   rdfs:comment "Fromage"@fr , "Käse"@de .
 :Bread a owl:Class ;
-  rdfs:label "Pain"@fr , "Bread" .
+  rdfs:label "Pain"@fr , "Loaf of bread" .
+:Salt a owl:Class ;
+  rdfs:label "Salt" .
 "#;
         let s = schema_from_turtle(ttl).unwrap();
         let by = |n: &str| {
@@ -2075,7 +2165,9 @@ mod tests {
         };
         assert_eq!(by("Wine").as_deref(), Some("Wine beverage"));
         assert_eq!(by("Cheese").as_deref(), Some("Fromage"));
-        assert_eq!(by("Bread").as_deref(), Some("Bread"));
+        assert_eq!(by("Bread").as_deref(), Some("Loaf of bread"));
+        // A label that only repeats the name is no description.
+        assert_eq!(by("Salt"), None);
     }
 
     #[test]
@@ -2205,11 +2297,29 @@ obo:CL_0000001 a owl:Class ; rdfs:subClassOf obo:CL_0000000 .
         assert_eq!(names, ["Cell", "Cell_GO_0005623", "CL_0000001"]);
         let c = &s.entity_types[0];
         assert_eq!(c.description.as_deref(), Some("the definition"));
-        // Exact before narrow, whatever the file order.
-        assert_eq!(c.synonyms, ["e", "n"]);
+        // An exact synonym names the term; a narrow one is only related.
+        assert_eq!(c.synonyms, ["e"]);
+        assert_eq!(c.related_synonyms, ["n"]);
+        assert_eq!(c.label.as_deref(), Some("cell"));
         assert_eq!(s.entity_types[2].subclass_of.as_deref(), Some("Cell"));
         assert!(is_obo_iri("http://purl.obolibrary.org/obo/BFO_0000050"));
         assert!(!is_obo_iri("http://example.org/obo#CL_1"));
+        for numbered in [
+            "http://hu.test/nci#NCI_C12727",
+            "http://mo.test/obo/MA_0000001",
+            "http://ex.org/x#C12727",
+            "http://ex.org/x#12727",
+        ] {
+            assert!(is_numbered_iri(numbered), "{numbered}");
+        }
+        for word in [
+            "http://ex.org/x#Person",
+            "http://ex.org/x#Q42",
+            "http://ex.org/x#Person2",
+            "http://ex.org/x#has_part",
+        ] {
+            assert!(!is_numbered_iri(word), "{word}");
+        }
         assert_eq!(
             label_type_name("CD4-positive, alpha-beta T cell"),
             "CD4PositiveAlphaBetaTCell"

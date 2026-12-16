@@ -1,0 +1,13 @@
+{
+  "key": "1d1112f9780acb190984ff9a90d8272b2aeaf6afc9ce2d5ee5ea57293e63267d",
+  "model_requested": "google/gemini-3-flash-preview",
+  "model_used": "google/gemini-3-flash-preview",
+  "prompt_hash": "d03b8b60d4f1a77f1f4bb5274f789544a43ce76d82e44cace4839d7c04608b0c",
+  "content": "{\"entities\":[{\"id\":\"e1\",\"type\":\"Contract\",\"name\":\"Enterprise License Agreement\",\"properties\":{},\"evidence\":\"The Enterprise License Agreement was concluded between Tessaline Software Corp., based in Toronto, and Corvane Health GmbH on 14 January 2025.\",\"status\": \"superseded\"},{\"id\":\"e1\",\"type\":\"Contract\",\"name\":\"Enterprise License Agreement\",\"properties\":{},\"evidence\":\"The Enterprise License Agreement was concluded between Tessaline Software Corp., based in Toronto, and Corvane Health GmbH on 14 January 2025.\"}],\"relations\":[{\"type\":\"HAS_CLAUSE\",\"source_id\":\"e6\",\"target_id\":\"e9\",\"evidence\":\"Amendment No. 1 ... replaces Section 3.1 License Grant ... of the Enterprise License Agreement in full.\"},{\"type\":\"HAS_CLAUSE\",\"source_id\":\"e6\",\"target_id\":\"e10\",\"evidence\":\"Amendment No. 1 ... replaces ... Section 11 Limitation of Liability of the Enterprise License Agreement in full.\"}]}",
+  "prompt_tokens": 2419,
+  "cached_tokens": 0,
+  "completion_tokens": 215,
+  "latency_ms": 2589,
+  "reported_cost_usd": 0.0018545,
+  "recorded_at": "2026-12-16T14:21:27.587250+00:00"
+}

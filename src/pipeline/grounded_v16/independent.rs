@@ -601,6 +601,8 @@ pub fn apply_ko_adjudicate(
         prov.evidence = raw_sents.get(si).cloned();
         ir.entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             entity_type: ty,
             properties: props,

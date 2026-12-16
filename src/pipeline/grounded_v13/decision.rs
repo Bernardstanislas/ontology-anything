@@ -581,6 +581,8 @@ pub fn apply(
         };
         ir.relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: format!("rel_v13_{next_rel_num}"),
             relation_type: rel_ty.clone(),
             source_id: src_ent.id.clone(),

@@ -383,6 +383,8 @@ impl Builder<'_> {
         self.next += 1;
         self.out.entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: id.clone(),
             entity_type: ty.to_string(),
             properties: props,
@@ -410,6 +412,8 @@ impl Builder<'_> {
         let id = format!("tr{}", self.out.relations.len());
         self.out.relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             relation_type: rel.to_string(),
             source_id: src,

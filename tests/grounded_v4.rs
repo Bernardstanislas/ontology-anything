@@ -83,6 +83,8 @@ fn open_schema() -> OntologySchema {
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -96,6 +98,8 @@ fn open_schema() -> OntologySchema {
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -109,6 +113,8 @@ fn open_schema() -> OntologySchema {
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![
@@ -126,6 +132,7 @@ fn open_schema() -> OntologySchema {
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -141,6 +148,7 @@ fn open_schema() -> OntologySchema {
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -156,6 +164,7 @@ fn open_schema() -> OntologySchema {
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -171,6 +180,7 @@ fn open_schema() -> OntologySchema {
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
             RelationTypeDef {
                 iri: None,
@@ -186,6 +196,7 @@ fn open_schema() -> OntologySchema {
                 cardinality: None,
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             },
         ],
         constraints: vec![],

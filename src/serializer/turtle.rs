@@ -23,6 +23,7 @@ use super::json_ld::{xsd_range, Ns};
 use super::{fact_evidences, fact_locators, meta_pairs};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
+use crate::schema::turtle::{OBO_IN_OWL, SKOS};
 use crate::schema::ConstraintKind;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -151,6 +152,49 @@ fn provenance_pos(prov: &[crate::ir::Provenance]) -> [(String, Vec<String>); 2] 
     ]
 }
 
+/// `oa:factStatus` (`superseded` / `retracted`) and `oa:retractedReason` of a fact the
+/// source corrected or withdrew.
+fn status_pos(
+    status: Option<crate::ir::FactStatus>,
+    reason: Option<&str>,
+) -> Vec<(String, Vec<String>)> {
+    let Some(st) = status else {
+        return Vec::new();
+    };
+    vec![
+        ("oa:factStatus".into(), vec![literal(st.as_str())]),
+        (
+            "oa:retractedReason".into(),
+            reason.map(literal).into_iter().collect(),
+        ),
+    ]
+}
+
+/// What else a type goes by, in the predicates Meta Ontology Lean and OBO tools read: the
+/// label text its name was made from as `skos:prefLabel`, exact synonyms as names
+/// (`oboInOwl:hasExactSynonym`) and related ones as `oboInOwl:hasRelatedSynonym`, never as
+/// a name predicate.
+fn name_pos(
+    name: &str,
+    label: Option<&str>,
+    exact: &[String],
+    related: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let lits = |v: &[String]| v.iter().map(|x| literal(x)).collect::<Vec<_>>();
+    vec![
+        (
+            "skos:prefLabel".into(),
+            label
+                .filter(|l| *l != name)
+                .map(literal)
+                .into_iter()
+                .collect(),
+        ),
+        ("oboInOwl:hasExactSynonym".into(), lits(exact)),
+        ("oboInOwl:hasRelatedSynonym".into(), lits(related)),
+    ]
+}
+
 /// Writes one subject block: `subject p1 o1 , o2 ;\n    p2 o3 .`
 fn block(out: &mut String, subject: &str, pos: &[(String, Vec<String>)]) {
     let pos: Vec<&(String, Vec<String>)> = pos.iter().filter(|(_, o)| !o.is_empty()).collect();
@@ -177,6 +221,8 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         ("owl", OWL),
         ("xsd", XSD),
         ("sh", SH),
+        ("skos", SKOS),
+        ("oboInOwl", OBO_IN_OWL),
         ("oa", ns.vocab.as_str()),
         ("ent", ns.entity.as_str()),
         ("rel", ns.relation.as_str()),
@@ -261,6 +307,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         written.1 += prov[0].1.len();
         pos.extend(prov);
         pos.extend(lineage_pos(e.lineage.as_ref()));
+        pos.extend(status_pos(e.status, e.retracted_reason.as_deref()));
         if let Some(rels) = outgoing.get(e.id.as_str()) {
             let mut by_verb: Vec<(String, Vec<String>)> = Vec::new();
             for r in rels {
@@ -287,6 +334,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             && r.confidence.is_none()
             && r.properties.is_empty()
             && r.lineage.is_none()
+            && r.status.is_none()
         {
             continue;
         }
@@ -311,6 +359,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         written.1 += prov[0].1.len();
         pos.extend(prov);
         pos.extend(lineage_pos(r.lineage.as_ref()));
+        pos.extend(status_pos(r.status, r.retracted_reason.as_deref()));
         let stable = |id: &str| ids.get(id).cloned().unwrap_or_else(|| id.to_string());
         let rid = stable_relation_id(
             &r.relation_type,
@@ -345,6 +394,12 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             ("a".into(), vec!["rdfs:Class".into(), "owl:Class".into()]),
             ("rdfs:label".into(), vec![literal(&et.name)]),
         ];
+        pos.extend(name_pos(
+            &et.name,
+            et.label.as_deref(),
+            &et.synonyms,
+            &et.related_synonyms,
+        ));
         if let Some(d) = &et.description {
             pos.push(("rdfs:comment".into(), vec![literal(d)]));
         }
@@ -488,6 +543,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             ("a".into(), types),
             ("rdfs:label".into(), vec![literal(&rt.name)]),
         ];
+        pos.extend(name_pos(&rt.name, rt.label.as_deref(), &[], &[]));
         if !rt.disjoint_with.is_empty() {
             pos.push((
                 "owl:propertyDisjointWith".into(),
@@ -1140,6 +1196,8 @@ pub(crate) mod tests {
             provenance,
             confidence: None,
             lineage: None,
+            status: None,
+            retracted_reason: None,
         };
         ir.entities = vec![
             person(
@@ -1162,6 +1220,8 @@ pub(crate) mod tests {
             provenance: vec![prov(9, "Bo is Ann's son")],
             confidence: None,
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }];
         let ttl = serialize(&ir, DEFAULT_BASE_IRI);
         assert!(

@@ -250,6 +250,8 @@ mod tests {
             );
             Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: id.to_string(),
                 entity_type: ty.to_string(),
                 properties: props,

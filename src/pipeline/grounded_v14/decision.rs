@@ -492,6 +492,8 @@ pub fn is_grounded_name(norm_sents: &[Vec<char>], name: &str) -> Option<usize> {
     );
     let probe = Entity {
         lineage: Default::default(),
+        status: None,
+        retracted_reason: None,
         id: String::new(),
         entity_type: String::new(),
         properties: props,
@@ -554,6 +556,8 @@ fn is_nested_in_existing(
     );
     let probe = Entity {
         lineage: Default::default(),
+        status: None,
+        retracted_reason: None,
         id: String::new(),
         entity_type: String::new(),
         properties: cand_props,
@@ -723,6 +727,8 @@ pub fn apply_entity_decisions(
         let quote = raw_sents.get(sidx).cloned();
         ir.entities.push(Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             entity_type: final_ty,
             properties: props,
@@ -916,6 +922,8 @@ pub fn apply_relation_decisions(
         let quote = raw_sents.get(*sidx).cloned();
         ir.relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             relation_type: rt.clone(),
             source_id: src_id.clone(),

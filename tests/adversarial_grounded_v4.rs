@@ -93,6 +93,8 @@ fn schema() -> OntologySchema {
         synonyms: vec![],
         disjoint_with: Vec::new(),
         implied_name: false,
+        related_synonyms: Vec::new(),
+        label: None,
     };
     let rel = |n: &str, s: &str, t: &str| RelationTypeDef {
         iri: None,
@@ -108,6 +110,7 @@ fn schema() -> OntologySchema {
         cardinality: None,
         key_columns: Vec::new(),
         key_name: None,
+        label: None,
     };
     OntologySchema {
         entity_types: vec![ent("Person"), ent("Organization"), ent("Location")],

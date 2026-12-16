@@ -293,6 +293,8 @@ pub fn split_country_demonym_aliases(
         prov.evidence = raw_sents.get(sidx).cloned();
         let new_ent = Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: id.clone(),
             entity_type: "Location".to_string(),
             properties: props,
@@ -351,6 +353,8 @@ pub fn split_country_demonym_aliases(
                     p.evidence = raw_sents.get(ev_sent).cloned();
                     cloned_rels.push(Relation {
                         lineage: Default::default(),
+                        status: None,
+                        retracted_reason: None,
                         id: format!("rel_v17c_dem_{next_rel_id}"),
                         relation_type: r.relation_type.clone(),
                         source_id: new_src_id,
@@ -528,6 +532,8 @@ pub fn is_nested_same_type(
     );
     let probe = Entity {
         lineage: Default::default(),
+        status: None,
+        retracted_reason: None,
         id: String::new(),
         entity_type: cand_type.to_string(),
         properties: props,
@@ -619,6 +625,8 @@ pub fn build_coherent_relations(
         prov.evidence = raw_sents.get(sidx).cloned();
         out.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: format!("rel_v17c_{next_id}"),
             relation_type: rt.clone(),
             source_id: entities[si].id.clone(),
@@ -649,6 +657,8 @@ mod tests {
         );
         let org = Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: "e1".to_string(),
             entity_type: "Organization".to_string(),
             properties: props,
@@ -703,6 +713,8 @@ mod tests {
             schema: OntologySchema::default(),
             entities: vec![Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: "e1".to_string(),
                 entity_type: "Location".to_string(),
                 properties: props,

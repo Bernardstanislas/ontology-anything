@@ -62,6 +62,8 @@ impl ExtractionStrategy for CustomSinglePassStrategy {
             schema: options.ontology_schema.clone().unwrap_or_default(),
             entities: vec![Entity {
                 lineage: Default::default(),
+                status: None,
+                retracted_reason: None,
                 id: "custom_1".to_string(),
                 entity_type: "Custom".to_string(),
                 properties: props,
@@ -140,6 +142,8 @@ fn strict_schema() -> OntologySchema {
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
             EntityTypeDef {
                 iri: None,
@@ -153,6 +157,8 @@ fn strict_schema() -> OntologySchema {
                 synonyms: vec![],
                 disjoint_with: Vec::new(),
                 implied_name: false,
+                related_synonyms: Vec::new(),
+                label: None,
             },
         ],
         relation_types: vec![RelationTypeDef {
@@ -169,6 +175,7 @@ fn strict_schema() -> OntologySchema {
             cardinality: None,
             key_columns: Vec::new(),
             key_name: None,
+            label: None,
         }],
         constraints: vec![],
     }

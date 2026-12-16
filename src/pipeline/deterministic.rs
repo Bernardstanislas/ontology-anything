@@ -34,6 +34,8 @@ fn entity_def(name: &str) -> EntityTypeDef {
         subclass_of: None,
         disjoint_with: Vec::new(),
         implied_name: false,
+        related_synonyms: Vec::new(),
+        label: None,
     }
 }
 
@@ -52,6 +54,7 @@ fn relation_def(name: &str, source: &str, target: &str) -> RelationTypeDef {
         disjoint_with: Vec::new(),
         key_columns: Vec::new(),
         key_name: None,
+        label: None,
     }
 }
 
@@ -468,6 +471,8 @@ mod tests {
             provenance: vec![prov],
             confidence: Some(1.0),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }
     }
 
@@ -487,6 +492,8 @@ mod tests {
             provenance: vec![prov],
             confidence: Some(1.0),
             lineage: None,
+            status: None,
+            retracted_reason: None,
         }
     }
 

@@ -15,6 +15,8 @@ fn ent(id: &str, ty: &str, name: &str, aliases: &[&str]) -> Entity {
     props.insert("name".to_string(), Value::String(name.to_string()));
     Entity {
         lineage: Default::default(),
+        status: None,
+        retracted_reason: None,
         id: id.to_string(),
         entity_type: ty.to_string(),
         properties: props,

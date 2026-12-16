@@ -343,6 +343,7 @@ fn entity_from_columns(
                     disjoint_with: Vec::new(),
                     key_columns: Vec::new(),
                     key_name: None,
+                    label: None,
                 });
             }
             if let Some(cons) = c.get("constraints") {
@@ -424,6 +425,8 @@ fn entity_from_columns(
         subclass_of: None,
         disjoint_with: Vec::new(),
         implied_name: false,
+        related_synonyms: Vec::new(),
+        label: None,
     }
 }
 
@@ -1008,6 +1011,7 @@ fn relations_from_keys(
             subclass_of: None,
             disjoint_with: Vec::new(),
             key_name: composite.then(|| key.name.clone()),
+            label: None,
             key_columns,
         });
     }
@@ -1098,6 +1102,7 @@ fn apply_links(
                         disjoint_with: Vec::new(),
                         key_columns: Vec::new(),
                         key_name: None,
+                        label: None,
                     });
                 }
             }
@@ -1423,6 +1428,7 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                 disjoint_with: Vec::new(),
                 key_columns: Vec::new(),
                 key_name: None,
+                label: None,
             });
         }
     }

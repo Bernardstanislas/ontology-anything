@@ -371,6 +371,8 @@ mod tests {
         properties.insert("name".into(), Value::String(name.into()));
         Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             entity_type: ty.into(),
             properties,
@@ -383,6 +385,8 @@ mod tests {
     fn rel(id: &str, ty: &str, s: &str, t: &str) -> Relation {
         Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: id.into(),
             relation_type: ty.into(),
             source_id: s.into(),

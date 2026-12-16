@@ -1019,9 +1019,9 @@ struct Finished {
     report: Option<crate::serializer::loss_report::LossReport>,
 }
 
-/// Steps every strategy's result goes through, then serialization: known entities,
-/// schema.org IRIs for common types and the caller's source tags, applied once here so
-/// they work the same for every strategy.
+/// Steps every strategy's result goes through, then serialization: known entities, fact
+/// statuses of ended facts, schema.org IRIs for common types and the caller's source
+/// tags, applied once here so they work the same for every strategy.
 fn finish(ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Finished {
     finish_with_lineage(ir, options, None)
 }
@@ -1077,6 +1077,9 @@ fn prepare(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> crate:
     }
     // After known entities, which may rename ids: ends point at the ids written out.
     crate::ir::resolve_held_ends(&mut ir);
+    // A relation or entity version that ended where a newer one of its key starts is
+    // superseded, whatever strategy read it.
+    crate::pipeline::fact_status::settle(&mut ir);
     crate::schema::vocab::link_iris(&mut ir.schema);
     for w in &options.schema_warnings {
         if !ir.meta.warnings.contains(w) {

@@ -78,6 +78,8 @@ fn mk_ent(id: &str, ty: &str, name: &str, extra: serde_json::Value, ev: &str) ->
         provenance: vec![p],
         confidence: Some(0.9),
         lineage: None,
+        status: None,
+        retracted_reason: None,
     }
 }
 
@@ -108,6 +110,8 @@ fn mk_rel(
         provenance: vec![p],
         confidence: Some(0.85),
         lineage: None,
+        status: None,
+        retracted_reason: None,
     }
 }
 

@@ -2790,6 +2790,8 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
         .iter()
         .map(|p| Entity {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id: p.id.clone(),
             entity_type: p.ty.clone(),
             properties: p.props.clone(),
@@ -2810,6 +2812,8 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
         }
         relations.push(Relation {
             lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
             id,
             relation_type: r.ty.clone(),
             source_id: r.source.clone(),
