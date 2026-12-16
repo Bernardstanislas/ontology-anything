@@ -425,6 +425,12 @@ impl OntologyEngine {
         // Tables read without a model when there is no schema and no model to induce one:
         // offline at once; online when the model call fails (no key, no network).
         let mut parts = parts;
+        if options.ontology_schema.is_none()
+            && options.schema_mode == crate::schema::SchemaMode::Auto
+            && provider.name() == crate::provider::offline::OFFLINE_PROVIDER
+        {
+            skip_offline_prose(&mut parts, &filename);
+        }
         let tables = options.ontology_schema.is_none()
             && options.schema_mode == crate::schema::SchemaMode::Auto
             && crate::schema::table_induce::table_only(&parts);
@@ -518,7 +524,7 @@ impl OntologyEngine {
     #[allow(clippy::too_many_arguments)]
     async fn run_parts(
         self: &Arc<Self>,
-        parts: Vec<crate::preprocess::LocatedInput>,
+        mut parts: Vec<crate::preprocess::LocatedInput>,
         options: ExtractionOptions,
         provider: Arc<dyn ModelProvider>,
         strategy: Arc<dyn ExtractionStrategy>,
@@ -669,6 +675,10 @@ impl OntologyEngine {
         } else {
             Vec::new()
         };
+        let attachment_docs: Vec<(String, String)> = parts
+            .iter_mut()
+            .flat_map(|p| std::mem::take(&mut p.attachments))
+            .collect();
         let mut irs = Vec::with_capacity(n_parts);
         for (i, mut part) in parts.into_iter().enumerate() {
             // A file inside an archive is named in logs and prompts by its own path.
@@ -794,7 +804,14 @@ impl OntologyEngine {
             }
             irs.push(ir);
         }
-        let mut ir = match crate::ir::merge_parts(irs) {
+        let ir = match crate::ir::merge_parts(irs) {
+            Some(mut ir) if !attachment_docs.is_empty() => {
+                link_attachments(&mut ir, &attachment_docs);
+                Some(ir)
+            }
+            ir => ir,
+        };
+        let mut ir = match ir {
             Some(ir) => ir,
             None if !archive_failures.is_empty() => {
                 return Err(EngineError::InvalidMedia(format!(
@@ -1463,6 +1480,89 @@ fn structured_type_from_name(content_type: Option<String>, filename: &str) -> Op
     }
     let _ = filename;
     content_type
+}
+
+/// Offline without a schema, prose has nothing to read it: when the input also holds
+/// facts or tables (an e-mail's body beside its graph and attached CSV, a note in a ZIP
+/// of tables), its prose parts are skipped with a warning and the rest is read, tables
+/// included. Their warnings move to a kept part.
+fn skip_offline_prose(parts: &mut Vec<crate::preprocess::LocatedInput>, upload: &str) {
+    // A transcript's cue text restates its facts and is skipped later without a warning.
+    let reads_offline = |p: &crate::preprocess::LocatedInput| {
+        p.restates_prebuilt || crate::schema::table_induce::reads_offline(p)
+    };
+    let prose = parts.iter().filter(|p| !reads_offline(p)).count();
+    if prose == 0 || prose == parts.len() {
+        return;
+    }
+    let mut moved: Vec<String> = Vec::new();
+    parts.retain_mut(|p| {
+        if reads_offline(p) {
+            return true;
+        }
+        let f = p.file.clone().unwrap_or_else(|| upload.to_string());
+        warn!(file = %f, chunks = p.input.chunks.len(), "offline: prose skipped; no model to read it");
+        moved.append(&mut p.warnings);
+        moved.push(format!(
+            "{f}: prose not read (offline mode has no model; pass --schema to read it)"
+        ));
+        false
+    });
+    if let Some(first) = parts.first_mut() {
+        moved.append(&mut first.warnings);
+        first.warnings = moved;
+    }
+}
+
+/// Links every fact read from an e-mail attachment to that attachment's `Document`
+/// entity with `CONTAINS`. `docs` holds `(file, id)` pairs; a fact belongs to the
+/// attachment whose file is the longest one that names or contains its own file
+/// (`fwd.eml/globex.eml/orders.csv` belongs to `orders.csv` inside `globex.eml`).
+fn link_attachments(ir: &mut crate::ir::OntologyIR, docs: &[(String, String)]) {
+    let ids: std::collections::HashSet<&str> = ir.entities.iter().map(|e| e.id.as_str()).collect();
+    let mut links: Vec<crate::ir::Relation> = Vec::new();
+    for e in &ir.entities {
+        let best = e
+            .provenance
+            .iter()
+            .filter_map(|p| {
+                let f = p.doc.file.as_deref()?;
+                docs.iter()
+                    .filter(|(path, id)| {
+                        *id != e.id
+                            && (f == path
+                                || f.strip_prefix(path.as_str())
+                                    .is_some_and(|r| r.starts_with('/')))
+                    })
+                    .max_by_key(|(path, _)| path.len())
+                    .map(|d| (d, p))
+            })
+            .max_by_key(|((path, _), _)| path.len());
+        let Some(((_, doc), prov)) = best else {
+            continue;
+        };
+        if !ids.contains(doc.as_str()) {
+            continue;
+        }
+        links.push(crate::ir::Relation {
+            lineage: Default::default(),
+            status: None,
+            retracted_reason: None,
+            id: crate::ir::stable_relation_id("CONTAINS", doc, &e.id),
+            relation_type: "CONTAINS".to_string(),
+            source_id: doc.clone(),
+            target_id: e.id.clone(),
+            properties: Default::default(),
+            provenance: vec![prov.clone()],
+            confidence: Some(1.0),
+        });
+    }
+    info!(
+        attachments = docs.len(),
+        links = links.len(),
+        "attachment facts linked to their documents"
+    );
+    ir.relations.extend(links);
 }
 
 /// Sets `file` on every locator of a part read from inside an archive.

@@ -4,6 +4,8 @@ pub mod document;
 pub mod ffmpeg;
 pub mod image;
 pub mod locator;
+#[cfg(feature = "documents")]
+pub mod mail;
 pub mod parquet;
 #[cfg(feature = "documents")]
 pub mod structured;
@@ -336,6 +338,10 @@ pub struct LocatedInput {
     /// cue text, also in each `Utterance.text`). Offline without a schema there is
     /// nothing to read it with and nothing is lost, so it is skipped without a warning.
     pub restates_prebuilt: bool,
+    /// E-mail attachments of this part's message: `(path, id)` of each attachment's file
+    /// (`deal.eml/orders.csv`) and its `Document` entity. Every fact read from that file
+    /// is linked to the entity with `CONTAINS` once all parts are merged.
+    pub attachments: Vec<(String, String)>,
 }
 
 impl LocatedInput {
@@ -348,6 +354,7 @@ impl LocatedInput {
             file: None,
             warnings: Vec::new(),
             restates_prebuilt: false,
+            attachments: Vec::new(),
         }
     }
 
@@ -357,6 +364,7 @@ impl LocatedInput {
             && self.prebuilt.is_none()
             && self.file.is_none()
             && self.warnings.is_empty()
+            && self.attachments.is_empty()
     }
 }
 
@@ -442,7 +450,18 @@ pub(crate) fn parts_at(
         );
     }
     if let Some(format) = oa_convert::Format::from_mime(&detected_mime) {
-        return document::preprocess_document(data, format, cfg);
+        let mail = match format {
+            oa_convert::Format::Eml => Some(mail::MailKind::Eml),
+            oa_convert::Format::Msg => Some(mail::MailKind::Msg),
+            _ => None,
+        };
+        return match mail {
+            Some(kind) => mail::preprocess_mail(data, kind, file, cfg, walk),
+            None => document::preprocess_document(data, format, cfg),
+        };
+    }
+    if oa_convert::Kind::from_mime(&detected_mime) == Some(oa_convert::Kind::Mbox) {
+        return mail::preprocess_mail(data, mail::MailKind::Mbox, file, cfg, walk);
     }
     if let Some(kind) = oa_convert::Kind::from_mime(&detected_mime) {
         let decoded = text::decode_text(data, claimed_content_type)

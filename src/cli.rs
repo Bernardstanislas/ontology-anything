@@ -198,7 +198,9 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
-/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline)
+/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
+/// e-mail (`.eml`, `.msg`, mbox: people, messages and replies from the headers, each
+/// attachment read like a ZIP entry, the body skipped offline)
 /// and any of these compressed on its own (`.gz`, `.zst`, `.bz2`, `.xz`).
 pub fn reads_without_model(path: &Path) -> bool {
     #[cfg(feature = "documents")]
@@ -264,6 +266,10 @@ fn bytes_read_without_model(
         return bytes_read_without_model(&inner.data, inner_ct, inner_name.as_deref(), depth + 1);
     }
     crate::preprocess::structured::is_archive_mime(&mime)
+        || matches!(
+            oa_convert::Format::from_mime(&mime),
+            Some(oa_convert::Format::Eml | oa_convert::Format::Msg)
+        )
         || mime == crate::preprocess::structured::SQLITE_MIME
         || oa_convert::Kind::from_mime(&mime).is_some()
         || is_table_input(data, ct, name)

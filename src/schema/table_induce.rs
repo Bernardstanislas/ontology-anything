@@ -140,12 +140,21 @@ pub fn table_only(parts: &[LocatedInput]) -> bool {
         if p.prebuilt.is_some() || p.input.modality == Modality::Image {
             continue;
         }
-        if !is_table_part(p) && !super::tree_induce::is_tree_part(p) {
+        if !reads_offline(p) {
             return false;
         }
         tables += 1;
     }
     tables > 0
+}
+
+/// True when the part is read without a model: facts already read, a picture (skipped),
+/// a table or a nested document. Anything else is prose that needs a model or a schema.
+pub fn reads_offline(p: &LocatedInput) -> bool {
+    p.prebuilt.is_some()
+        || p.input.modality == Modality::Image
+        || is_table_part(p)
+        || super::tree_induce::is_tree_part(p)
 }
 
 /// Lower-case file stem: `data/Team Members.csv` -> `Team Members`; a compression

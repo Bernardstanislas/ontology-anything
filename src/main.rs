@@ -205,7 +205,9 @@ struct ExtractArgs {
     /// Pin the benchmark models and tuned regimes for reproducible runs (ignores --model)
     #[arg(long)]
     pin_models: bool,
-    /// Parse tables only and never call a model; prose beside a table is skipped with a warning
+    /// Parse tables only and never call a model; prose beside a table is skipped with a warning.
+    /// E-mail (.eml, .msg, mbox) works too: people, messages and replies come from the headers
+    /// and each attachment is read like a ZIP entry (`deal.eml/orders.csv`)
     #[arg(long)]
     offline: bool,
     /// Entities you already know (JSON or YAML list of {type, name, aliases, keys}): a
@@ -528,8 +530,8 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         return Err(
             "--offline needs --schema for prose: offline mode has no model to read it \
              with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL), nested JSON, YAML, \
-             TOML and XML documents, databases, code, subtitles and archives work without \
-             one; for prose pass the types to extract (see examples/team.schema.yaml)"
+             TOML and XML documents, databases, code, subtitles, e-mail (.eml, .msg, \
+             mbox) and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),
         );
     }
