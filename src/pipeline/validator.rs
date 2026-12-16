@@ -1153,6 +1153,34 @@ mod tests {
     }
 
     #[test]
+    fn composite_unique_checks_values_together() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Seat", "properties": {
+                "room": {"type": "string"}, "seat_no": {"type": "integer"}}}],
+            "constraints": [{"kind": "unique", "target": "Seat",
+                             "params": {"properties": ["room", "seat_no"]}}]
+        }))
+        .unwrap();
+        s.validate()
+            .expect("a unique rule over two properties is valid");
+        let ents = vec![
+            ent("s1", "Seat", json!({"room": "A", "seat_no": 1})),
+            ent("s2", "Seat", json!({"room": "A", "seat_no": 2})),
+            ent("s3", "Seat", json!({"room": "B", "seat_no": 1})),
+            ent("s4", "Seat", json!({"room": "a", "seat_no": 1})),
+            ent("s5", "Seat", json!({"room": "A"})),
+        ];
+        let v = validate_graph(&s, SchemaMode::Strict, &ents, &[]);
+        let ids: Vec<&str> = v
+            .iter()
+            .filter(|v| v.code == "CONSTRAINT_UNIQUE")
+            .map(|v| v.item_id.as_str())
+            .collect();
+        // Only s4 repeats both values of s1; one shared value alone is no conflict.
+        assert_eq!(ids, ["s4"], "{v:#?}");
+    }
+
+    #[test]
     fn schema_with_constraints_and_cardinality_validates() {
         shop_schema().validate().unwrap();
         let mut bad = shop_schema();

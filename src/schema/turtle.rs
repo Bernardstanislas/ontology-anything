@@ -2145,4 +2145,47 @@ mod tests {
         );
         assert!(!w.iter().any(|x| x.contains("Asymmetric")), "{w:?}");
     }
+
+    #[test]
+    fn obo_labels_name_terms_and_the_index_keeps_file_order() {
+        let ttl = r#"
+@prefix obo: <http://purl.obolibrary.org/obo/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix oio: <http://www.geneontology.org/formats/oboInOwl#> .
+obo:CL_0000000 a owl:Class ; rdfs:label "cell" ; rdfs:comment "a comment" ;
+    obo:IAO_0000115 "the definition" ; oio:hasNarrowSynonym "n" ; oio:hasExactSynonym "e" .
+obo:GO_0005623 a owl:Class ; rdfs:label "cell" .
+obo:CL_0000001 a owl:Class ; rdfs:subClassOf obo:CL_0000000 .
+"#;
+        let triples = parse_terms(ttl).unwrap();
+        let idx = Index::new(&triples);
+        let cell = Term::Iri("http://purl.obolibrary.org/obo/CL_0000000".into());
+        let order: Vec<String> = idx.about(&cell).map(|(_, p, _)| local_name(p)).collect();
+        assert_eq!(
+            order,
+            [
+                "type",
+                "label",
+                "comment",
+                "IAO_0000115",
+                "hasNarrowSynonym",
+                "hasExactSynonym"
+            ]
+        );
+        let (s, _) = schema_from_triples(triples.clone(), "Turtle").unwrap();
+        let names: Vec<&str> = s.entity_types.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Cell", "Cell_GO_0005623", "CL_0000001"]);
+        let c = &s.entity_types[0];
+        assert_eq!(c.description.as_deref(), Some("the definition"));
+        // Exact before narrow, whatever the file order.
+        assert_eq!(c.synonyms, ["e", "n"]);
+        assert_eq!(s.entity_types[2].subclass_of.as_deref(), Some("Cell"));
+        assert!(is_obo_iri("http://purl.obolibrary.org/obo/BFO_0000050"));
+        assert!(!is_obo_iri("http://example.org/obo#CL_1"));
+        assert_eq!(
+            label_type_name("CD4-positive, alpha-beta T cell"),
+            "CD4PositiveAlphaBetaTCell"
+        );
+    }
 }
