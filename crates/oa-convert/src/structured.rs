@@ -1,6 +1,6 @@
 //! Structured text inputs whose facts are read without a model: source code, Jupyter
 //! notebooks, chat exports (Slack, Discord, KakaoTalk, WhatsApp), iCalendar, vCard,
-//! GeoJSON and GPX. [`sniff_text`] tells them apart by content (code by its MIME type
+//! GeoJSON, GPX and subtitles (SRT, WebVTT, SBV). [`sniff_text`] tells them apart by content (code by its MIME type
 //! or extension), and [`extract`] reads one into a [`Graph`].
 
 use tracing::{debug, info};
@@ -80,6 +80,8 @@ pub enum Kind {
     Mbox,
     Feed,
     BibTex,
+    /// SubRip, WebVTT or YouTube SBV subtitles and meeting transcripts.
+    Subtitle,
 }
 
 /// File extensions of each kind, with the MIME type the engine uses for it.
@@ -121,6 +123,9 @@ pub const EXTENSIONS: &[(&str, &str)] = &[
     ("rss", "application/rss+xml"),
     ("atom", "application/atom+xml"),
     ("bib", "application/x-bibtex"),
+    ("vtt", "text/vtt"),
+    ("srt", "application/x-subrip"),
+    ("sbv", "text/x-sbv"),
 ];
 
 impl Kind {
@@ -152,6 +157,7 @@ impl Kind {
             Kind::Mbox => "application/mbox",
             Kind::Feed => "application/rss+xml",
             Kind::BibTex => "application/x-bibtex",
+            Kind::Subtitle => "text/vtt",
         }
     }
 
@@ -173,6 +179,7 @@ impl Kind {
             Kind::Mbox => "mbox",
             Kind::Feed => "feed",
             Kind::BibTex => "bibtex",
+            Kind::Subtitle => "subtitle",
         }
     }
 
@@ -216,6 +223,12 @@ impl Kind {
             "application/mbox" => Kind::Mbox,
             "application/rss+xml" | "application/atom+xml" => Kind::Feed,
             "application/x-bibtex" | "text/x-bibtex" => Kind::BibTex,
+            "text/vtt"
+            | "application/x-subrip"
+            | "text/x-subrip"
+            | "application/x-srt"
+            | "text/srt"
+            | "text/x-sbv" => Kind::Subtitle,
             _ => return None,
         })
     }
@@ -261,7 +274,9 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
         return None;
     }
     let plain = c.is_empty() || c == "text/plain";
-    let kind = if head.starts_with('{') || head.starts_with('[') {
+    let kind = if (plain || starts_with_ci(head, "WEBVTT")) && crate::subtitle::sniff(head) {
+        Some(Kind::Subtitle)
+    } else if head.starts_with('{') || head.starts_with('[') {
         crate::chat::sniff_json(head)
             .or_else(|| crate::geo::sniff_geojson(head).then_some(Kind::GeoJson))
             .or_else(|| crate::notebook::sniff(head).then_some(Kind::Ipynb))
@@ -343,6 +358,7 @@ pub fn extract(text: &str, kind: Kind, file: Option<&str>) -> crate::Result<Extr
         Kind::Mbox => crate::mbox::convert(text)?,
         Kind::Feed => crate::feed::convert(text, file)?,
         Kind::BibTex => crate::bibtex::convert(text)?,
+        Kind::Subtitle => crate::subtitle::convert(text, file)?,
     };
     if let Some(f) = file.filter(|f| !f.is_empty()) {
         out.graph.set_file(f);

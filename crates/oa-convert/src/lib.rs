@@ -43,6 +43,7 @@ mod ppt;
 mod rtf;
 pub mod sqlite;
 pub mod structured;
+pub mod subtitle;
 mod xls;
 mod xml;
 mod zipx;
@@ -234,6 +235,12 @@ pub struct Locator {
     /// bottom-left corner, when the page's drawing commands tell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_bbox: Option<[u32; 4]>,
+    /// Start of a subtitle or transcript cue, in milliseconds from the recording start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    /// End of that cue, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
 }
 
 impl Locator {
@@ -273,11 +280,29 @@ impl Locator {
             self.file.as_deref(),
             self.cell,
             self.line,
-            self.timestamp.as_deref(),
+            match self.start_ms {
+                // A cue: its time span stands for the timestamp.
+                Some(s) => Some(media_span(s, self.end_ms)),
+                None => self.timestamp.clone(),
+            }
+            .as_deref(),
             self.thread.as_deref(),
             self.pointer.as_deref(),
         );
         parts.join(", ")
+    }
+}
+
+/// A media time span such as `00:00:05-00:00:08` (whole seconds), or the start alone
+/// when the end is missing or not after it.
+pub fn media_span(start_ms: u64, end_ms: Option<u64>) -> String {
+    let hms = |ms: u64| {
+        let s = ms / 1000;
+        format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    };
+    match end_ms.filter(|e| *e > start_ms) {
+        Some(e) => format!("{}-{}", hms(start_ms), hms(e)),
+        None => hms(start_ms),
     }
 }
 

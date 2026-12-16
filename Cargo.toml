@@ -14,11 +14,20 @@ exclude = ["datasets/gold/", "docs/assets/", "target/"]
 [workspace]
 members = [".", "crates/oa-convert"]
 
+# The converter parses large inputs (a 20,000-cue transcript, a 500-page PDF) and every
+# fact id is a BLAKE3 hash; unoptimized, both are 5 to 10x slower in tests and debug
+# runs. Release builds are unchanged.
+[profile.dev.package.oa-convert]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 3
+
 [features]
 default = ["documents"]
 # PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, MBOX, ODT, ODS, ODP, RTF, ZIP/TAR/TAR.GZ,
 # SQLite, SQL, source code, notebooks, chat exports, calendars, contacts, feeds, BibTeX,
-# GeoJSON, GPX and KML input through the `oa-convert` crate.
+# GeoJSON, GPX, KML and subtitles (SRT, WebVTT, SBV) input through the `oa-convert` crate.
 documents = ["dep:oa-convert"]
 
 [lib]

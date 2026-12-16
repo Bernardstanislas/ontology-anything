@@ -25,6 +25,7 @@ pub(crate) fn to_doc(l: &oa_convert::Locator) -> DocLocator {
         pointer: l.pointer.clone(),
         image: l.image,
         image_bbox: l.image_bbox,
+        span_ms: l.start_ms.map(|s| [s, l.end_ms.unwrap_or(s)]),
     }
 }
 
@@ -84,7 +85,7 @@ impl TextPart {
         };
         for c in &mut input.chunks {
             if let Some(l) = c.provenance.char_start.and_then(|s| map.at_char(s)) {
-                c.provenance.doc = l.clone();
+                c.provenance.set_doc(l.clone());
             }
         }
         Ok(LocatedInput::new(input, Some(map)))

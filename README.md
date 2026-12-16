@@ -210,6 +210,7 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 | Databases & SQL | SQLite 3 (`.sqlite`, `.sqlite3`, `.db`), SQL (`.sql`) | Table (`sheet`) and row or line. Pure-Rust B-tree reader extracts tables, rows, views and declared foreign-key relations with zero model calls. |
 | Source code | Python, JavaScript, TypeScript, Rust, Go, Java, C, C++, C#, Kotlin, Swift | File and line. Modules, classes, functions, `EXTENDS`, `CALLS` and `IMPORTS` come from a built-in parser with zero model calls. |
 | Chat exports | Slack (export JSON), Discord (DiscordChatExporter JSON), Telegram (Desktop JSON), KakaoTalk (PC, mobile and macOS CSV, Korean and English), WhatsApp (Android, iOS and ISO dates) | File, line, message time and thread. Speakers, messages, replies and threads with zero model calls. |
+| Subtitles & transcripts | SRT, WebVTT (`.vtt`, Teams `<v Name>` voices), YouTube SBV, from Zoom, Teams, Google Meet, YouTube and Whisper | File, cue line and time span (`start_ms`, `end_ms`; `_locator` reads `00:00:05-00:00:08`). Speakers, utterances, `SPOKE`, `PART_OF` and `NEXT` with zero model calls; with `--offline --schema`, facts in the spoken text keep their cue's time. |
 | Calendars, contacts | ICS (`VEVENT`, `VTODO`), vCard (including Quoted-Printable) | File and line. Events, tasks, organizers, attendees, places, people, organizations and titles with zero model calls. |
 | Feeds & citations | RSS 2.0, Atom, BibTeX (`.bib`) | File, line and timestamp. Feeds, articles, publications, authors, venues, publishers and topics with zero model calls. |
 | Notebooks | Jupyter `.ipynb` | Cell and line. Code cells go through the code parser, Markdown cells through the model. |
@@ -219,7 +220,7 @@ ontology-anything skill install --dir /custom/path # any other skills folder
 | Audio | WAV, MP3, M4A, OGG, Opus, FLAC | Timestamps |
 | Video | MP4, MOV, WebM, MKV, OGV | Keyframe and timestamps |
 
-Each provenance records where the fact came from (`page`, `image`, `image_bbox`, `slide`, `sheet`, `cell_range`, `paragraph`, `chapter`, `section`, `file`, `line`, `cell`, `timestamp`, `thread`, `pointer`), and every output format includes it, down to `_locator` for auto-ontology-mcp. The [`oa-convert`](crates/oa-convert) crate reads the documents. It is pure Rust and needs no system libraries. With `--offline` there is no vision model, so pictures inside a document are skipped, the text is still read, and `meta.warnings` says how many were skipped.
+Each provenance records where the fact came from (`page`, `image`, `image_bbox`, `slide`, `sheet`, `cell_range`, `paragraph`, `chapter`, `section`, `file`, `line`, `cell`, `timestamp`, `thread`, `pointer`, `start_ms`, `end_ms`), and every output format includes it, down to `_locator` for auto-ontology-mcp. The [`oa-convert`](crates/oa-convert) crate reads the documents. It is pure Rust and needs no system libraries. With `--offline` there is no vision model, so pictures inside a document are skipped, the text is still read, and `meta.warnings` says how many were skipped.
 
 ### Use the converter on its own
 
