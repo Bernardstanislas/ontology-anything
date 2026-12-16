@@ -578,6 +578,24 @@ pub(crate) struct UniqueConflict {
     pub first_name: Option<String>,
 }
 
+/// Entities and relations that break a `less_than` constraint (`CONSTRAINT_LESS_THAN`),
+/// one violation per item.
+pub(crate) fn find_less_than_breaks(
+    schema: &OntologySchema,
+    entities: &[Entity],
+    relations: &[Relation],
+) -> Vec<ValidationViolation> {
+    let mut out = Vec::new();
+    for c in schema
+        .constraints
+        .iter()
+        .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::LessThan))
+    {
+        check_constraint(schema, c, entities, relations, &mut out);
+    }
+    out
+}
+
 /// Finds entities and relations that violate any `unique` constraint (including subtypes).
 pub(crate) fn find_unique_conflicts(
     schema: &OntologySchema,
@@ -1022,6 +1040,37 @@ fn check_constraint(
                 }
             }
         }
+        ConstraintKind::LessThan => {
+            let (Some(p), Some(o)) = (prop, c.less_than_other()) else {
+                return;
+            };
+            let or_equals = c.less_than_or_equals();
+            let values = |v: Option<&'_ Value>| -> Vec<Value> {
+                match v {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(a)) => a.iter().filter(|x| !x.is_null()).cloned().collect(),
+                    Some(x) => vec![x.clone()],
+                }
+            };
+            for (k, id, props) in items_of(schema, ty, entities, relations) {
+                let (lo, hi) = (values(props.get(p)), values(props.get(o)));
+                let broken = lo
+                    .iter()
+                    .flat_map(|a| hi.iter().map(move |b| (a, b)))
+                    .find(|(a, b)| !less_than_holds(a, b, or_equals));
+                if let Some((a, b)) = broken {
+                    out.push(violation(
+                        k,
+                        id,
+                        "CONSTRAINT_LESS_THAN",
+                        format!(
+                            "'{ty}.{p}' value {a} is not less than {}'{o}' value {b}",
+                            if or_equals { "or equal to " } else { "" }
+                        ),
+                    ));
+                }
+            }
+        }
         ConstraintKind::RelationCount => {
             let Some(rel) = c.params.get("relation").and_then(Value::as_str) else {
                 return;
@@ -1075,6 +1124,75 @@ fn check_constraint(
                 }
             }
         }
+    }
+}
+
+/// A value as `less_than` compares it: numbers and ISO dates / date-times as values,
+/// booleans as `false < true`, other text as text.
+#[derive(Debug, PartialEq, PartialOrd)]
+enum Ordered {
+    Number(f64),
+    Boolean(bool),
+    Date(chrono::NaiveDate),
+    DateTime(chrono::NaiveDateTime),
+    /// A date-time with a `Z` or `+09:00` offset, as a UTC instant.
+    Instant(chrono::DateTime<chrono::Utc>),
+    Text(String),
+}
+
+fn ordered(v: &Value) -> Option<Ordered> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+    Some(match v {
+        Value::Number(n) => Ordered::Number(n.as_f64()?),
+        Value::Bool(b) => Ordered::Boolean(*b),
+        Value::String(s) => {
+            let t = s.trim();
+            let b = t.as_bytes();
+            let iso_day = b.len() >= 10
+                && b[..4].iter().all(u8::is_ascii_digit)
+                && b[4] == b'-'
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[7] == b'-'
+                && b[8..10].iter().all(u8::is_ascii_digit);
+            if iso_day && b.len() == 10 {
+                match NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+                    Ok(d) => Ordered::Date(d),
+                    Err(_) => Ordered::Text(s.clone()),
+                }
+            } else if iso_day && matches!(b[10], b'T' | b't' | b' ') {
+                if let Ok(i) = DateTime::parse_from_rfc3339(&t.replacen(' ', "T", 1)) {
+                    Ordered::Instant(i.with_timezone(&Utc))
+                } else if let Some(d) = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
+                    .iter()
+                    .find_map(|f| NaiveDateTime::parse_from_str(&t.replacen(' ', "T", 1), f).ok())
+                {
+                    Ordered::DateTime(d)
+                } else {
+                    Ordered::Text(s.clone())
+                }
+            } else {
+                Ordered::Text(s.clone())
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// True when `a < b` (`or_equals`: `a <= b`) under the `less_than` rule. Values of
+/// different kinds (a number and a date, a date and a date-time) cannot be compared, and
+/// that breaks the rule, as SPARQL's `<` and Meta Ontology Lean's `sh:lessThan` do.
+pub(crate) fn less_than_holds(a: &Value, b: &Value, or_equals: bool) -> bool {
+    use std::cmp::Ordering;
+    let (Some(x), Some(y)) = (ordered(a), ordered(b)) else {
+        return false;
+    };
+    if std::mem::discriminant(&x) != std::mem::discriminant(&y) {
+        return false;
+    }
+    match x.partial_cmp(&y) {
+        Some(Ordering::Less) => true,
+        Some(Ordering::Equal) => or_equals,
+        _ => false,
     }
 }
 
@@ -1197,6 +1315,38 @@ mod tests {
             json!({"id": id, "type": ty, "source_id": s, "target_id": t, "properties": props}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn less_than_compares_numbers_dates_and_text_and_breaks_on_mixed_kinds() {
+        let lt = |a: Value, b: Value| less_than_holds(&a, &b, false);
+        let le = |a: Value, b: Value| less_than_holds(&a, &b, true);
+        // Numbers by value, not as text.
+        assert!(lt(json!(9), json!(10)));
+        assert!(lt(json!(1.5), json!(2)));
+        assert!(!lt(json!(10), json!(10)));
+        assert!(le(json!(10), json!(10)));
+        // ISO dates and date-times by value, offsets as instants.
+        assert!(lt(json!("2024-01-31"), json!("2024-02-01")));
+        assert!(!lt(json!("2024-07-01"), json!("2024-06-30")));
+        assert!(lt(json!("2024-01-01T09:00:00"), json!("2024-01-01T10:00")));
+        assert!(lt(
+            json!("2024-01-01T10:00:00+09:00"),
+            json!("2024-01-01T02:00:00Z")
+        ));
+        // Other text as text; booleans false < true.
+        assert!(lt(json!("alpha"), json!("beta")));
+        assert!(lt(json!(false), json!(true)));
+        // Values that cannot be compared break the rule.
+        assert!(!le(json!("2024-01-01"), json!("2024-01-01T00:00:00")));
+        assert!(!le(json!(5), json!("10")));
+        assert!(!le(
+            json!("2024-01-01T00:00:00Z"),
+            json!("2024-01-02T00:00:00")
+        ));
+        assert!(!le(json!({"a": 1}), json!(1)));
+        // `2024-02-30` is not on the calendar: it compares as text, against a date it breaks.
+        assert!(!le(json!("2024-02-30"), json!("2024-03-01")));
     }
 
     #[test]

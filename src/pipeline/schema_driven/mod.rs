@@ -56,7 +56,8 @@ use crate::pipeline::grounded_v3::structured_ext;
 use crate::pipeline::grounded_v5::borrow_full_text;
 use crate::pipeline::validator::{
     find_asymmetric_pairs, find_disjoint_conflicts, find_disjoint_relation_pairs,
-    find_unique_conflicts, in_range, validate_graph, DisjointConflict, UniqueConflict,
+    find_less_than_breaks, find_unique_conflicts, in_range, validate_graph, DisjointConflict,
+    UniqueConflict,
 };
 use crate::pipeline::PipelineContext;
 use crate::preprocess::{MultimodalChunk, PreprocessedInput};
@@ -3505,6 +3506,53 @@ pub async fn extract(
                         label,
                         HeldReason::SchemaViolation,
                         r.provenance.first().cloned(),
+                        ctx,
+                    );
+                } else {
+                    run.relations.push(r);
+                }
+            }
+        }
+
+        // A fact whose values break a `less_than` rule (a start after its end) is held,
+        // since which of the two values is wrong is not known; its relations go with it.
+        let ordered = find_less_than_breaks(&schema_for_run, &run.entities, &run.relations);
+        if !ordered.is_empty() {
+            info!(file = %ctx.filename, count = ordered.len(), "facts breaking a less_than rule held as schema_violation");
+            let by_id: HashMap<&str, &str> = ordered
+                .iter()
+                .map(|v| (v.item_id.as_str(), v.message.as_str()))
+                .collect();
+            let detail = |msg: &str| Some(json!({"code": "CONSTRAINT_LESS_THAN", "message": msg}));
+            let prev_ents = std::mem::take(&mut run.entities);
+            let mut kept = Vec::with_capacity(prev_ents.len());
+            for e in &prev_ents {
+                if let Some(msg) = by_id.get(e.id.as_str()) {
+                    let name = e.display_name().unwrap_or_else(|| e.id.clone());
+                    run.hold_with(
+                        "entity",
+                        &e.entity_type,
+                        name,
+                        HeldReason::SchemaViolation,
+                        e.provenance.first().cloned(),
+                        detail(msg),
+                        ctx,
+                    );
+                } else {
+                    kept.push(e.clone());
+                }
+            }
+            run.entities = kept;
+            let live: HashSet<String> = run.entities.iter().map(|e| e.id.clone()).collect();
+            let rels = std::mem::take(&mut run.relations);
+            for r in rels {
+                let own = by_id.get(r.id.as_str()).copied();
+                if own.is_some() || !live.contains(&r.source_id) || !live.contains(&r.target_id) {
+                    run.hold_relation_with(
+                        &r,
+                        &prev_ents,
+                        HeldReason::SchemaViolation,
+                        own.and_then(detail),
                         ctx,
                     );
                 } else {
