@@ -1,0 +1,20 @@
+@prefix : <http://example.org/kin#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<http://example.org/kin> a owl:Ontology .
+
+:Person a owl:Class .
+
+:hasParent a owl:ObjectProperty , owl:AsymmetricProperty ;
+    rdfs:domain :Person ; rdfs:range :Person ;
+    owl:propertyDisjointWith :hasChild .
+:hasChild a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person .
+:hasBrother a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person .
+:hasSpouse a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person .
+:hasUncle a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person ;
+    owl:propertyChainAxiom ( :hasParent :hasBrother ) .
+:hasGreatUncle a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person ;
+    owl:propertyChainAxiom ( :hasParent :hasParent :hasBrother ) .
+
+[] a owl:AllDisjointProperties ; owl:members ( :hasSpouse :hasParent :hasBrother ) .

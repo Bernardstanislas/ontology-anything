@@ -335,3 +335,116 @@ fn strict_output_has_only_declared_properties_and_key_attributes_are_keys() {
         .collect();
     assert_eq!(keys, ["accountNo"], "{doc}");
 }
+
+/// MOL-83 rules in a meta-ontology `exportOaSchema` document: relation `disjoint_with`
+/// (`Rule.disjProp`), a `property_chain` constraint (`Rule.chain`) and an `asymmetric`
+/// constraint. They load with no warning through `schema_from_value`,
+/// `ExtractionOptions::parse` and CLI `--schema`, stay in the `property_graph` schema, and
+/// read back from that output unchanged. A relation stated twice (two endpoint pairs)
+/// keeps the `disjoint_with` of both statements.
+#[test]
+fn meta_ontology_chain_disjoint_and_asymmetric_rules_load_and_round_trip() {
+    use ontology_engine::schema::ExtractionOptions;
+
+    let schema = serde_json::json!({
+        "name": "meta_ontology_shared_schema",
+        "version": "0.1.0",
+        "entity_types": [
+            {"name": "Agent", "attributes": [{"name": "name", "data_type": "string", "is_key": true}]},
+            {"name": "Person", "subclass_of": "Agent", "attributes": [{"name": "name", "data_type": "string", "is_key": true}]},
+            {"name": "Robot", "subclass_of": "Agent", "attributes": [{"name": "name", "data_type": "string", "is_key": true}]}
+        ],
+        "relation_types": [
+            {"name": "hasParent", "source": "Person", "target": "Person", "disjoint_with": ["hasChild"]},
+            {"name": "hasParent", "source": "Robot", "target": "Robot", "disjoint_with": ["hasSpouse"]},
+            {"name": "hasChild", "source": "Person", "target": "Person"},
+            {"name": "hasSpouse", "source": "Person", "target": "Person"},
+            {"name": "hasBrother", "source": "Person", "target": "Person"},
+            {"name": "hasUncle", "source": "Person", "target": "Person"}
+        ],
+        "constraints": [
+            {"kind": "property_chain", "target": "hasUncle", "params": {"chain": ["hasParent", "hasBrother"]}},
+            {"kind": "asymmetric", "target": "hasParent"}
+        ]
+    });
+    let (loaded, w, _) = ontology_engine::schema::load::schema_from_value(&schema, false).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    loaded.validate().unwrap();
+    let parent = loaded
+        .relation_types
+        .iter()
+        .find(|r| r.name == "hasParent")
+        .unwrap();
+    assert_eq!(parent.disjoint_with, ["hasChild", "hasSpouse"]);
+    assert!(loaded.are_relations_disjoint("hasSpouse", "hasParent"));
+
+    let parsed = ExtractionOptions::parse(
+        &serde_json::json!({"schema_mode": "strict", "ontology_schema": schema}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        parsed.schema_warnings.is_empty(),
+        "{:?}",
+        parsed.schema_warnings
+    );
+    parsed.validate().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mol83.json");
+    std::fs::write(&file, schema.to_string()).unwrap();
+    let csv = dir.path().join("people.csv");
+    std::fs::write(&csv, "name\nAda\n").unwrap();
+    let args = |s: &std::path::Path| {
+        vec![
+            "--schema".to_string(),
+            s.to_str().unwrap().to_string(),
+            "--offline".into(),
+            "-m".into(),
+            "strict".into(),
+        ]
+    };
+    let a = args(&file);
+    let out = extract(&csv, &a.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("not read") && !stderr.contains("schema:"),
+        "{stderr}"
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(warnings(&doc).is_empty(), "{}", warnings(&doc));
+    let rels = doc["schema"]["relation_types"].as_array().unwrap();
+    let pg_parent = rels.iter().find(|r| r["name"] == "hasParent").unwrap();
+    assert_eq!(
+        pg_parent["disjoint_with"],
+        serde_json::json!(["hasChild", "hasSpouse"])
+    );
+    // Empty `disjoint_with` is left out, as the contract fixtures pin.
+    let child = rels.iter().find(|r| r["name"] == "hasChild").unwrap();
+    assert!(child.get("disjoint_with").is_none(), "{child}");
+    // An absent `params` is written as `null`.
+    assert_eq!(
+        doc["schema"]["constraints"],
+        serde_json::json!([
+            {"kind": "property_chain", "target": "hasUncle", "params": {"chain": ["hasParent", "hasBrother"]}},
+            {"kind": "asymmetric", "target": "hasParent", "params": null}
+        ])
+    );
+
+    let again = dir.path().join("round_trip.json");
+    std::fs::write(&again, doc["schema"].to_string()).unwrap();
+    let back = run(
+        &csv,
+        &args(&again).iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert!(warnings(&back).is_empty(), "{}", warnings(&back));
+    assert_eq!(
+        back["schema"]["relation_types"],
+        doc["schema"]["relation_types"]
+    );
+    assert_eq!(back["schema"]["constraints"], doc["schema"]["constraints"]);
+}

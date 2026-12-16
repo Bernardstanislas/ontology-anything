@@ -387,8 +387,40 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         }) {
             types.push(json!("owl:IrreflexiveProperty"));
         }
+        if ir.schema.constraints.iter().any(|c| {
+            ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Asymmetric)
+                && c.target == rt.name
+        }) {
+            types.push(json!("owl:AsymmetricProperty"));
+        }
         p.insert("@type".into(), Value::Array(types));
         p.insert("rdfs:label".into(), json!(rt.name));
+        if !rt.disjoint_with.is_empty() {
+            let disjoints: Vec<Value> = rt
+                .disjoint_with
+                .iter()
+                .map(|d| json!({"@id": own_verb(d)}))
+                .collect();
+            p.insert("owl:propertyDisjointWith".into(), Value::Array(disjoints));
+        }
+        let chains: Vec<Value> = ir
+            .schema
+            .constraints
+            .iter()
+            .filter(|c| {
+                ConstraintKind::parse(&c.kind) == Some(ConstraintKind::PropertyChain)
+                    && c.target == rt.name
+            })
+            .map(|c| c.chain())
+            .filter(|ch| ch.len() >= 2)
+            .map(|ch| {
+                let items: Vec<Value> = ch.iter().map(|r| json!({"@id": own_verb(r)})).collect();
+                json!({ "@list": items })
+            })
+            .collect();
+        if !chains.is_empty() {
+            p.insert("owl:propertyChainAxiom".into(), Value::Array(chains));
+        }
         if let Some(d) = &rt.description {
             p.insert("rdfs:comment".into(), json!(d));
         }
@@ -666,5 +698,117 @@ mod tests {
             .constraints
             .iter()
             .any(|c| c.kind == "irreflexive" && c.target == "MENTORS"));
+    }
+
+    fn kin_ir() -> OntologyIR {
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person", "properties": {"name": {"type": "string"}}}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person",
+                 "iri": "http://example.org/kin#hasParent", "disjoint_with": ["HAS_CHILD", "HAS_SPOUSE"]},
+                {"name": "HAS_CHILD", "source": "Person", "target": "Person"},
+                {"name": "HAS_SPOUSE", "source": "Person", "target": "Person"},
+                {"name": "HAS_BROTHER", "source": "Person", "target": "Person"},
+                {"name": "HAS_UNCLE", "source": "Person", "target": "Person",
+                 "iri": "http://example.org/kin#hasUncle"},
+                {"name": "HAS_GREAT_UNCLE", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [
+                {"kind": "asymmetric", "target": "HAS_PARENT"},
+                {"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_BROTHER"]}},
+                {"kind": "property_chain", "target": "HAS_GREAT_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_PARENT", "HAS_BROTHER"]}}
+            ]
+        }))
+        .unwrap();
+        schema.validate().unwrap();
+        let meta: crate::ir::ExtractionMeta = serde_json::from_value(json!({
+            "input_modality": "text", "schema_mode": "strict", "extraction_strategy": "test",
+            "cache_hit": false, "provider": "test", "model_used": "test", "elapsed_ms": 0
+        }))
+        .unwrap();
+        OntologyIR {
+            meta,
+            schema,
+            entities: Vec::new(),
+            relations: Vec::new(),
+            proposed_extensions: crate::ir::ProposedExtensions::default(),
+            source: crate::ir::SourceMetadata::default(),
+            passages: Vec::new(),
+            glossary: Vec::new(),
+            held: Vec::new(),
+        }
+    }
+
+    /// The relation rules of a schema read back: sorted `disjoint_with` per relation and
+    /// `(kind, target, params)` constraints, sorted.
+    fn rules_of(s: &OntologySchema) -> Value {
+        let mut rts: Vec<Value> = s
+            .relation_types
+            .iter()
+            .map(|r| {
+                let mut d = r.disjoint_with.clone();
+                d.sort();
+                json!([r.name, d])
+            })
+            .collect();
+        rts.sort_by_key(|v| v.to_string());
+        let mut cs: Vec<Value> = s
+            .constraints
+            .iter()
+            .map(|c| json!([c.kind, c.target, c.params]))
+            .collect();
+        cs.sort_by_key(|v| v.to_string());
+        json!([rts, cs])
+    }
+
+    #[test]
+    fn writes_property_chain_disjoint_and_asymmetric_rules_and_reads_them_back() {
+        let ir = kin_ir();
+        let doc = serialize(&ir);
+        let graph = doc["@graph"].as_array().unwrap();
+        let node = |id: &str| graph.iter().find(|n| n["@id"] == id).unwrap();
+        let v = "urn:ontology-anything:vocab:";
+        let parent = node(&format!("{v}has_parent"));
+        assert_eq!(
+            parent["owl:propertyDisjointWith"],
+            json!([{"@id": format!("{v}has_child")}, {"@id": format!("{v}has_spouse")}])
+        );
+        assert!(parent["@type"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("owl:AsymmetricProperty")));
+        assert_eq!(
+            node(&format!("{v}has_great_uncle"))["owl:propertyChainAxiom"],
+            json!([{"@list": [
+                {"@id": format!("{v}has_parent")},
+                {"@id": format!("{v}has_parent")},
+                {"@id": format!("{v}has_brother")}
+            ]}])
+        );
+        // Public IRIs are never nodes of their own.
+        assert!(!graph.iter().any(|n| n["@id"]
+            .as_str()
+            .is_some_and(|i| i.starts_with("http://example.org/kin#"))));
+        let triples = jsonld::parse_terms(&doc).unwrap();
+        let (back, w) = turtle::schema_from_triples(triples, "JSON-LD").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        back.validate().unwrap();
+        assert_eq!(rules_of(&back), rules_of(&ir.schema));
+        let report = crate::serializer::loss_report::compute_loss_report(
+            &ir,
+            crate::schema::OutputFormat::JsonLd,
+            &doc,
+        );
+        assert!(report.lossless, "{report:?}");
+        // A format that drops the rules says so.
+        let mermaid = crate::serializer::loss_report::compute_loss_report(
+            &ir,
+            crate::schema::OutputFormat::Mermaid,
+            &Value::String("graph LR".into()),
+        );
+        let lost: Vec<&str> = mermaid.losses.iter().map(|l| l.feature.as_str()).collect();
+        for f in ["property_disjoint_with", "property_chain", "asymmetric"] {
+            assert!(lost.contains(&f), "{mermaid:?}");
+        }
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ir::OntologyIR;
-use crate::schema::OutputFormat;
+use crate::schema::{ConstraintKind, OutputFormat};
 
 use super::serialize_ir_with;
 
@@ -179,6 +179,55 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
                     "{} format does not carry owl:disjointWith axioms",
                     format.as_str()
                 ),
+            });
+        }
+    }
+
+    // Relation rules: `disjoint_with` on relation types (`owl:propertyDisjointWith`),
+    // `property_chain` (`owl:propertyChainAxiom`) and `asymmetric` (`owl:AsymmetricProperty`).
+    let constraint_count = |kind: ConstraintKind| {
+        ir.schema
+            .constraints
+            .iter()
+            .filter(|c| ConstraintKind::parse(&c.kind) == Some(kind))
+            .count()
+    };
+    let relation_rules = [
+        (
+            "property_disjoint_with",
+            ir.schema
+                .relation_types
+                .iter()
+                .filter(|r| !r.disjoint_with.is_empty())
+                .count(),
+            ["propertyDisjointWith", "\"disjoint_with\""],
+            "owl:propertyDisjointWith",
+        ),
+        (
+            "property_chain",
+            constraint_count(ConstraintKind::PropertyChain),
+            ["propertyChainAxiom", "\"property_chain\""],
+            "owl:propertyChainAxiom",
+        ),
+        (
+            "asymmetric",
+            constraint_count(ConstraintKind::Asymmetric),
+            ["AsymmetricProperty", "\"asymmetric\""],
+            "owl:AsymmetricProperty",
+        ),
+    ];
+    for (feature, count, marks, axiom) in relation_rules {
+        if count == 0 {
+            continue;
+        }
+        if marks.iter().any(|m| raw.contains(m)) {
+            preserved.push(feature.into());
+        } else {
+            losses.push(LossItem {
+                feature: feature.into(),
+                count,
+                severity: "warning".into(),
+                reason: format!("{} format does not carry {axiom} axioms", format.as_str()),
             });
         }
     }

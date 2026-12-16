@@ -99,6 +99,7 @@ fn schema() -> OntologySchema {
         iri_source: None,
         same_as: Vec::new(),
         subclass_of: None,
+        disjoint_with: Vec::new(),
         name: n.into(),
         description: None,
         source: s.into(),

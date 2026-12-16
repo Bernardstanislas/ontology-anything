@@ -1206,3 +1206,203 @@ CREATE TABLE orders_history (id INT PRIMARY KEY, customer_id INT, total NUMERIC(
         "expected warnings in meta.warnings, got: {meta_warnings}"
     );
 }
+
+/// `kinship.*`: one Person class and six object properties stating, in six formats, a
+/// two-step chain (`hasParent ∘ hasBrother ⊑ hasUncle`), a three-step chain
+/// (`hasParent ∘ hasParent ∘ hasBrother ⊑ hasGreatUncle`), two disjoint properties
+/// (`hasParent` / `hasChild`), three pairwise disjoint properties (`hasSpouse`,
+/// `hasParent`, `hasBrother`) and one asymmetric property (`hasParent`).
+const KINSHIP: &[(&str, SchemaFormat)] = &[
+    ("kinship.ttl", SchemaFormat::Turtle),
+    ("kinship.owl", SchemaFormat::RdfXml),
+    ("kinship.jsonld", SchemaFormat::JsonLd),
+    ("kinship.owx", SchemaFormat::OwlXml),
+    ("kinship.ofn", SchemaFormat::OwlFunctional),
+    ("kinship.omn", SchemaFormat::Manchester),
+];
+
+/// Relation types with their ends and sorted `disjoint_with`, and every constraint, in
+/// a stable order.
+fn relation_rules(s: &OntologySchema) -> Value {
+    let mut rts: Vec<Value> = s
+        .relation_types
+        .iter()
+        .map(|r| {
+            let mut d = r.disjoint_with.clone();
+            d.sort();
+            serde_json::json!([r.name, r.source, r.target, d])
+        })
+        .collect();
+    rts.sort_by_key(|v| v.to_string());
+    let mut cs: Vec<Value> = s
+        .constraints
+        .iter()
+        .map(|c| serde_json::json!([c.kind, c.target, c.params]))
+        .collect();
+    cs.sort_by_key(|v| v.to_string());
+    serde_json::json!({ "relation_types": rts, "constraints": cs })
+}
+
+fn kinship_reference() -> OntologySchema {
+    let (s, w) = load_schema_with_warnings(&path("kinship.ttl")).unwrap();
+    assert!(w.is_empty(), "kinship.ttl warnings: {w:?}");
+    s
+}
+
+#[test]
+fn property_chains_disjoint_and_asymmetric_properties_read_alike_in_six_formats() {
+    let reference = kinship_reference();
+    reference.validate().unwrap();
+    let rel = |n: &str| {
+        reference
+            .relation_types
+            .iter()
+            .find(|r| r.name == n)
+            .unwrap_or_else(|| panic!("no {n}"))
+    };
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        sorted(&rel("HAS_PARENT").disjoint_with),
+        ["HAS_BROTHER", "HAS_CHILD", "HAS_SPOUSE"]
+    );
+    assert_eq!(
+        sorted(&rel("HAS_SPOUSE").disjoint_with),
+        ["HAS_BROTHER", "HAS_PARENT"]
+    );
+    assert_eq!(
+        sorted(&rel("HAS_BROTHER").disjoint_with),
+        ["HAS_PARENT", "HAS_SPOUSE"]
+    );
+    assert!(reference.are_relations_disjoint("HAS_CHILD", "HAS_PARENT"));
+    assert!(!reference.are_relations_disjoint("HAS_CHILD", "HAS_SPOUSE"));
+    let want_constraints = serde_json::json!([
+        ["asymmetric", "HAS_PARENT", null],
+        ["property_chain", "HAS_GREAT_UNCLE", {"chain": ["HAS_PARENT", "HAS_PARENT", "HAS_BROTHER"]}],
+        ["property_chain", "HAS_UNCLE", {"chain": ["HAS_PARENT", "HAS_BROTHER"]}]
+    ]);
+    let want = relation_rules(&reference);
+    assert_eq!(want["constraints"], want_constraints);
+
+    for (name, format) in KINSHIP {
+        let raw = std::fs::read_to_string(path(name)).unwrap();
+        let ext = name.rsplit('.').next().unwrap();
+        assert_eq!(detect(&raw, ext), *format, "{name} detected as");
+        let (schema, w) =
+            load_schema_with_warnings(&path(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(w.is_empty(), "{name} warnings: {w:?}");
+        schema.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            relation_rules(&schema),
+            want,
+            "{name} differs from kinship.ttl:\n{}",
+            serde_json::to_string_pretty(&relation_rules(&schema)).unwrap()
+        );
+        assert_eq!(shape(&schema), shape(&reference), "{name}");
+    }
+}
+
+#[test]
+fn chain_and_disjoint_rules_on_undeclared_or_data_properties_are_warned_not_dropped() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "bad.ttl",
+            r#"@prefix : <http://example.org/kin#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:Person a owl:Class .
+:hasParent a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person ;
+    owl:propertyDisjointWith :hasGhost .
+:hasUncle a owl:ObjectProperty ; rdfs:domain :Person ; rdfs:range :Person ;
+    owl:propertyChainAxiom ( :hasParent :hasGhost ) .
+:age a owl:DatatypeProperty ; rdfs:domain :Person ; rdfs:range xsd:integer ;
+    owl:propertyDisjointWith :height .
+:height a owl:DatatypeProperty ; rdfs:domain :Person ; rdfs:range xsd:integer .
+[] a owl:AllDisjointProperties ; owl:members ( :hasParent :hasUncle :age ) .
+"#,
+            &[
+                "owl:propertyChainAxiom not read (1): hasUncle propertyChainAxiom ( hasParent http://example.org/kin#hasGhost )",
+                "owl:propertyDisjointWith not read (2)",
+                "owl:AllDisjointProperties not read (1)",
+            ],
+        ),
+        (
+            "bad.ofn",
+            r#"Prefix(:=<http://example.org/kin#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/kin>
+    Declaration(Class(:Person))
+    Declaration(ObjectProperty(:hasParent))
+    Declaration(ObjectProperty(:hasUncle))
+    Declaration(DataProperty(:age))
+    Declaration(DataProperty(:height))
+    Declaration(DataProperty(:weight))
+    ObjectPropertyDomain(:hasParent :Person)
+    ObjectPropertyDomain(:hasUncle :Person)
+    DataPropertyDomain(:age :Person)
+    DataPropertyDomain(:height :Person)
+    DataPropertyDomain(:weight :Person)
+    SubObjectPropertyOf(ObjectPropertyChain(:hasParent :hasGhost) :hasUncle)
+    DisjointDataProperties(:age :height)
+    DisjointDataProperties(:age :height :weight)
+)
+"#,
+            &[
+                "owl:propertyChainAxiom not read (1)",
+                "owl:propertyDisjointWith not read (1): age propertyDisjointWith height",
+                "owl:AllDisjointProperties not read (1)",
+            ],
+        ),
+        (
+            "bad.omn",
+            r#"Prefix: : <http://example.org/kin#>
+Ontology: <http://example.org/kin>
+Class: Person
+DataProperty: age
+    Domain: Person
+DataProperty: height
+    Domain: Person
+ObjectProperty: hasParent
+    Domain: Person
+ObjectProperty: hasUncle
+    Domain: Person
+    SubPropertyChain: hasParent o hasGhost
+DisjointProperties: age, height, hasParent
+"#,
+            &[
+                "owl:propertyChainAxiom not read (1)",
+                "owl:AllDisjointProperties not read (1)",
+            ],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text, want) in cases {
+        let p = dir.path().join(file);
+        std::fs::write(&p, text).unwrap();
+        let (schema, w) = load_schema_with_warnings(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+        for needle in *want {
+            assert!(
+                w.iter().any(|x| x.contains(needle)),
+                "{file}: no warning with {needle:?} in {w:#?}"
+            );
+        }
+        assert!(
+            schema.constraints.is_empty(),
+            "{file}: {:?}",
+            schema.constraints
+        );
+        assert!(
+            schema
+                .relation_types
+                .iter()
+                .all(|r| r.disjoint_with.is_empty()),
+            "{file}: {:?}",
+            schema.relation_types
+        );
+        schema.validate().unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+}

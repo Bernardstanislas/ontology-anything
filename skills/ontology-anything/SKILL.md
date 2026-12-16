@@ -63,9 +63,10 @@ A schema file is JSON or YAML:
 ```
 
 Any domain works. Properties can carry `type`, `required`, `description` and `enum_values`;
-relations can carry `properties` and `cardinality` (`one_to_one`, `one_to_many`, `many_to_one`,
-`many_to_many`); `constraints` take `unique`, `required`, `enum`, `range`, `pattern`,
-`cardinality`, `irreflexive`, `relation_count` and `different_from`. Unless the schema is exactly the benchmark one
+relations can carry `properties`, `cardinality` (`one_to_one`, `one_to_many`, `many_to_one`,
+`many_to_many`) and `disjoint_with`; `constraints` take `unique`, `required`, `enum`, `range`,
+`pattern`, `cardinality`, `irreflexive`, `asymmetric`, `property_chain`, `relation_count` and
+`different_from`. Unless the schema is exactly the benchmark one
 (`Person`/`Organization`/`Location` and its nine relations), extraction is schema-driven: the prompt
 comes from your schema, values are coerced to the declared types, and facts that still break it are
 listed under `held` as `schema_violation`. A held relation names both ends: `source_name`,

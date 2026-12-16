@@ -691,6 +691,10 @@ pub struct RelationTypeDef {
     /// Parent relation type (`rdfs:subPropertyOf`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subclass_of: Option<String>,
+    /// Relation types that never link the same source and target as this one at the
+    /// same time (`owl:propertyDisjointWith`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disjoint_with: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -904,6 +908,32 @@ impl OntologySchema {
         listed(&anc_a, &anc_b) || listed(&anc_b, &anc_a)
     }
 
+    /// True when relation types `a` and `b` are declared disjoint
+    /// (`owl:propertyDisjointWith`) — directly or via any `subclass_of` ancestor on either
+    /// side (symmetric and inherited).
+    pub fn are_relations_disjoint(&self, a: &str, b: &str) -> bool {
+        let anc_a = self.relation_ancestors(a);
+        let anc_b = self.relation_ancestors(b);
+        let listed = |src: &[&str], dst: &[&str]| {
+            src.iter().any(|&r| {
+                self.relation_types
+                    .iter()
+                    .find(|rt| rt.name == r)
+                    .is_some_and(|rt| rt.disjoint_with.iter().any(|d| dst.contains(&d.as_str())))
+            })
+        };
+        listed(&anc_a, &anc_b) || listed(&anc_b, &anc_a)
+    }
+
+    /// True when `rel` or one of its `subclass_of` ancestors carries a constraint of `kind`
+    /// (`irreflexive`, `asymmetric`): a sub-relation obeys its parent's rule.
+    pub fn relation_has_constraint(&self, rel: &str, kind: ConstraintKind) -> bool {
+        let anc = self.relation_ancestors(rel);
+        self.constraints
+            .iter()
+            .any(|c| ConstraintKind::parse(&c.kind) == Some(kind) && anc.contains(&c.target.trim()))
+    }
+
     /// Copies each parent's properties and keys into its subtypes (a subtype's own
     /// definitions win), and copies parent relation properties into sub-relations without
     /// overwriting explicit `source` / `target` declarations. Relation ends accept subtypes
@@ -1091,6 +1121,23 @@ impl OntologySchema {
                     )));
                 }
             }
+            for d in &rt.disjoint_with {
+                if !rel_names.contains(d.as_str()) {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "relation type '{}' has disjoint_with '{}', which is not a relation type",
+                        rt.name, d
+                    )));
+                }
+                if *d == rt.name
+                    || self.is_sub_relation(&rt.name, d)
+                    || self.is_sub_relation(d, &rt.name)
+                {
+                    return Err(EngineError::InvalidSchema(format!(
+                        "relation type '{}' cannot be disjoint with '{}', itself or a sub-relation or parent of it",
+                        rt.name, d
+                    )));
+                }
+            }
         }
 
         for c in &self.constraints {
@@ -1163,9 +1210,24 @@ impl OntologySchema {
                     return bad("params.cardinality must be one_to_one, one_to_many, many_to_one or many_to_many".into());
                 }
             }
-            ConstraintKind::Irreflexive => {
+            ConstraintKind::Irreflexive | ConstraintKind::Asymmetric => {
                 if !is_rel {
                     return bad("target must be a relation type".into());
+                }
+            }
+            ConstraintKind::PropertyChain => {
+                if !is_rel {
+                    return bad("target must be a relation type".into());
+                }
+                let Some(chain) = c.params.get("chain").and_then(Value::as_array) else {
+                    return bad("params.chain must list at least two relation types".into());
+                };
+                let names: Vec<&str> = chain.iter().filter_map(Value::as_str).collect();
+                if names.len() < 2 || names.len() != chain.len() {
+                    return bad("params.chain must list at least two relation types".into());
+                }
+                if let Some(u) = names.iter().find(|n| !rel_names.contains(**n)) {
+                    return bad(format!("params.chain names unknown relation type '{u}'"));
                 }
             }
             ConstraintKind::RelationCount => {
@@ -1437,10 +1499,17 @@ pub enum ConstraintKind {
     /// The entities of type `target` named in `params.members` are all different
     /// (`owl:AllDifferent`): never merged, and no entity carries two of the names.
     DifferentFrom,
+    /// Relation `target` is implied by the chain `params.chain` (`p1 ∘ … ∘ pk ⊑ target`,
+    /// `owl:propertyChainAxiom`). Implied edges are never added to the output; they are
+    /// only checked against `target`'s own rules.
+    PropertyChain,
+    /// Relation `target` never links `x` to `y` and `y` to `x` at the same time, nor an
+    /// entity to itself (`owl:AsymmetricProperty`).
+    Asymmetric,
 }
 
 impl ConstraintKind {
-    pub const NAMES: [&'static str; 9] = [
+    pub const NAMES: [&'static str; 11] = [
         "unique",
         "required",
         "enum",
@@ -1450,6 +1519,8 @@ impl ConstraintKind {
         "irreflexive",
         "relation_count",
         "different_from",
+        "property_chain",
+        "asymmetric",
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -1463,6 +1534,8 @@ impl ConstraintKind {
             "irreflexive" | "no_self_loop" => Self::Irreflexive,
             "relation_count" | "min_relations" | "max_relations" => Self::RelationCount,
             "different_from" | "all_different" => Self::DifferentFrom,
+            "property_chain" | "chain" => Self::PropertyChain,
+            "asymmetric" => Self::Asymmetric,
             _ => return None,
         })
     }
@@ -1481,6 +1554,15 @@ impl SchemaConstraint {
     pub fn members(&self) -> Vec<&str> {
         self.params
             .get("members")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// The relation types of a `property_chain` constraint, in order.
+    pub fn chain(&self) -> Vec<&str> {
+        self.params
+            .get("chain")
             .and_then(Value::as_array)
             .map(|m| m.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default()
@@ -1542,6 +1624,7 @@ const RELATION_KEYS: &[&str] = &[
     "iri_source",
     "same_as",
     "subclass_of",
+    "disjoint_with",
 ];
 const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values", "unit"];
 const CONSTRAINT_KEYS: &[&str] = &["kind", "target", "params"];
@@ -1959,5 +2042,122 @@ mod tests {
         assert!(s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Manager", "Manager"));
         assert!(!s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Person", "Company"));
         assert!(!s.relation_endpoints_match("DIRECTLY_REPORTS_TO", "Company", "Manager"));
+    }
+
+    fn kin_schema(extra: Value) -> OntologySchema {
+        let mut v = json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "disjoint_with": ["HAS_SPOUSE"]},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_SPOUSE", "source": "Person", "target": "Person"},
+                {"name": "HAS_WIFE", "source": "Person", "target": "Person", "subclass_of": "HAS_SPOUSE"},
+                {"name": "HAS_BROTHER", "source": "Person", "target": "Person"},
+                {"name": "HAS_UNCLE", "source": "Person", "target": "Person"}
+            ]
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn relation_disjointness_is_symmetric_and_inherited() {
+        let s = kin_schema(json!({}));
+        s.validate().unwrap();
+        assert!(s.are_relations_disjoint("HAS_PARENT", "HAS_SPOUSE"));
+        assert!(s.are_relations_disjoint("HAS_SPOUSE", "HAS_PARENT"));
+        // Inherited on both sides through `subclass_of`.
+        assert!(s.are_relations_disjoint("HAS_MOTHER", "HAS_WIFE"));
+        assert!(s.are_relations_disjoint("HAS_WIFE", "HAS_MOTHER"));
+        assert!(!s.are_relations_disjoint("HAS_PARENT", "HAS_BROTHER"));
+        assert!(!s.are_relations_disjoint("HAS_PARENT", "HAS_MOTHER"));
+        // The key is accepted by the key check and kept by the model-schema pruner.
+        let raw = serde_json::to_value(&s).unwrap();
+        check_schema_keys(&raw).unwrap();
+        let mut pruned = raw.clone();
+        prune_unknown_keys(&mut pruned);
+        assert_eq!(pruned, raw);
+        // Empty `disjoint_with` is left out of the serialized relation type.
+        assert!(raw["relation_types"][2].get("disjoint_with").is_none());
+    }
+
+    #[test]
+    fn relation_disjoint_with_must_name_another_unrelated_relation() {
+        for (bad, why) in [
+            (json!(["GHOST"]), "not a relation type"),
+            (json!(["HAS_PARENT"]), "itself"),
+            (json!(["HAS_MOTHER"]), "sub-relation or parent"),
+        ] {
+            let mut s = kin_schema(json!({}));
+            s.relation_types[0].disjoint_with = serde_json::from_value(bad).unwrap();
+            let err = s.validate().unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        let mut s = kin_schema(json!({}));
+        s.relation_types[1].disjoint_with = vec!["HAS_PARENT".into()];
+        assert!(
+            s.validate().is_err(),
+            "a sub-relation disjoint with its parent"
+        );
+    }
+
+    #[test]
+    fn property_chain_and_asymmetric_constraints_validate() {
+        let ok = kin_schema(json!({"constraints": [
+            {"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_BROTHER"]}},
+            {"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_PARENT", "HAS_BROTHER"]}},
+            {"kind": "asymmetric", "target": "HAS_PARENT"}
+        ]}));
+        ok.validate().unwrap();
+        assert_eq!(
+            ok.constraints[1].chain(),
+            ["HAS_PARENT", "HAS_PARENT", "HAS_BROTHER"]
+        );
+        assert!(ok.relation_has_constraint("HAS_MOTHER", ConstraintKind::Asymmetric));
+        assert!(!ok.relation_has_constraint("HAS_SPOUSE", ConstraintKind::Asymmetric));
+        assert_eq!(
+            ConstraintKind::parse("property-chain"),
+            Some(ConstraintKind::PropertyChain)
+        );
+        assert_eq!(
+            ConstraintKind::parse("Asymmetric"),
+            Some(ConstraintKind::Asymmetric)
+        );
+        assert!(ConstraintKind::NAMES.contains(&"property_chain"));
+        assert!(ConstraintKind::NAMES.contains(&"asymmetric"));
+
+        for (c, why) in [
+            (
+                json!({"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT"]}}),
+                "at least two",
+            ),
+            (
+                json!({"kind": "property_chain", "target": "HAS_UNCLE"}),
+                "at least two",
+            ),
+            (
+                json!({"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", 3]}}),
+                "at least two",
+            ),
+            (
+                json!({"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "GHOST"]}}),
+                "GHOST",
+            ),
+            (
+                json!({"kind": "property_chain", "target": "Person", "params": {"chain": ["HAS_PARENT", "HAS_BROTHER"]}}),
+                "relation type",
+            ),
+            (
+                json!({"kind": "asymmetric", "target": "Person"}),
+                "relation type",
+            ),
+            (json!({"kind": "asymmetric", "target": "GHOST"}), "unknown"),
+        ] {
+            let s = kin_schema(json!({ "constraints": [c] }));
+            let err = s.validate().unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
     }
 }

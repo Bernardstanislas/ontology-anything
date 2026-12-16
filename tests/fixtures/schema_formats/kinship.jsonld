@@ -1,0 +1,24 @@
+{
+  "@context": {
+    "@base": "http://example.org/kin",
+    "owl": "http://www.w3.org/2002/07/owl#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "domain": {"@id": "rdfs:domain", "@type": "@id"},
+    "range": {"@id": "rdfs:range", "@type": "@id"}
+  },
+  "@graph": [
+    {"@id": "#Person", "@type": "owl:Class"},
+    {"@id": "#hasParent", "@type": ["owl:ObjectProperty", "owl:AsymmetricProperty"],
+     "domain": "#Person", "range": "#Person",
+     "owl:propertyDisjointWith": {"@id": "#hasChild"}},
+    {"@id": "#hasChild", "@type": "owl:ObjectProperty", "domain": "#Person", "range": "#Person"},
+    {"@id": "#hasBrother", "@type": "owl:ObjectProperty", "domain": "#Person", "range": "#Person"},
+    {"@id": "#hasSpouse", "@type": "owl:ObjectProperty", "domain": "#Person", "range": "#Person"},
+    {"@id": "#hasUncle", "@type": "owl:ObjectProperty", "domain": "#Person", "range": "#Person",
+     "owl:propertyChainAxiom": {"@list": [{"@id": "#hasParent"}, {"@id": "#hasBrother"}]}},
+    {"@id": "#hasGreatUncle", "@type": "owl:ObjectProperty", "domain": "#Person", "range": "#Person",
+     "owl:propertyChainAxiom": {"@list": ["#hasParent", "#hasParent", "#hasBrother"]}},
+    {"@type": "owl:AllDisjointProperties",
+     "owl:members": {"@list": ["#hasSpouse", "#hasParent", "#hasBrother"]}}
+  ]
+}

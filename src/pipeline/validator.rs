@@ -145,6 +145,7 @@ pub fn validate_graph(
     }
 
     check_disjoint(schema, entities, &mut violations);
+    check_disjoint_relations(schema, relations, &mut violations);
     check_cardinality(schema, relations, &mut violations);
     for c in &schema.constraints {
         check_constraint(schema, c, entities, relations, &mut violations);
@@ -292,6 +293,278 @@ fn check_disjoint(
                 c.entity_id, c.conflicts_with_id, c.conflicts_with_type, c.matched_on
             ),
         ));
+    }
+}
+
+/// Pairs `(earlier, later)` of relation indexes linking the same `(source_id, target_id)`
+/// with disjoint types (`owl:propertyDisjointWith`, direct or inherited) whose validity
+/// intervals overlap.
+pub(crate) fn find_disjoint_relation_pairs(
+    schema: &OntologySchema,
+    relations: &[Relation],
+) -> Vec<(usize, usize)> {
+    if !schema
+        .relation_types
+        .iter()
+        .any(|rt| !rt.disjoint_with.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut by_ends: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut out = Vec::new();
+    for (j, r) in relations.iter().enumerate() {
+        let group = by_ends
+            .entry((r.source_id.as_str(), r.target_id.as_str()))
+            .or_default();
+        for &i in group.iter() {
+            let prev = &relations[i];
+            if schema.are_relations_disjoint(&prev.relation_type, &r.relation_type)
+                && relations_temporally_conflict(&prev.properties, &r.properties)
+            {
+                out.push((i, j));
+            }
+        }
+        group.push(j);
+    }
+    out
+}
+
+/// Pairs `(earlier, later)` of relation indexes that link `x -> y` and `y -> x` at
+/// overlapping times under an `asymmetric` relation type (or a sub-relation of one).
+pub(crate) fn find_asymmetric_pairs(
+    schema: &OntologySchema,
+    relations: &[Relation],
+) -> Vec<(usize, usize)> {
+    let targets: Vec<&str> = schema
+        .constraints
+        .iter()
+        .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Asymmetric))
+        .map(|c| c.target.trim())
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ty in targets {
+        for pair in asymmetric_pairs_for(schema, ty, relations) {
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+/// [`find_asymmetric_pairs`] for one asymmetric relation type `ty`.
+fn asymmetric_pairs_for(
+    schema: &OntologySchema,
+    ty: &str,
+    relations: &[Relation],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut by_ends: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (j, r) in relations.iter().enumerate() {
+        if r.source_id == r.target_id || !schema.is_sub_relation(&r.relation_type, ty) {
+            continue;
+        }
+        if let Some(rev) = by_ends.get(&(r.target_id.as_str(), r.source_id.as_str())) {
+            for &i in rev {
+                if relations_temporally_conflict(&relations[i].properties, &r.properties) {
+                    out.push((i, j));
+                }
+            }
+        }
+        by_ends
+            .entry((r.source_id.as_str(), r.target_id.as_str()))
+            .or_default()
+            .push(j);
+    }
+    out
+}
+
+fn check_disjoint_relations(
+    schema: &OntologySchema,
+    relations: &[Relation],
+    out: &mut Vec<ValidationViolation>,
+) {
+    for (i, j) in find_disjoint_relation_pairs(schema, relations) {
+        let (a, b) = (&relations[i], &relations[j]);
+        out.push(violation(
+            "relation",
+            &b.id,
+            "DISJOINT_RELATION_CONFLICT",
+            format!(
+                "relation '{}' of type '{}' and relation '{}' of type '{}' both link '{}' to '{}', but the types are disjoint",
+                b.id, b.relation_type, a.id, a.relation_type, b.source_id, b.target_id
+            ),
+        ));
+    }
+}
+
+/// Upper bound on the `(x, z)` pairs one `property_chain` may imply; past it the check
+/// stops (the output is never extended, so this only limits the logic check).
+const MAX_CHAIN_PAIRS: usize = 100_000;
+
+/// The `(x, z)` pairs the chain `p1 ∘ … ∘ pk` implies over `relations`, each with the
+/// indexes of one supporting path. Consecutive edges must overlap in time. Nothing is
+/// added to the output: the pairs only feed the logic checks.
+pub(crate) fn chain_implied_pairs(
+    schema: &OntologySchema,
+    chain: &[&str],
+    relations: &[Relation],
+) -> BTreeMap<(String, String), Vec<usize>> {
+    let mut out: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let Some((first, rest)) = chain.split_first() else {
+        return out;
+    };
+    if rest.is_empty() {
+        return out;
+    }
+    let mut paths: Vec<Vec<usize>> = relations
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| schema.is_sub_relation(&r.relation_type, first))
+        .map(|(i, _)| vec![i])
+        .collect();
+    for step in rest {
+        let mut by_source: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, r) in relations.iter().enumerate() {
+            if schema.is_sub_relation(&r.relation_type, step) {
+                by_source.entry(r.source_id.as_str()).or_default().push(i);
+            }
+        }
+        let mut next: Vec<Vec<usize>> = Vec::new();
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        for path in &paths {
+            let last = &relations[*path.last().unwrap_or(&0)];
+            let head = path[0];
+            for &e in by_source.get(last.target_id.as_str()).into_iter().flatten() {
+                if path.contains(&e)
+                    || !relations_temporally_conflict(&last.properties, &relations[e].properties)
+                {
+                    continue;
+                }
+                // One path per (start edge, end edge) keeps the walk linear in practice.
+                if !seen.insert((head, e)) {
+                    continue;
+                }
+                let mut p = path.clone();
+                p.push(e);
+                next.push(p);
+                if next.len() >= MAX_CHAIN_PAIRS {
+                    break;
+                }
+            }
+        }
+        paths = next;
+        if paths.is_empty() {
+            return out;
+        }
+    }
+    for p in paths {
+        let x = relations[p[0]].source_id.clone();
+        let z = relations[*p.last().unwrap_or(&0)].target_id.clone();
+        out.entry((x, z)).or_insert(p);
+    }
+    out
+}
+
+fn path_label(relations: &[Relation], path: &[usize]) -> String {
+    path.iter()
+        .map(|&i| {
+            let r = &relations[i];
+            format!("{}({} -> {})", r.relation_type, r.source_id, r.target_id)
+        })
+        .collect::<Vec<_>>()
+        .join(" ∘ ")
+}
+
+/// Logic conflicts of `p1 ∘ … ∘ pk ⊑ r` without adding the implied `r` edges: a loop
+/// when `r` is irreflexive or asymmetric, a reverse edge when `r` is asymmetric, and an
+/// explicit edge on the same ends whose type is disjoint with `r`.
+fn check_property_chain(
+    schema: &OntologySchema,
+    c: &SchemaConstraint,
+    relations: &[Relation],
+    out: &mut Vec<ValidationViolation>,
+) {
+    let r = c.target.trim();
+    let chain = c.chain();
+    let implied = chain_implied_pairs(schema, &chain, relations);
+    if implied.is_empty() {
+        return;
+    }
+    let irreflexive = schema.relation_has_constraint(r, ConstraintKind::Irreflexive);
+    let asymmetric = schema.relation_has_constraint(r, ConstraintKind::Asymmetric);
+    let chain_txt = chain.join(" ∘ ");
+    for ((x, z), path) in &implied {
+        let last = &relations[*path.last().unwrap_or(&0)];
+        let via = path_label(relations, path);
+        if x == z && (irreflexive || asymmetric) {
+            out.push(violation(
+                "relation",
+                &last.id,
+                "CONSTRAINT_PROPERTY_CHAIN",
+                format!(
+                    "chain {chain_txt} ⊑ '{r}' implies '{r}' from '{x}' to itself via {via}, but '{r}' is {}",
+                    if irreflexive { "irreflexive" } else { "asymmetric" }
+                ),
+            ));
+            continue;
+        }
+        let overlaps = |e: &Relation| {
+            path.iter()
+                .all(|&i| relations_temporally_conflict(&relations[i].properties, &e.properties))
+        };
+        if asymmetric {
+            for e in relations.iter().filter(|e| {
+                e.source_id == *z
+                    && e.target_id == *x
+                    && schema.is_sub_relation(&e.relation_type, r)
+            }) {
+                if overlaps(e) {
+                    out.push(violation(
+                        "relation",
+                        &e.id,
+                        "CONSTRAINT_PROPERTY_CHAIN",
+                        format!(
+                            "relation '{}' links '{z}' to '{x}', but chain {chain_txt} ⊑ '{r}' implies '{r}' from '{x}' to '{z}' via {via} and '{r}' is asymmetric",
+                            e.id
+                        ),
+                    ));
+                }
+            }
+            if x < z {
+                if let Some(rev) = implied.get(&(z.clone(), x.clone())) {
+                    out.push(violation(
+                        "relation",
+                        &last.id,
+                        "CONSTRAINT_PROPERTY_CHAIN",
+                        format!(
+                            "chain {chain_txt} ⊑ '{r}' implies '{r}' both from '{x}' to '{z}' via {via} and back via {}, but '{r}' is asymmetric",
+                            path_label(relations, rev)
+                        ),
+                    ));
+                }
+            }
+        }
+        for e in relations.iter().filter(|e| {
+            e.source_id == *x
+                && e.target_id == *z
+                && schema.are_relations_disjoint(r, &e.relation_type)
+        }) {
+            if overlaps(e) {
+                out.push(violation(
+                    "relation",
+                    &e.id,
+                    "DISJOINT_RELATION_CONFLICT",
+                    format!(
+                        "relation '{}' of type '{}' links '{x}' to '{z}', but chain {chain_txt} ⊑ '{r}' implies '{r}' on the same ends via {via} and the types are disjoint",
+                        e.id, e.relation_type
+                    ),
+                ));
+            }
+        }
     }
 }
 
@@ -642,6 +915,34 @@ fn check_constraint(
                 }
             }
         }
+        ConstraintKind::Asymmetric => {
+            for r in relations.iter().filter(|r| {
+                r.source_id == r.target_id && schema.is_sub_relation(&r.relation_type, ty)
+            }) {
+                out.push(violation(
+                    "relation",
+                    &r.id,
+                    "CONSTRAINT_ASYMMETRIC",
+                    format!(
+                        "relation '{}' of type '{}' links '{}' to itself, but '{ty}' is asymmetric",
+                        r.id, r.relation_type, r.source_id
+                    ),
+                ));
+            }
+            for (i, j) in asymmetric_pairs_for(schema, ty, relations) {
+                let (a, b) = (&relations[i], &relations[j]);
+                out.push(violation(
+                    "relation",
+                    &b.id,
+                    "CONSTRAINT_ASYMMETRIC",
+                    format!(
+                        "relation '{}' links '{}' to '{}' while relation '{}' links them the other way, but '{ty}' is asymmetric",
+                        b.id, b.source_id, b.target_id, a.id
+                    ),
+                ));
+            }
+        }
+        ConstraintKind::PropertyChain => check_property_chain(schema, c, relations, out),
         ConstraintKind::DifferentFrom => {
             let members = c.members();
             let forms: Vec<String> = members.iter().map(|m| name_form(m)).collect();
@@ -1381,5 +1682,165 @@ mod tests {
         ];
         let v2 = validate_graph(&s, SchemaMode::Strict, &ents, &overlap_open);
         assert_eq!(codes(&v2), vec!["CARDINALITY_VIOLATION"], "{v2:#?}");
+    }
+
+    fn kin_schema() -> OntologySchema {
+        serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "disjoint_with": ["HAS_SPOUSE"]},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_SPOUSE", "source": "Person", "target": "Person"},
+                {"name": "HAS_WIFE", "source": "Person", "target": "Person", "subclass_of": "HAS_SPOUSE"},
+                {"name": "HAS_BROTHER", "source": "Person", "target": "Person"},
+                {"name": "HAS_UNCLE", "source": "Person", "target": "Person", "disjoint_with": ["HAS_FATHER_IN_LAW"]},
+                {"name": "HAS_FATHER_IN_LAW", "source": "Person", "target": "Person"},
+                {"name": "HAS_ANCESTOR", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [
+                {"kind": "asymmetric", "target": "HAS_PARENT"},
+                {"kind": "irreflexive", "target": "HAS_UNCLE"},
+                {"kind": "asymmetric", "target": "HAS_ANCESTOR"},
+                {"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_BROTHER"]}},
+                {"kind": "property_chain", "target": "HAS_ANCESTOR", "params": {"chain": ["HAS_PARENT", "HAS_PARENT"]}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn people() -> Vec<Entity> {
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| ent(id, "Person", json!({"name": id})))
+            .collect()
+    }
+
+    fn check(rels: &[Relation]) -> Vec<ValidationViolation> {
+        let s = kin_schema();
+        s.validate().unwrap();
+        validate_graph(&s, SchemaMode::Strict, &people(), rels)
+    }
+
+    #[test]
+    fn disjoint_relations_on_the_same_ends_conflict_directly_and_inherited() {
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_SPOUSE", "a", "b", json!({})),
+        ]);
+        assert_eq!(codes(&v), ["DISJOINT_RELATION_CONFLICT"], "{v:#?}");
+        assert_eq!(v[0].item_id, "r2");
+        // Inherited through `subclass_of` on both sides.
+        let v = check(&[
+            rel("r1", "HAS_MOTHER", "a", "b", json!({})),
+            rel("r2", "HAS_WIFE", "a", "b", json!({})),
+        ]);
+        assert_eq!(codes(&v), ["DISJOINT_RELATION_CONFLICT"], "{v:#?}");
+        // Other ends, or times that do not overlap: no conflict.
+        assert!(check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_SPOUSE", "a", "c", json!({})),
+        ])
+        .is_empty());
+        assert!(check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({"valid_until": "2001"})),
+            rel("r2", "HAS_SPOUSE", "a", "b", json!({"valid_from": "2002"})),
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn asymmetric_flags_loops_and_reverse_pairs_but_not_past_ones() {
+        let v = check(&[rel("r1", "HAS_MOTHER", "a", "a", json!({}))]);
+        assert_eq!(codes(&v), ["CONSTRAINT_ASYMMETRIC"], "{v:#?}");
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_MOTHER", "b", "a", json!({})),
+        ]);
+        let asym: Vec<&ValidationViolation> = v
+            .iter()
+            .filter(|x| x.code == "CONSTRAINT_ASYMMETRIC")
+            .collect();
+        assert_eq!(asym.len(), 1, "{v:#?}");
+        assert_eq!(asym[0].item_id, "r2");
+        assert!(check(&[
+            rel(
+                "r1",
+                "HAS_PARENT",
+                "a",
+                "b",
+                json!({"valid_from": "1990", "valid_until": "2000"})
+            ),
+            rel("r2", "HAS_PARENT", "b", "a", json!({"valid_from": "2001"})),
+        ])
+        .is_empty());
+        // `find_asymmetric_pairs` gives the same pair the L4 path holds.
+        let rels = [
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_PARENT", "b", "a", json!({})),
+        ];
+        assert_eq!(find_asymmetric_pairs(&kin_schema(), &rels), [(0, 1)]);
+    }
+
+    #[test]
+    fn property_chain_checks_implied_edges_without_adding_them() {
+        // a -parent-> b -brother-> c: HAS_UNCLE(a, c) is implied, and nothing breaks.
+        let clean = [
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_BROTHER", "b", "c", json!({})),
+        ];
+        assert!(check(&clean).is_empty());
+        let implied = chain_implied_pairs(&kin_schema(), &["HAS_PARENT", "HAS_BROTHER"], &clean);
+        assert_eq!(
+            implied.keys().cloned().collect::<Vec<_>>(),
+            [("a".to_string(), "c".to_string())]
+        );
+
+        // Chain + disjoint: HAS_FATHER_IN_LAW(a, c) next to the implied HAS_UNCLE(a, c).
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_BROTHER", "b", "c", json!({})),
+            rel("r3", "HAS_FATHER_IN_LAW", "a", "c", json!({})),
+        ]);
+        assert_eq!(codes(&v), ["DISJOINT_RELATION_CONFLICT"], "{v:#?}");
+        assert_eq!(v[0].item_id, "r3");
+        assert!(v[0]
+            .message
+            .contains("HAS_PARENT(a -> b) ∘ HAS_BROTHER(b -> c)"));
+
+        // Chain + irreflexive: the implied HAS_UNCLE loops on a.
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_BROTHER", "b", "a", json!({})),
+        ]);
+        assert_eq!(codes(&v), ["CONSTRAINT_PROPERTY_CHAIN"], "{v:#?}");
+        assert!(v[0].message.contains("irreflexive"));
+
+        // Chain + asymmetric: the implied HAS_ANCESTOR(a, c) against an explicit (c, a).
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_PARENT", "b", "c", json!({})),
+            rel("r3", "HAS_ANCESTOR", "c", "a", json!({})),
+        ]);
+        assert_eq!(codes(&v), ["CONSTRAINT_PROPERTY_CHAIN"], "{v:#?}");
+        assert_eq!(v[0].item_id, "r3");
+
+        // Chain + asymmetric: two implied edges in opposite directions.
+        let v = check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({})),
+            rel("r2", "HAS_PARENT", "b", "c", json!({})),
+            rel("r3", "HAS_PARENT", "c", "d", json!({})),
+            rel("r4", "HAS_PARENT", "d", "a", json!({})),
+        ]);
+        assert!(
+            v.iter().any(|x| x.code == "CONSTRAINT_PROPERTY_CHAIN"),
+            "{v:#?}"
+        );
+
+        // A step whose time does not overlap the next breaks the chain.
+        assert!(check(&[
+            rel("r1", "HAS_PARENT", "a", "b", json!({"valid_until": "2000"})),
+            rel("r2", "HAS_BROTHER", "b", "a", json!({"valid_from": "2001"})),
+        ])
+        .is_empty());
     }
 }

@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#"
+     xml:base="http://example.org/kin"
+     ontologyIRI="http://example.org/kin">
+    <Declaration><Class IRI="#Person"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasParent"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasChild"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasBrother"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasSpouse"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasUncle"/></Declaration>
+    <Declaration><ObjectProperty IRI="#hasGreatUncle"/></Declaration>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasParent"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasParent"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasChild"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasChild"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasBrother"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasBrother"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasSpouse"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasSpouse"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasUncle"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasUncle"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <ObjectPropertyDomain><ObjectProperty IRI="#hasGreatUncle"/><Class IRI="#Person"/></ObjectPropertyDomain>
+    <ObjectPropertyRange><ObjectProperty IRI="#hasGreatUncle"/><Class IRI="#Person"/></ObjectPropertyRange>
+    <AsymmetricObjectProperty><ObjectProperty IRI="#hasParent"/></AsymmetricObjectProperty>
+    <DisjointObjectProperties>
+        <ObjectProperty IRI="#hasParent"/><ObjectProperty IRI="#hasChild"/>
+    </DisjointObjectProperties>
+    <DisjointObjectProperties>
+        <ObjectProperty IRI="#hasSpouse"/><ObjectProperty IRI="#hasParent"/><ObjectProperty IRI="#hasBrother"/>
+    </DisjointObjectProperties>
+    <SubObjectPropertyOf>
+        <ObjectPropertyChain><ObjectProperty IRI="#hasParent"/><ObjectProperty IRI="#hasBrother"/></ObjectPropertyChain>
+        <ObjectProperty IRI="#hasUncle"/>
+    </SubObjectPropertyOf>
+    <SubObjectPropertyOf>
+        <ObjectPropertyChain>
+            <ObjectProperty IRI="#hasParent"/><ObjectProperty IRI="#hasParent"/><ObjectProperty IRI="#hasBrother"/>
+        </ObjectPropertyChain>
+        <ObjectProperty IRI="#hasGreatUncle"/>
+    </SubObjectPropertyOf>
+</Ontology>

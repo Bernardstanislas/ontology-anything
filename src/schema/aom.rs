@@ -334,6 +334,7 @@ fn entity_from_columns(
                     iri_source,
                     same_as,
                     subclass_of,
+                    disjoint_with: Vec::new(),
                 });
             }
             if let Some(cons) = c.get("constraints") {
@@ -929,6 +930,7 @@ fn apply_links(
                         iri_source: None,
                         same_as: Vec::new(),
                         subclass_of: None,
+                        disjoint_with: Vec::new(),
                     });
                 }
             }
@@ -1211,6 +1213,7 @@ pub fn schema_from_aom_with_warnings(v: &Value) -> Result<(OntologySchema, Vec<S
                 iri_source: None,
                 same_as: Vec::new(),
                 subclass_of: None,
+                disjoint_with: Vec::new(),
             });
         }
     }

@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<rdf:RDF xmlns="http://example.org/kin#"
+     xml:base="http://example.org/kin"
+     xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+     xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+     xmlns:owl="http://www.w3.org/2002/07/owl#">
+    <owl:Ontology rdf:about="http://example.org/kin"/>
+
+    <owl:Class rdf:about="#Person"/>
+
+    <owl:ObjectProperty rdf:about="#hasParent">
+        <rdf:type rdf:resource="http://www.w3.org/2002/07/owl#AsymmetricProperty"/>
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+        <owl:propertyDisjointWith rdf:resource="#hasChild"/>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#hasChild">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#hasBrother">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#hasSpouse">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#hasUncle">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+        <owl:propertyChainAxiom rdf:parseType="Collection">
+            <owl:ObjectProperty rdf:about="#hasParent"/>
+            <owl:ObjectProperty rdf:about="#hasBrother"/>
+        </owl:propertyChainAxiom>
+    </owl:ObjectProperty>
+    <owl:ObjectProperty rdf:about="#hasGreatUncle">
+        <rdfs:domain rdf:resource="#Person"/>
+        <rdfs:range rdf:resource="#Person"/>
+        <owl:propertyChainAxiom rdf:parseType="Collection">
+            <rdf:Description rdf:about="#hasParent"/>
+            <rdf:Description rdf:about="#hasParent"/>
+            <rdf:Description rdf:about="#hasBrother"/>
+        </owl:propertyChainAxiom>
+    </owl:ObjectProperty>
+
+    <owl:AllDisjointProperties>
+        <owl:members rdf:parseType="Collection">
+            <rdf:Description rdf:about="#hasSpouse"/>
+            <rdf:Description rdf:about="#hasParent"/>
+            <rdf:Description rdf:about="#hasBrother"/>
+        </owl:members>
+    </owl:AllDisjointProperties>
+</rdf:RDF>

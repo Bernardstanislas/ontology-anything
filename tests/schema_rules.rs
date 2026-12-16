@@ -545,3 +545,155 @@ fn owl_rules_turtle_emits_disjoint_keys_cardinality_irreflexive_and_one_of() {
     ));
     assert!(ttl.contains("owl:oneOf ( \"junior\" \"senior\" )"), "{ttl}");
 }
+
+/// `extract <csv> --schema <schema> --offline -m strict -f <format>`: stdout as text.
+fn extract_people_as(dir: &std::path::Path, schema: &std::path::Path, format: &str) -> String {
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "name\nAda\nBen\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .arg("extract")
+        .arg(&csv)
+        .args(["--offline", "-m", "strict", "-f", format, "--schema"])
+        .arg(schema)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 output")
+}
+
+/// `(relation, sorted disjoint_with)` and sorted `(kind, target, params)` constraints.
+fn relation_rules(s: &ontology_engine::schema::OntologySchema) -> Value {
+    let mut rts: Vec<Value> = s
+        .relation_types
+        .iter()
+        .map(|r| {
+            let mut d = r.disjoint_with.clone();
+            d.sort();
+            json!([r.name, d])
+        })
+        .collect();
+    rts.sort_by_key(|v| v.to_string());
+    let mut cs: Vec<Value> = s
+        .constraints
+        .iter()
+        .map(|c| json!([c.kind, c.target, c.params]))
+        .collect();
+    cs.sort_by_key(|v| v.to_string());
+    json!({ "relation_types": rts, "constraints": cs })
+}
+
+/// `owl:propertyDisjointWith`, `owl:propertyChainAxiom` and `owl:AsymmetricProperty`
+/// are written on the run's own vocabulary only (the public `http://example.org/kin#`
+/// IRIs get none), and the Turtle and JSON-LD outputs read back through `--schema` with
+/// the same relation rules and no warning.
+#[test]
+fn turtle_and_json_ld_write_chain_disjoint_and_asymmetric_rules_and_read_back() {
+    use ontology_engine::cli::load_schema_with_warnings;
+
+    let kinship = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/schema_formats/kinship.ttl");
+    let (reference, w) = load_schema_with_warnings(&kinship).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let want = relation_rules(&reference);
+    let dir = tempfile::tempdir().unwrap();
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let v = "urn:ontology-anything:vocab:";
+    let rule_preds = [
+        format!("{owl}propertyDisjointWith"),
+        format!("{owl}propertyChainAxiom"),
+    ];
+
+    for (format, file) in [("turtle", "out.ttl"), ("json_ld", "out.jsonld")] {
+        let text = extract_people_as(dir.path(), &kinship, format);
+        // (subject, predicate, object) of the rules, both formats in full IRIs.
+        let triples: Vec<(String, String, String)> = if format == "turtle" {
+            ontology_engine::schema::turtle::parse_triples(&text).expect("valid Turtle")
+        } else {
+            let doc: Value = serde_json::from_str(&text).unwrap();
+            let full = |s: &str| s.replacen("owl:", owl, 1);
+            let mut t = Vec::new();
+            for n in doc["@graph"].as_array().unwrap() {
+                let Some(id) = n["@id"].as_str() else {
+                    continue;
+                };
+                for ty in n["@type"].as_array().into_iter().flatten() {
+                    t.push((id.into(), rdf_type.into(), full(ty.as_str().unwrap())));
+                }
+                for d in n["owl:propertyDisjointWith"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    t.push((
+                        id.into(),
+                        rule_preds[0].clone(),
+                        d["@id"].as_str().unwrap().into(),
+                    ));
+                }
+                for c in n["owl:propertyChainAxiom"].as_array().into_iter().flatten() {
+                    t.push((id.into(), rule_preds[1].clone(), c.to_string()));
+                }
+            }
+            t
+        };
+        let has = |s: &str, p: &str, o: &str| {
+            triples
+                .iter()
+                .any(|(ts, tp, to)| ts == s && tp == p && to == o)
+        };
+        assert!(
+            has(
+                &format!("{v}has_parent"),
+                &format!("{owl}propertyDisjointWith"),
+                &format!("{v}has_child")
+            ),
+            "{format}: {text}"
+        );
+        assert!(
+            has(
+                &format!("{v}has_parent"),
+                rdf_type,
+                &format!("{owl}AsymmetricProperty")
+            ),
+            "{format}: {text}"
+        );
+        assert!(
+            triples
+                .iter()
+                .any(|(s, p, _)| *s == format!("{v}has_great_uncle")
+                    && *p == format!("{owl}propertyChainAxiom")),
+            "{format}: {text}"
+        );
+        // Public IRIs are linked by owl:equivalentProperty and carry no rule.
+        for (s, p, o) in &triples {
+            if s.starts_with("http://example.org/kin#") {
+                assert!(
+                    !rule_preds.contains(p) && !o.ends_with("AsymmetricProperty"),
+                    "{format}: public IRI {s} got {p} {o}"
+                );
+            }
+        }
+        assert!(
+            !text.contains("\"http://example.org/kin#hasParent\" a")
+                && !text.contains("<http://example.org/kin#hasParent> a"),
+            "{format}: public IRI declared: {text}"
+        );
+
+        let out = dir.path().join(file);
+        std::fs::write(&out, &text).unwrap();
+        let (back, w) = load_schema_with_warnings(&out).unwrap();
+        assert!(w.is_empty(), "{format} read back with warnings: {w:#?}");
+        assert_eq!(relation_rules(&back), want, "{format} round trip");
+        back.validate().unwrap();
+    }
+}

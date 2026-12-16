@@ -2438,6 +2438,7 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
             iri_source: None,
             same_as: vec![],
             subclass_of: None,
+            disjoint_with: Vec::new(),
         }],
         constraints: vec![],
     };
@@ -2594,6 +2595,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 iri_source: None,
                 same_as: vec![],
                 subclass_of: None,
+                disjoint_with: Vec::new(),
             },
             RelationTypeDef {
                 name: "locatedIn".into(),
@@ -2606,6 +2608,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 iri_source: None,
                 same_as: vec![],
                 subclass_of: None,
+                disjoint_with: Vec::new(),
             },
         ],
         constraints: vec![],

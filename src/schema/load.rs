@@ -65,6 +65,10 @@ const MANCHESTER_FRAMES: &[&str] = &[
     "Datatype:",
     "DisjointClasses:",
     "EquivalentClasses:",
+    "DisjointProperties:",
+    "EquivalentProperties:",
+    "SameIndividual:",
+    "DifferentIndividuals:",
 ];
 
 /// The first line that is not blank and not a `#` comment.
@@ -398,6 +402,11 @@ fn merge_meta_ontology_relations(
             if first.subclass_of.is_none() {
                 first.subclass_of = other.subclass_of;
             }
+            for d in other.disjoint_with {
+                if !first.disjoint_with.contains(&d) {
+                    first.disjoint_with.push(d);
+                }
+            }
         }
 
         let merge_side = |endpoints: &[String], side: &str, warnings: &mut Vec<String>| -> String {
@@ -687,5 +696,18 @@ mod tests {
         assert_eq!(detect(r##"{"@context": {}}"##, ""), SchemaFormat::JsonLd);
         assert_eq!(detect(r##"{"entity_types": []}"##, ""), SchemaFormat::Json);
         assert_eq!(detect("entity_types: []", "yaml"), SchemaFormat::Yaml);
+    }
+
+    #[test]
+    fn manchester_documents_starting_with_any_axiom_frame_are_detected() {
+        for frame in [
+            "DisjointProperties: :p, :q",
+            "EquivalentProperties: :p, :q",
+            "SameIndividual: :a, :b",
+            "DifferentIndividuals: :a, :b",
+            "DisjointClasses: :A, :B",
+        ] {
+            assert_eq!(detect(frame, ""), SchemaFormat::Manchester, "{frame}");
+        }
     }
 }

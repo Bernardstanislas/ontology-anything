@@ -24,8 +24,11 @@
 //!    Names, aliases and short forms may join groups only if their identifiers agree.
 //! 7. **Schema enforcement.** Relation endpoints are type-checked (reversed edges are
 //!    flipped), cardinality and `relation_count.max` keep the best edge, `irreflexive`
-//!    drops self-loops, one repair call fills missing required properties, and what still
-//!    breaks the schema is held as `schema_violation` (strict and hybrid).
+//!    and `asymmetric` drop self-loops, edges stated both ways under an `asymmetric`
+//!    relation and edges on the same ends under `disjoint_with` relations are held as
+//!    conflict (unless their times do not overlap), one repair call fills missing
+//!    required properties, and what still breaks the schema is held as
+//!    `schema_violation` (strict and hybrid).
 //! 8. **Optional calibrated check.** When the provider offers a Decisions API model, each
 //!    relation gets a `noul` probability; without one (or if it fails) relations are kept.
 
@@ -50,8 +53,8 @@ use crate::pipeline::backbone;
 use crate::pipeline::grounded_v3::structured_ext;
 use crate::pipeline::grounded_v5::borrow_full_text;
 use crate::pipeline::validator::{
-    find_disjoint_conflicts, find_unique_conflicts, in_range, validate_graph, DisjointConflict,
-    UniqueConflict,
+    find_asymmetric_pairs, find_disjoint_conflicts, find_disjoint_relation_pairs,
+    find_unique_conflicts, in_range, validate_graph, DisjointConflict, UniqueConflict,
 };
 use crate::pipeline::PipelineContext;
 use crate::preprocess::{MultimodalChunk, PreprocessedInput};
@@ -293,6 +296,27 @@ pub fn render_schema_guide(schema: &OntologySchema, mode: SchemaMode) -> String 
         }
         if let Some(card) = schema.cardinality_of(&rt.name) {
             g.push_str(&format!(" [{}]", card.as_str()));
+        }
+        if !rt.disjoint_with.is_empty() {
+            g.push_str(&format!(
+                " (never on the same pair as: {})",
+                rt.disjoint_with.join(", ")
+            ));
+        }
+        if schema.constraints.iter().any(|c| {
+            ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Asymmetric)
+                && c.target.trim() == rt.name
+        }) {
+            g.push_str(" (asymmetric: never both A -> B and B -> A, never A -> A)");
+        }
+        for c in schema.constraints.iter().filter(|c| {
+            ConstraintKind::parse(&c.kind) == Some(ConstraintKind::PropertyChain)
+                && c.target.trim() == rt.name
+        }) {
+            g.push_str(&format!(
+                " (implied by the chain {})",
+                c.chain().join(" then ")
+            ));
         }
         if let Some(ref d) = rt.description {
             g.push_str(&format!(": {d}"));
@@ -2422,13 +2446,18 @@ impl<'a> Run<'a> {
             kept.push(r);
         }
 
-        // Irreflexive relations never loop (including sub-relations).
+        // Irreflexive and asymmetric relations never loop (including sub-relations).
         let irreflexive: HashSet<&str> = self
             .idx
             .schema
             .constraints
             .iter()
-            .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Irreflexive))
+            .filter(|c| {
+                matches!(
+                    ConstraintKind::parse(&c.kind),
+                    Some(ConstraintKind::Irreflexive | ConstraintKind::Asymmetric)
+                )
+            })
             .map(|c| c.target.as_str())
             .collect();
         let mut dropped: Vec<Relation> = Vec::new();
@@ -2442,6 +2471,51 @@ impl<'a> Run<'a> {
             }
             !lp
         });
+
+        // Asymmetric relations stated both ways, and disjoint relations on the same ends,
+        // at overlapping times: the source cannot hold both, so both are held as conflict.
+        // A past pair (`valid_until`) next to a current one is kept.
+        let mut logic: BTreeMap<usize, (&'static str, Vec<usize>)> = BTreeMap::new();
+        for (rule, pairs) in [
+            ("asymmetric", find_asymmetric_pairs(self.idx.schema, &kept)),
+            (
+                "disjoint_with",
+                find_disjoint_relation_pairs(self.idx.schema, &kept),
+            ),
+        ] {
+            for (i, j) in pairs {
+                for x in [i, j] {
+                    let e = logic.entry(x).or_insert((rule, Vec::new()));
+                    for y in [i, j] {
+                        if !e.1.contains(&y) {
+                            e.1.push(y);
+                        }
+                    }
+                }
+            }
+        }
+        let mut logic_held: Vec<(Relation, Value)> = Vec::new();
+        if !logic.is_empty() {
+            for (&i, (rule, group)) in &logic {
+                let detail = json!({
+                    "rule": rule,
+                    "candidates": group.iter().map(|&j| json!({
+                        "relation": kept[j].relation_type,
+                        "source": name_of(&self.entities, &kept[j].source_id),
+                        "target": name_of(&self.entities, &kept[j].target_id),
+                        "evidence": kept[j].provenance.first().and_then(|p| p.evidence.clone()),
+                    })).collect::<Vec<_>>(),
+                });
+                logic_held.push((kept[i].clone(), detail));
+            }
+            info!(file = %ctx.filename, relations = logic.len(), "relations break asymmetric or disjoint_with rules with each other; held as conflict");
+            let mut idx = 0;
+            kept.retain(|_| {
+                let k = !logic.contains_key(&idx);
+                idx += 1;
+                k
+            });
+        }
 
         // Cardinality: aggregate slots across `relation_ancestors()` so sibling
         // sub-relations (e.g. HAS_MOTHER and HAS_FATHER under functional HAS_PARENT)
@@ -2607,7 +2681,7 @@ impl<'a> Run<'a> {
                 ctx,
             );
         }
-        for (r, detail) in conflict_held {
+        for (r, detail) in logic_held.into_iter().chain(conflict_held) {
             let label = rel_label(&self.entities, &r);
             self.hold_with(
                 "relation",
@@ -3430,6 +3504,7 @@ pub async fn extract(
                 iri_source: None,
                 same_as: Vec::new(),
                 subclass_of: None,
+                disjoint_with: Vec::new(),
                 name: name.clone(),
                 description: None,
                 source: s.clone(),
@@ -4068,5 +4143,141 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn render_schema_guide_states_relation_disjoint_chain_and_asymmetric_rules() {
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "disjoint_with": ["HAS_SPOUSE"]},
+                {"name": "HAS_SPOUSE", "source": "Person", "target": "Person"},
+                {"name": "HAS_BROTHER", "source": "Person", "target": "Person"},
+                {"name": "HAS_UNCLE", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [
+                {"kind": "asymmetric", "target": "HAS_PARENT"},
+                {"kind": "property_chain", "target": "HAS_UNCLE", "params": {"chain": ["HAS_PARENT", "HAS_BROTHER"]}}
+            ]
+        }))
+        .unwrap();
+        let guide = render_schema_guide(&s, SchemaMode::Strict);
+        assert!(
+            guide.contains("- HAS_PARENT (Person -> Person) (never on the same pair as: HAS_SPOUSE) (asymmetric: never both A -> B and B -> A, never A -> A)"),
+            "{guide}"
+        );
+        assert!(
+            guide.contains(
+                "- HAS_UNCLE (Person -> Person) (implied by the chain HAS_PARENT then HAS_BROTHER)"
+            ),
+            "{guide}"
+        );
+    }
+
+    #[test]
+    fn enforce_relations_holds_asymmetric_and_disjoint_relation_conflicts() {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let schema: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person", "disjoint_with": ["HAS_SPOUSE"]},
+                {"name": "HAS_MOTHER", "source": "Person", "target": "Person", "subclass_of": "HAS_PARENT"},
+                {"name": "HAS_SPOUSE", "source": "Person", "target": "Person"},
+                {"name": "KNOWS", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [{"kind": "asymmetric", "target": "HAS_PARENT"}]
+        }))
+        .unwrap();
+        schema.validate().unwrap();
+        let mk_ent = |id: &str| -> Entity {
+            serde_json::from_value(json!({"id": id, "type": "Person", "properties": {"name": id}}))
+                .unwrap()
+        };
+        let mk_rel = |id: &str, ty: &str, s: &str, t: &str, props: Value| -> Relation {
+            serde_json::from_value(json!({
+                "id": id, "type": ty, "source_id": s, "target_id": t, "properties": props
+            }))
+            .unwrap()
+        };
+        let ctx = PipelineContext {
+            provider: Arc::new(crate::provider::offline::OfflineProvider),
+            ai_semaphore: Arc::new(Semaphore::new(1)),
+            metrics: Arc::new(crate::metrics::EngineMetrics::default()),
+            filename: "test.txt".to_string(),
+        };
+        let mut run = Run {
+            idx: SchemaIndex::new(&schema),
+            mode: SchemaMode::Strict,
+            allow_weak_relations: true,
+            entities: ["a", "b", "c", "d", "e", "f"].map(mk_ent).to_vec(),
+            relations: vec![
+                // Asymmetric sub-relation loop -> schema_violation.
+                mk_rel("r_loop", "HAS_MOTHER", "a", "a", json!({})),
+                // Both ways at once -> both held as conflict.
+                mk_rel("r_ab", "HAS_PARENT", "a", "b", json!({})),
+                mk_rel("r_ba", "HAS_MOTHER", "b", "a", json!({})),
+                // Both ways, but the first ended before the second began -> both kept.
+                mk_rel(
+                    "r_cd",
+                    "HAS_PARENT",
+                    "c",
+                    "d",
+                    json!({"valid_until": "2000"}),
+                ),
+                mk_rel(
+                    "r_dc",
+                    "HAS_PARENT",
+                    "d",
+                    "c",
+                    json!({"valid_from": "2001"}),
+                ),
+                // Disjoint relations on the same ends -> both held as conflict.
+                mk_rel("r_par", "HAS_MOTHER", "e", "f", json!({})),
+                mk_rel("r_spo", "HAS_SPOUSE", "e", "f", json!({})),
+                // A spouse the other way and an unrelated relation stay.
+                mk_rel("r_spo2", "HAS_SPOUSE", "f", "e", json!({})),
+                mk_rel("r_knows", "KNOWS", "e", "f", json!({})),
+            ],
+            held: Vec::new(),
+            ext: ProposedExtensions::default(),
+            discovered_entities: BTreeMap::new(),
+            discovered_relations: BTreeMap::new(),
+            next_id: 100,
+        };
+        run.enforce_relations(&ctx);
+
+        let mut kept: Vec<&str> = run.relations.iter().map(|r| r.id.as_str()).collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            ["r_cd", "r_dc", "r_knows", "r_spo2"],
+            "{:#?}",
+            run.held
+        );
+        let held = |reason: HeldReason| {
+            let mut v: Vec<&str> = run
+                .held
+                .iter()
+                .filter(|h| h.reason == reason)
+                .map(|h| h.fact_type.as_str())
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(held(HeldReason::SchemaViolation), ["HAS_MOTHER"]);
+        assert_eq!(
+            held(HeldReason::Conflict),
+            ["HAS_MOTHER", "HAS_MOTHER", "HAS_PARENT", "HAS_SPOUSE"]
+        );
+        assert!(run.held.iter().any(|h| h
+            .detail
+            .as_ref()
+            .is_some_and(|d| d["rule"] == "disjoint_with")));
+        assert!(run
+            .held
+            .iter()
+            .any(|h| h.detail.as_ref().is_some_and(|d| d["rule"] == "asymmetric")));
     }
 }

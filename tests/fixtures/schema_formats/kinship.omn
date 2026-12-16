@@ -1,0 +1,35 @@
+Prefix: : <http://example.org/kin#>
+
+Ontology: <http://example.org/kin>
+
+Class: Person
+
+ObjectProperty: hasParent
+    Characteristics: Asymmetric
+    Domain: Person
+    Range: Person
+    DisjointWith: hasChild
+
+ObjectProperty: hasChild
+    Domain: Person
+    Range: Person
+
+ObjectProperty: hasBrother
+    Domain: Person
+    Range: Person
+
+ObjectProperty: hasSpouse
+    Domain: Person
+    Range: Person
+
+ObjectProperty: hasUncle
+    Domain: Person
+    Range: Person
+    SubPropertyChain: hasParent o hasBrother
+
+ObjectProperty: hasGreatUncle
+    Domain: Person
+    Range: Person
+    SubPropertyChain: hasParent o hasParent o hasBrother
+
+DisjointProperties: hasSpouse, hasParent, hasBrother
