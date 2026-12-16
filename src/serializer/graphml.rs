@@ -3,7 +3,9 @@
 //! Every attribute is declared with a `<key>`: the run's meta on the graph
 //! (`extraction_strategy`...), `type`, `label`, `aliases`, `confidence`, `evidence`,
 //! `locator` and each property on nodes (typed `long`, `double`, `boolean` or `string`),
-//! and `type`, `confidence`, `evidence` and properties on edges. Node ids are
+//! and `type`, `confidence`, `evidence`, `locator` and properties on edges. `evidence` and
+//! `locator` hold the first quote and place; `evidences` and `locators` hold every
+//! distinct one, so a fact merged from page 3 and page 9 keeps both. Node ids are
 //! document-independent ([`crate::ir::stable_id_map`]); lists are JSON text.
 
 use serde_json::Value;
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use super::neo4j_csv::Kind;
-use super::{meta_pairs, value_text};
+use super::{fact_evidences, fact_locators, json_list, meta_pairs, value_text};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
 
 /// XML text with `& < > " '` escaped and characters XML 1.0 forbids dropped.
@@ -107,6 +109,30 @@ fn data(out: &mut String, indent: &str, key: &str, text: &str) {
     );
 }
 
+/// `<prefix>locators` and `<prefix>evidences` (JSON lists) with every distinct source
+/// location and quote; returns how many of each were written.
+fn provenance_data(out: &mut String, prefix: &str, prov: &[Provenance]) -> (usize, usize) {
+    let locators = fact_locators(prov);
+    let evidences = fact_evidences(prov);
+    if !locators.is_empty() {
+        data(
+            out,
+            "      ",
+            &format!("{prefix}locators"),
+            &json_list(&locators),
+        );
+    }
+    if !evidences.is_empty() {
+        data(
+            out,
+            "      ",
+            &format!("{prefix}evidences"),
+            &json_list(&evidences),
+        );
+    }
+    (locators.len(), evidences.len())
+}
+
 const NODE_FIXED: &[&str] = &[
     "type",
     "label",
@@ -114,6 +140,8 @@ const NODE_FIXED: &[&str] = &[
     "confidence",
     "evidence",
     "locator",
+    "locators",
+    "evidences",
     "source_blake3",
     "strategy",
     "models",
@@ -123,6 +151,9 @@ const EDGE_FIXED: &[&str] = &[
     "type",
     "confidence",
     "evidence",
+    "locator",
+    "locators",
+    "evidences",
     "source_blake3",
     "strategy",
     "models",
@@ -165,6 +196,8 @@ pub fn serialize(ir: &OntologyIR) -> String {
         ("n_confidence", "confidence", "double"),
         ("n_evidence", "evidence", "string"),
         ("n_locator", "locator", "string"),
+        ("n_locators", "locators", "string"),
+        ("n_evidences", "evidences", "string"),
     ] {
         key_decl(&mut out, id, "node", name, ty);
     }
@@ -185,6 +218,9 @@ pub fn serialize(ir: &OntologyIR) -> String {
         ("e_type", "type", "string"),
         ("e_confidence", "confidence", "double"),
         ("e_evidence", "evidence", "string"),
+        ("e_locator", "locator", "string"),
+        ("e_locators", "locators", "string"),
+        ("e_evidences", "evidences", "string"),
     ] {
         key_decl(&mut out, id, "edge", name, ty);
     }
@@ -206,10 +242,12 @@ pub fn serialize(ir: &OntologyIR) -> String {
     for ((k, v), kind) in meta.iter().zip(&meta_kinds) {
         data(&mut out, "    ", &format!("g_{k}"), &data_text(v, *kind));
     }
-    let mut written: HashSet<&str> = HashSet::new();
+    // (locators, evidence quotes) written, for the log.
+    let mut written = (0usize, 0usize);
+    let mut nodes: HashSet<&str> = HashSet::new();
     for e in &ir.entities {
         let Some(id) = ids.get(&e.id) else { continue };
-        if !written.insert(id.as_str()) {
+        if !nodes.insert(id.as_str()) {
             continue;
         }
         let _ = writeln!(out, "    <node id=\"{}\">", esc(id));
@@ -234,6 +272,9 @@ pub fn serialize(ir: &OntologyIR) -> String {
         if let Some(p) = e.provenance.first() {
             data(&mut out, "      ", "n_locator", &p.to_locator());
         }
+        let (l, ev) = provenance_data(&mut out, "n_", &e.provenance);
+        written.0 += l;
+        written.1 += ev;
         lineage_data(&mut out, "n_", e.lineage.as_ref());
         for (name, k) in &nkeys {
             if let Some(v) = e.properties.get(*name).filter(|v| !v.is_null()) {
@@ -268,6 +309,12 @@ pub fn serialize(ir: &OntologyIR) -> String {
         if let Some(ev) = evidence(&r.provenance) {
             data(&mut out, "      ", "e_evidence", ev);
         }
+        if let Some(p) = r.provenance.first() {
+            data(&mut out, "      ", "e_locator", &p.to_locator());
+        }
+        let (l, ev) = provenance_data(&mut out, "e_", &r.provenance);
+        written.0 += l;
+        written.1 += ev;
         lineage_data(&mut out, "e_", r.lineage.as_ref());
         for (name, k) in &ekeys {
             if let Some(v) = r.properties.get(*name).filter(|v| !v.is_null()) {
@@ -277,5 +324,11 @@ pub fn serialize(ir: &OntologyIR) -> String {
         out.push_str("    </edge>\n");
     }
     out.push_str("  </graph>\n</graphml>\n");
+    tracing::debug!(
+        format = "graphml",
+        locators = written.0,
+        evidence = written.1,
+        "provenance written"
+    );
     out
 }

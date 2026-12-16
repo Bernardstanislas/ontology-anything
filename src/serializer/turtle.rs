@@ -1,10 +1,11 @@
 //! RDF 1.1 Turtle, the same graph as JSON-LD in the text form triple stores load.
 //!
 //! * Entities are `ent:<stable id>` ([`crate::ir::stable_id_map`]) with `a <Type>`,
-//!   `rdfs:label`, one triple per property value, `oa:alias`, `oa:confidence` and the
-//!   first verified quote as `oa:evidence`.
+//!   `rdfs:label`, one triple per property value, `oa:alias`, `oa:confidence`, every
+//!   distinct quote the verifier did not reject as `oa:evidence` and every distinct
+//!   source location as `oa:locator` (`page 3`, `page 9`).
 //! * Each relation is a direct triple on its source, plus an `rdf:Statement` with its
-//!   evidence, confidence and properties when it has any.
+//!   locators, evidence, confidence and properties when it has any.
 //! * Entities and statements carry their lineage: `oa:source_blake3`, `oa:strategy`,
 //!   `oa:model` and `oa:accepted_by`.
 //! * The run is an `oa:ExtractionRun` node whose properties are `meta`
@@ -15,8 +16,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::json_ld::{xsd_range, Ns};
-use super::meta_pairs;
-use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
+use super::{fact_evidences, fact_locators, meta_pairs};
+use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
 use crate::schema::ConstraintKind;
 
@@ -65,7 +66,7 @@ fn iri(full: &str) -> String {
 }
 
 /// Percent-encodes everything but unreserved ASCII, for a name inside a namespace.
-fn local(name: &str) -> String {
+pub(crate) fn local(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~') {
@@ -131,10 +132,18 @@ fn lineage_pos(l: Option<&FactLineage>) -> Vec<(String, Vec<String>)> {
     ]
 }
 
-fn evidence(prov: &[Provenance]) -> Option<&str> {
-    prov.iter()
-        .filter(|p| p.verified != Some(false))
-        .find_map(|p| p.evidence.as_deref())
+/// `oa:evidence` and `oa:locator` with every distinct quote and source location.
+fn provenance_pos(prov: &[crate::ir::Provenance]) -> [(String, Vec<String>); 2] {
+    [
+        (
+            "oa:evidence".into(),
+            fact_evidences(prov).into_iter().map(literal).collect(),
+        ),
+        (
+            "oa:locator".into(),
+            fact_locators(prov).iter().map(|l| literal(l)).collect(),
+        ),
+    ]
 }
 
 /// Writes one subject block: `subject p1 o1 , o2 ;\n    p2 o3 .`
@@ -220,6 +229,8 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         outgoing.entry(r.source_id.as_str()).or_default().push(r);
     }
 
+    // (locators, evidence quotes) written, for the log.
+    let mut written = (0usize, 0usize);
     for e in &ir.entities {
         let mut pos: Vec<(String, Vec<String>)> = vec![("a".into(), vec![class(&e.entity_type)])];
         if let Some(n) = e.display_name() {
@@ -239,12 +250,10 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
                 vec![format!("{}^^xsd:decimal", literal(&format!("{c}")))],
             ));
         }
-        if let Some(ev) = evidence(&e.provenance) {
-            pos.push(("oa:evidence".into(), vec![literal(ev)]));
-        }
-        if let Some(p) = e.provenance.first() {
-            pos.push(("oa:locator".into(), vec![literal(&p.to_locator())]));
-        }
+        let prov = provenance_pos(&e.provenance);
+        written.0 += prov[1].1.len();
+        written.1 += prov[0].1.len();
+        pos.extend(prov);
         pos.extend(lineage_pos(e.lineage.as_ref()));
         if let Some(rels) = outgoing.get(e.id.as_str()) {
             let mut by_verb: Vec<(String, Vec<String>)> = Vec::new();
@@ -265,13 +274,17 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         block(&mut out, &node(&e.id), &pos);
     }
 
-    // Statements keep each relation's evidence and properties.
+    // Statements keep each relation's locators, evidence and properties.
+    let mut statements = 0usize;
     for r in &ir.relations {
-        let ev = evidence(&r.provenance);
-        if ev.is_none() && r.confidence.is_none() && r.properties.is_empty() && r.lineage.is_none()
+        if r.provenance.is_empty()
+            && r.confidence.is_none()
+            && r.properties.is_empty()
+            && r.lineage.is_none()
         {
             continue;
         }
+        statements += 1;
         let mut pos: Vec<(String, Vec<String>)> = vec![
             ("a".into(), vec!["rdf:Statement".into()]),
             ("rdf:subject".into(), vec![node(&r.source_id)]),
@@ -287,9 +300,10 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
                 vec![format!("{}^^xsd:decimal", literal(&format!("{c}")))],
             ));
         }
-        if let Some(ev) = ev {
-            pos.push(("oa:evidence".into(), vec![literal(ev)]));
-        }
+        let prov = provenance_pos(&r.provenance);
+        written.0 += prov[1].1.len();
+        written.1 += prov[0].1.len();
+        pos.extend(prov);
         pos.extend(lineage_pos(r.lineage.as_ref()));
         let stable = |id: &str| ids.get(id).cloned().unwrap_or_else(|| id.to_string());
         let rid = stable_relation_id(
@@ -299,6 +313,13 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         );
         block(&mut out, &term("rel", &ns.relation, &rid), &pos);
     }
+    tracing::debug!(
+        format = "turtle",
+        statements,
+        locators = written.0,
+        evidence = written.1,
+        "provenance written"
+    );
 
     // The schema as RDFS / OWL declarations under this run's own vocabulary (`oa:`).
     // Public IRIs (`iri`, `same_as`) are linked via `owl:equivalentClass` /
@@ -553,6 +574,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::Provenance;
     use crate::schema::{turtle as schema_turtle, Cardinality, OntologySchema};
     use crate::serializer::json_ld::DEFAULT_BASE_IRI;
     use serde_json::json;
@@ -868,6 +890,76 @@ mod tests {
                 "{report:?}"
             );
         }
+        assert!(report.lossless, "{report:?}");
+    }
+
+    #[test]
+    fn writes_every_locator_and_quote_and_parses_back() {
+        let mut ir = kin_ir();
+        let prov = |page: u32, quote: &str| {
+            let mut p = Provenance::empty(crate::ir::Modality::Text);
+            p.doc.page = Some(page);
+            p.evidence = Some(quote.into());
+            p.verified = Some(true);
+            p
+        };
+        let mut rejected = prov(4, "not in the source");
+        rejected.verified = Some(false);
+        let person = |id: &str, name: &str, provenance: Vec<Provenance>| crate::ir::Entity {
+            id: id.into(),
+            entity_type: "Person".into(),
+            properties: [("name".to_string(), json!(name))].into_iter().collect(),
+            aliases: Vec::new(),
+            provenance,
+            confidence: None,
+            lineage: None,
+        };
+        ir.entities = vec![
+            person(
+                "a",
+                "Ann",
+                vec![
+                    prov(3, "Ann, \"the elder\""),
+                    prov(9, "Ann again"),
+                    rejected,
+                ],
+            ),
+            person("b", "Bo", vec![prov(3, "Bo")]),
+        ];
+        ir.relations = vec![crate::ir::Relation {
+            id: "r".into(),
+            relation_type: "HAS_PARENT".into(),
+            source_id: "b".into(),
+            target_id: "a".into(),
+            properties: Default::default(),
+            provenance: vec![prov(9, "Bo is Ann's son")],
+            confidence: None,
+            lineage: None,
+        }];
+        let ttl = serialize(&ir, DEFAULT_BASE_IRI);
+        assert!(
+            ttl.contains("oa:evidence \"Ann, \\\"the elder\\\"\" , \"Ann again\""),
+            "{ttl}"
+        );
+        // Every place, that of the rejected quote too; only the quote is left out.
+        assert!(
+            ttl.contains("oa:locator \"page 3\" , \"page 9\" , \"page 4\""),
+            "{ttl}"
+        );
+        assert!(!ttl.contains("not in the source"), "{ttl}");
+        // The relation has nothing but provenance, and still gets its statement.
+        assert!(ttl.contains("a rdf:Statement"), "{ttl}");
+        assert!(schema_turtle::parse_terms(&ttl).is_ok(), "{ttl}");
+        let flat = schema_turtle::parse_triples(&ttl).unwrap();
+        let locators = flat.iter().filter(|(_, p, _)| p.ends_with("vocab:locator"));
+        assert_eq!(locators.count(), 5, "{ttl}");
+        let report = crate::serializer::loss_report::compute_loss_report(
+            &ir,
+            crate::schema::OutputFormat::Turtle,
+            &Value::String(ttl),
+        );
+        assert_eq!(report.provenance_locators.kept, 5, "{report:?}");
+        assert_eq!(report.provenance_evidence.kept, 4, "{report:?}");
         assert!(report.lossless, "{report:?}");
     }
 }

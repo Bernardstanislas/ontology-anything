@@ -396,6 +396,12 @@ pub struct ExtractionOptions {
     /// (`create_missing_refs`). `None` defaults to `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_missing_refs: Option<bool>,
+    /// Adds `meta.loss_report` to the response: how many source locations, evidence
+    /// quotes, temporal qualifiers and `subclass_of` links of the facts the chosen output
+    /// format kept (`kept` of `total`), and what it lost. Off by default; it changes
+    /// neither the cached result nor its cache key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loss_report: bool,
 }
 
 impl Default for ExtractionOptions {
@@ -422,6 +428,7 @@ impl Default for ExtractionOptions {
             prompt_version: None,
             on_conflict: None,
             create_missing_refs: None,
+            loss_report: false,
         }
     }
 }

@@ -329,7 +329,18 @@ impl OntologyEngine {
             options.output_format,
         );
 
-        if let Some(cached) = self.cache.get(&cache_key) {
+        // A loss report is kept beside the result under its own key, so asking for one
+        // changes neither the cached bytes nor their key; without it the run is redone.
+        let cached_report = if options.loss_report {
+            self.cache.get(&loss_report_key(&cache_key))
+        } else {
+            None
+        };
+        if let Some(cached) = self
+            .cache
+            .get(&cache_key)
+            .filter(|_| !options.loss_report || cached_report.is_some())
+        {
             self.metrics.record_cache_hit();
             let mut v: Value = serde_json::from_slice(&cached).map_err(|e| {
                 EngineError::Internal(format!("cached result is not valid JSON: {e}"))
@@ -337,6 +348,13 @@ impl OntologyEngine {
             if let Some(meta) = v.get_mut("meta").and_then(|m| m.as_object_mut()) {
                 meta.insert("cache_hit".to_string(), Value::Bool(true));
                 meta.insert("elapsed_ms".to_string(), Value::from(0u64));
+            }
+            if let Some(report) = cached_report.and_then(|r| serde_json::from_slice(&r).ok()) {
+                info!(
+                    format = options.output_format.as_str(),
+                    "loss report served from the cache"
+                );
+                attach_loss_report(&mut v, report);
             }
             return Ok(Bytes::from(serde_json::to_vec(&v).unwrap_or_default()));
         }
@@ -511,6 +529,9 @@ impl OntologyEngine {
                                 )));
                             }
                             Err(e) => {
+                                if options.loss_report {
+                                    warn!(strategy = strategy.name(), "loss report skipped: the strategy's JSON is not a property graph");
+                                }
                                 warn!(strategy = strategy.name(), error = %e, "direct JSON is not a property graph; known entities not applied");
                                 return Ok(self.store(
                                     cache_key,
@@ -560,7 +581,9 @@ impl OntologyEngine {
             };
             mark_cut_off(&mut ir, watch.cut_off());
             post.run(&mut ir).await?;
-            return Ok(self.store(cache_key, finish_with_lineage(ir, &options, stamp.as_ref())));
+            return Ok(
+                self.store_finished(cache_key, finish_with_lineage(ir, &options, stamp.as_ref()))
+            );
         }
         let mut archive_failures: Vec<String> = Vec::new();
         let has_prebuilt = parts.iter().any(|p| p.prebuilt.is_some());
@@ -680,7 +703,7 @@ impl OntologyEngine {
         }
         mark_cut_off(&mut ir, watch.cut_off());
         post.run(&mut ir).await?;
-        Ok(self.store(cache_key, finish(ir, &options)))
+        Ok(self.store_finished(cache_key, finish(ir, &options)))
     }
 
     /// Caches a serialized result and hands it back.
@@ -689,6 +712,27 @@ impl OntologyEngine {
             self.cache.insert(cache_key, serialized.clone());
         }
         serialized
+    }
+
+    /// Caches a finished result as is and, when one was asked for, its loss report under
+    /// [`loss_report_key`]; hands the result back with the report in `meta.loss_report`.
+    fn store_finished(&self, cache_key: String, finished: Finished) -> Bytes {
+        let Some(report) = finished.report else {
+            return self.store(cache_key, finished.bytes);
+        };
+        let report = serde_json::to_value(&report).unwrap_or(Value::Null);
+        if self.cache.enabled() && !cache_key.is_empty() {
+            self.cache.insert(
+                loss_report_key(&cache_key),
+                Bytes::from(serde_json::to_vec(&report).unwrap_or_default()),
+            );
+        }
+        let bytes = self.store(cache_key, finished.bytes);
+        let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
+            return bytes;
+        };
+        attach_loss_report(&mut v, report);
+        Bytes::from(serde_json::to_vec(&v).unwrap_or_default())
     }
 
     /// Submits an async job backed by a spooled file on disk.
@@ -917,18 +961,63 @@ impl Post<'_> {
     }
 }
 
+/// Cache key of the loss report of the result cached under `cache_key`.
+fn loss_report_key(cache_key: &str) -> String {
+    format!("{cache_key}+loss_report")
+}
+
+/// Puts `report` at `meta.loss_report` of a result.
+fn attach_loss_report(v: &mut Value, report: Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    let meta = obj
+        .entry("meta")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert("loss_report".to_string(), report);
+    }
+}
+
+/// A serialized result and, when the options ask for one, its loss report.
+struct Finished {
+    bytes: Bytes,
+    report: Option<crate::serializer::loss_report::LossReport>,
+}
+
 /// Steps every strategy's result goes through, then serialization: known entities,
 /// schema.org IRIs for common types and the caller's source tags, applied once here so
 /// they work the same for every strategy.
-fn finish(ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Bytes {
+fn finish(ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> Finished {
     finish_with_lineage(ir, options, None)
 }
 
 fn finish_with_lineage(
-    mut ir: crate::ir::OntologyIR,
+    ir: crate::ir::OntologyIR,
     options: &ExtractionOptions,
     lineage: Option<&crate::pipeline::lineage::LineageStamp>,
-) -> Bytes {
+) -> Finished {
+    let ir = prepare(ir, options);
+    // The report reads the IR as it is written, so a copy is kept only when asked for.
+    let snapshot = options.loss_report.then(|| ir.clone());
+    let bytes = serialize_prepared(ir, options, lineage);
+    let report = snapshot.map(|ir| {
+        let output: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        crate::serializer::loss_report::compute_loss_report(&ir, options.output_format, &output)
+    });
+    if let Some(r) = &report {
+        info!(
+            format = r.format.as_str(),
+            lossless = r.lossless,
+            locators_kept = r.provenance_locators.kept,
+            locators_total = r.provenance_locators.total,
+            evidence_kept = r.provenance_evidence.kept,
+            evidence_total = r.provenance_evidence.total,
+            "loss report attached"
+        );
+    }
+    Finished { bytes, report }
+}
+
+fn prepare(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> crate::ir::OntologyIR {
     if !options.known_entities.is_empty() {
         crate::ir::known::apply_known_entities(&mut ir, &options.known_entities);
     }
@@ -971,6 +1060,14 @@ fn finish_with_lineage(
     {
         ir.source.uri = Some(uri.to_string());
     }
+    ir
+}
+
+fn serialize_prepared(
+    ir: crate::ir::OntologyIR,
+    options: &ExtractionOptions,
+    lineage: Option<&crate::pipeline::lineage::LineageStamp>,
+) -> Bytes {
     if let Some(stamp) = lineage {
         if options.output_format == crate::schema::OutputFormat::PropertyGraph {
             return Bytes::from(

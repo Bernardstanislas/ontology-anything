@@ -86,10 +86,17 @@ fn parse_options(raw: &str) -> Result<ExtractionOptions> {
 }
 
 fn build_extraction_response(result: Bytes, format: OutputFormat) -> axum::response::Response {
-    // Text formats answer with the text itself; `neo4j_csv` (several files) stays JSON.
+    // Text formats answer with the text itself; `neo4j_csv` (several files) stays JSON,
+    // and so does a text format asked for with `loss_report`: its envelope carries
+    // `meta.loss_report`, which the bare text has no place for.
     if format.is_text() {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result) {
-            if let Some((_, content)) = crate::serializer::envelope_content(&v) {
+            if v.pointer("/meta/loss_report").is_some() {
+                tracing::info!(
+                    format = format.as_str(),
+                    "text format returned in its JSON envelope with meta.loss_report"
+                );
+            } else if let Some((_, content)) = crate::serializer::envelope_content(&v) {
                 tracing::info!(
                     format = format.as_str(),
                     bytes = content.len(),
