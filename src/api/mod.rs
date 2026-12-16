@@ -22,7 +22,7 @@ use crate::preprocess::preprocess_parts_named;
 use crate::provider::openrouter::OpenRouterProvider;
 use crate::provider::{ModelProvider, ProviderRegistry};
 use crate::schema::ExtractionOptions;
-use crate::serializer::serialize_ir_bytes_consuming_with;
+use crate::serializer::serialize_ir_bytes_consuming_with_options;
 
 pub struct OntologyEngine {
     pub config: EngineConfig,
@@ -309,6 +309,14 @@ impl OntologyEngine {
         if let Some(ref uri) = options.source_uri {
             model_key.push_str("+uri=");
             model_key.push_str(&ContentCache::hash_bytes(uri.as_bytes()));
+        }
+        if let Some(on_conflict) = options.on_conflict {
+            model_key.push_str("+on_conflict=");
+            model_key.push_str(on_conflict.as_str());
+        }
+        if let Some(create_missing_refs) = options.create_missing_refs {
+            model_key.push_str("+create_missing_refs=");
+            model_key.push_str(if create_missing_refs { "true" } else { "false" });
         }
 
         let cache_key = ContentCache::compute_key(
@@ -853,10 +861,15 @@ fn finish_with_lineage(
             );
         }
     }
-    Bytes::from(serialize_ir_bytes_consuming_with(
+    let aom = crate::serializer::auto_ontology_mcp::AomSerializeOptions {
+        on_conflict: options.on_conflict.unwrap_or_default(),
+        create_missing_refs: options.create_missing_refs.unwrap_or(true),
+    };
+    Bytes::from(serialize_ir_bytes_consuming_with_options(
         ir,
         options.output_format,
         options.base_iri.as_deref(),
+        aom,
     ))
 }
 

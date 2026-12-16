@@ -713,6 +713,125 @@ async fn test_source_uri_option_and_cache_separation_over_http_and_grpc() {
 }
 
 #[tokio::test]
+async fn test_aom_on_conflict_and_create_missing_refs_over_http_and_grpc_with_cache_separation() {
+    let engine = Arc::new(OntologyEngine::new(EngineConfig::default()).unwrap());
+    engine.register_provider(Arc::new(MockModelProvider::new("mock")), true);
+    let app = http::router(engine.clone());
+    let boundary = "AOMCONFLICTBOUNDARY";
+    let text = "Alice leads the Ontology Engine at Acme Corp.".as_bytes();
+
+    // 1. HTTP sync extraction: flag + create_missing_refs=false -> cache hit -> skip (cache miss).
+    let run_http = |on_conflict: &str, create_missing_refs: bool| {
+        let app = app.clone();
+        let opts = json!({
+            "schema_mode": "auto",
+            "output_format": "auto_ontology_mcp",
+            "source_title": "Conflict Spec",
+            "on_conflict": on_conflict,
+            "create_missing_refs": create_missing_refs
+        })
+        .to_string();
+        async move {
+            let mp = build_multipart(boundary, "spec.txt", "text/plain", text, Some(&opts));
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/ontology/extract")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+
+    let h_flag = run_http("flag", false).await;
+    assert_eq!(h_flag["meta"]["cache_hit"], false);
+    let flag_batches = h_flag["records"].as_array().expect("records array");
+    assert!(!flag_batches.is_empty(), "expected records batches");
+    for batch in flag_batches {
+        assert_eq!(batch["on_conflict"], "flag");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+
+    let h_flag_hit = run_http("flag", false).await;
+    assert_eq!(h_flag_hit["meta"]["cache_hit"], true);
+    for batch in h_flag_hit["records"].as_array().unwrap() {
+        assert_eq!(batch["on_conflict"], "flag");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+
+    let h_skip = run_http("skip", false).await;
+    assert_eq!(h_skip["meta"]["cache_hit"], false);
+    for batch in h_skip["records"].as_array().unwrap() {
+        assert_eq!(batch["on_conflict"], "skip");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+
+    // 2. gRPC extraction with on_conflict=error and cache separation on create_missing_refs.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let svc = GrpcOntologyService::new(engine).into_server();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let mut client = OntologyServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    async fn call_grpc(
+        client: &mut OntologyServiceClient<tonic::transport::Channel>,
+        text: &[u8],
+        on_conflict: &str,
+        create_missing_refs: bool,
+    ) -> (bool, Value) {
+        let opts = json!({
+            "schema_mode": "auto",
+            "output_format": "auto_ontology_mcp",
+            "source_title": "gRPC Conflict Spec",
+            "on_conflict": on_conflict,
+            "create_missing_refs": create_missing_refs
+        })
+        .to_string();
+        let req = ExtractOntologyRequest {
+            data: text.to_vec(),
+            filename: "grpc_conflict.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            options_json: opts,
+        };
+        let resp = client.extract_ontology(req).await.unwrap().into_inner();
+        let val: Value = serde_json::from_str(&resp.result_json).unwrap();
+        (resp.cache_hit, val)
+    }
+
+    let (g1_hit, g1_val) = call_grpc(&mut client, text, "error", false).await;
+    assert!(!g1_hit);
+    assert!(!g1_val["records"].as_array().unwrap().is_empty());
+    for batch in g1_val["records"].as_array().unwrap() {
+        assert_eq!(batch["on_conflict"], "error");
+        assert_eq!(batch["create_missing_refs"], false);
+    }
+
+    let (g2_hit, g2_val) = call_grpc(&mut client, text, "error", true).await;
+    assert!(!g2_hit);
+    for batch in g2_val["records"].as_array().unwrap() {
+        assert_eq!(batch["on_conflict"], "error");
+        assert_eq!(batch["create_missing_refs"], true);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn test_http_async_queue_limit_429_and_spool_cleanup() {
     let mut cfg = EngineConfig::default();
     cfg.limits.max_concurrent_jobs = 1;

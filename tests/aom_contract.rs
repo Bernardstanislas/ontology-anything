@@ -294,16 +294,30 @@ fn check_contract(out: &Value, ctx: &str) {
         "{ctx}: trilogy.parse_payload requires at least one non-empty top-level section"
     );
     if let Some(src) = top.get("source").filter(|v| !v.is_null()) {
-        assert!(
-            src.is_object(),
-            "{ctx}: source must be a JSON object when present"
-        );
+        let src_obj = src
+            .as_object()
+            .unwrap_or_else(|| panic!("{ctx}: source must be a JSON object when present"));
+        if !src_obj.is_empty() {
+            let has_title = src_obj
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_uri = src_obj
+                .get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            assert!(
+                has_title || has_uri,
+                "{ctx}: non-empty source requires source.title or source.uri to be non-empty"
+            );
+        }
     }
     let passages = out["passages"].as_array().unwrap();
     if !passages.is_empty() {
         let src = top
             .get("source")
             .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
             .unwrap_or_else(|| panic!("{ctx}: passages require a non-empty source object"));
         let has_title = src
             .get("title")
@@ -2637,4 +2651,214 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
         "expected Person -MENTIONS-> * to survive round-trip, got: {:?}",
         roundtrip.relation_types
     );
+}
+
+#[test]
+fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
+    use ontology_engine::ir::{
+        Entity, FactLineage, Modality, OntologyIR, ProposedExtensions, Provenance, SourceMetadata,
+    };
+    use ontology_engine::schema::{EntityTypeDef, PropertyDef};
+    use std::collections::BTreeMap;
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "name".to_string(),
+        PropertyDef {
+            prop_type: "string".into(),
+            required: true,
+            description: None,
+            enum_values: None,
+            unit: None,
+        },
+    );
+    let schema = OntologySchema {
+        entity_types: vec![EntityTypeDef {
+            name: "Organization".into(),
+            description: Some("A company or group".into()),
+            properties: props,
+            keys: vec!["name".into()],
+            synonyms: vec!["Company".into()],
+            iri: Some("https://schema.org/Organization".into()),
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: None,
+            disjoint_with: vec![],
+        }],
+        relation_types: vec![],
+        constraints: vec![],
+    };
+
+    let mut ent_props = BTreeMap::new();
+    ent_props.insert("name".into(), json!("Acme Corp"));
+    let entity = Entity {
+        id: "org_acme".into(),
+        entity_type: "Organization".into(),
+        properties: ent_props,
+        aliases: vec![],
+        provenance: vec![Provenance::empty(Modality::Text)],
+        confidence: Some(0.95),
+        lineage: Some(FactLineage {
+            accepted_by: "exact".into(),
+            strategy: "grounded_v17".into(),
+            models: vec!["mock".into()],
+            source_blake3: "deadbeef".into(),
+        }),
+    };
+
+    // (a) Empty passages + empty title + no uri -> fallback title = input_modality ("text").
+    let ir_empty_source = OntologyIR {
+        meta: temporal_test_meta(),
+        schema: schema.clone(),
+        entities: vec![entity.clone()],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: String::new(),
+            kind: "document".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+    let out_fallback = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir_empty_source);
+    assert_eq!(out_fallback["passages"].as_array().unwrap().len(), 0);
+    assert_eq!(out_fallback["source"]["title"], "text");
+    assert!(out_fallback["source"].get("uri").is_none());
+    check_contract(&out_fallback, "empty passages with blank source.title");
+
+    // (b) Empty title + non-empty uri -> uri preserved, title not overwritten, passes contract.
+    let ir_uri_only = OntologyIR {
+        source: SourceMetadata {
+            title: String::new(),
+            kind: "document".into(),
+            uri: Some("https://docs.example.com/acme".into()),
+            ..Default::default()
+        },
+        ..ir_empty_source.clone()
+    };
+    let out_uri_only = ontology_engine::serializer::auto_ontology_mcp::serialize(&ir_uri_only);
+    assert_eq!(
+        out_uri_only["source"]["uri"],
+        "https://docs.example.com/acme"
+    );
+    assert_eq!(out_uri_only["source"]["title"], "");
+    check_contract(&out_uri_only, "URI-only source with empty title");
+
+    // (c) `concepts[].body` carries `## Ontology` on type concepts and `## Overview` / `## Lineage`
+    // on entity concepts, and passes contract 1.3 schema.
+    let concepts = out_fallback["concepts"].as_array().unwrap();
+    let type_concept = concepts
+        .iter()
+        .find(|c| c["name"] == "Organization")
+        .expect("type concept Organization present");
+    let type_body = type_concept["body"]
+        .as_str()
+        .expect("type concept has body");
+    assert!(
+        type_body.contains("## Ontology"),
+        "expected ## Ontology in type concept body, got: {type_body}"
+    );
+    let entity_concept = concepts
+        .iter()
+        .find(|c| c["name"] == "Acme Corp")
+        .expect("entity concept Acme Corp present");
+    let entity_body = entity_concept["body"]
+        .as_str()
+        .expect("entity concept has body");
+    assert!(
+        entity_body.contains("## Overview") && entity_body.contains("## Lineage"),
+        "expected ## Overview and ## Lineage in entity concept body, got: {entity_body}"
+    );
+}
+
+#[test]
+fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
+    use ontology_engine::ir::{
+        Entity, Modality, OntologyIR, ProposedExtensions, Provenance, SourceMetadata,
+    };
+    use ontology_engine::schema::{AomOnConflict, EntityTypeDef, PropertyDef};
+    use ontology_engine::serializer::auto_ontology_mcp::{
+        serialize_with_options, AomSerializeOptions,
+    };
+    use std::collections::BTreeMap;
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "name".to_string(),
+        PropertyDef {
+            prop_type: "string".into(),
+            required: true,
+            description: None,
+            enum_values: None,
+            unit: None,
+        },
+    );
+    let schema = OntologySchema {
+        entity_types: vec![EntityTypeDef {
+            name: "Person".into(),
+            description: None,
+            properties: props,
+            keys: vec!["name".into()],
+            synonyms: vec![],
+            iri: None,
+            iri_source: None,
+            same_as: vec![],
+            subclass_of: None,
+            disjoint_with: vec![],
+        }],
+        relation_types: vec![],
+        constraints: vec![],
+    };
+    let mut ent_props = BTreeMap::new();
+    ent_props.insert("name".into(), json!("Alice"));
+    let ir = OntologyIR {
+        meta: temporal_test_meta(),
+        schema,
+        entities: vec![Entity {
+            id: "p_alice".into(),
+            entity_type: "Person".into(),
+            properties: ent_props,
+            aliases: vec![],
+            provenance: vec![Provenance::empty(Modality::Text)],
+            confidence: Some(0.9),
+            lineage: None,
+        }],
+        relations: vec![],
+        proposed_extensions: ProposedExtensions::default(),
+        source: SourceMetadata {
+            title: "Conflict policy test".into(),
+            kind: "note".into(),
+            ..Default::default()
+        },
+        passages: vec![],
+        glossary: vec![],
+        held: vec![],
+    };
+
+    for policy in [
+        AomOnConflict::Update,
+        AomOnConflict::Skip,
+        AomOnConflict::Error,
+        AomOnConflict::Flag,
+    ] {
+        for create_missing_refs in [true, false] {
+            let out = serialize_with_options(
+                &ir,
+                AomSerializeOptions {
+                    on_conflict: policy,
+                    create_missing_refs,
+                },
+            );
+            let ctx = format!(
+                "on_conflict={} create_missing_refs={create_missing_refs}",
+                policy.as_str()
+            );
+            check_contract(&out, &ctx);
+            let batch = &out["records"][0];
+            assert_eq!(batch["on_conflict"], policy.as_str(), "{ctx}");
+            assert_eq!(batch["create_missing_refs"], create_missing_refs, "{ctx}");
+        }
+    }
 }

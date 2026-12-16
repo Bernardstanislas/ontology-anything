@@ -286,6 +286,32 @@ impl VerificationPolicy {
     }
 }
 
+/// Conflict policy for `auto_ontology_mcp` `add_records` batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AomOnConflict {
+    /// Update existing matching rows with incoming values.
+    #[default]
+    Update,
+    /// Keep existing matching rows untouched.
+    Skip,
+    /// Fail ingestion when a row conflicts with an existing record.
+    Error,
+    /// Preserve both values as a conflict and mark the record disputed.
+    Flag,
+}
+
+impl AomOnConflict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AomOnConflict::Update => "update",
+            AomOnConflict::Skip => "skip",
+            AomOnConflict::Error => "error",
+            AomOnConflict::Flag => "flag",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderOptions {
     pub name: Option<String>,
@@ -361,6 +387,14 @@ pub struct ExtractionOptions {
     /// extraction matching the schema-robustness cassettes; `"v2"` = relation-review pass).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_version: Option<String>,
+    /// Conflict policy emitted on `auto_ontology_mcp` `records[]` batches
+    /// (`update`, `skip`, `error`, `flag`). `None` defaults to `update`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_conflict: Option<AomOnConflict>,
+    /// Whether `auto_ontology_mcp` `records[]` batches auto-create missing referenced rows
+    /// (`create_missing_refs`). `None` defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_missing_refs: Option<bool>,
 }
 
 impl Default for ExtractionOptions {
@@ -385,6 +419,8 @@ impl Default for ExtractionOptions {
             verification_level: None,
             verification_policy: None,
             prompt_version: None,
+            on_conflict: None,
+            create_missing_refs: None,
         }
     }
 }
