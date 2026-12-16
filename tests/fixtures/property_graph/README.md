@@ -22,6 +22,21 @@ value type) or schema drifts from it. A new key raises the minor version; renami
 removing a key raises the major one. Regenerate the file with the command above when the
 shape changes on purpose.
 
+`different_from.json` is Meta Ontology Lean's `contracts/ontology-anything/different_from.example.json`
+at acb0c7d3, copied byte for byte. Ontology Anything e645e097 wrote it with:
+
+```bash
+ontology-anything extract people.csv --schema tests/fixtures/property_graph/people.ttl \
+  --offline -m strict -f property_graph
+```
+
+`people.csv` is `name\nAlex Chen\nChen\n`, and `people.ttl` is the `PEOPLE` schema of
+`tests/trilogy_schemas.rs`, which reads it from this folder. Meta Ontology Lean reads its
+`different_from` constraint as `diffInd` rules. `tests/property_graph_contract.rs` runs the
+same command, sets `elapsed_ms` and `cache_hit` to fixed values, and fails when the output
+differs from the copy. The test writes `people.csv` itself because a CRLF checkout would
+change `source_blake3`.
+
 `held-example.json` pins the shape of `held`. It is written by:
 
 ```bash

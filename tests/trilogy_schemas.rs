@@ -114,19 +114,8 @@ CREATE TABLE BUSAN_SITES (id INT, tenant_id INT, city TEXT, address TEXT);
     );
 }
 
-const PEOPLE: &str = r#"@prefix : <http://example.org/t#> .
-@prefix owl: <http://www.w3.org/2002/07/owl#> .
-@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-:Person a owl:Class .
-:name a owl:DatatypeProperty ; rdfs:domain :Person ; rdfs:range xsd:string .
-:Person owl:hasKey ( :name ) .
-:Alex a :Person ; rdfs:label "Alex Chen" .
-:Chen a :Person ; rdfs:label "Chen" .
-:Alex owl:differentFrom :Chen .
-[] a owl:AllDifferent ; owl:distinctMembers ( :Alex :Chen ) .
-:Ghost owl:differentFrom :Alex .
-"#;
+/// Also the schema of `tests/fixtures/property_graph/different_from.json`.
+const PEOPLE: &str = include_str!("fixtures/property_graph/people.ttl");
 
 #[test]
 fn different_individuals_are_read_kept_apart_and_round_trip() {
