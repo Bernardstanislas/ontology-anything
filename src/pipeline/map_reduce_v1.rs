@@ -704,6 +704,7 @@ impl ExtractionStrategy for MapReduceV1Strategy {
             .collect();
 
         let source = SourceMetadata {
+            original: None,
             blake3: Default::default(),
             tags: Default::default(),
             title: options

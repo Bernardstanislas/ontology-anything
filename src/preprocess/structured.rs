@@ -203,6 +203,12 @@ fn parts_of_entries<B: AsRef<[u8]>>(
 ) -> Result<Vec<LocatedInput>> {
     let mut warnings = skipped;
     let mut parts: Vec<LocatedInput> = Vec::new();
+    // Obsidian notes are read together, so their links resolve across the vault.
+    let mut entries: Vec<(String, B)> = entries.into_iter().collect();
+    let outer = file.filter(|_| walk.depth >= 1);
+    if let Some(vault) = super::obsidian::take_vault(&mut entries, outer) {
+        parts.push(vault);
+    }
     walk.depth += 1;
     for (entry_path, data) in entries {
         // Inside a nested archive, paths start with the archive's own path.

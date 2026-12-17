@@ -714,6 +714,11 @@ pub struct SourceMetadata {
     /// Caller-supplied source tags, unchanged (see [`ExtractionMeta::source_tags`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+    /// The note's path in the user's Obsidian vault, relative to it (POSIX), when the
+    /// input is a note there: auto-ontology-mcp's `index_vault` then leaves it to this
+    /// source instead of indexing it a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1202,6 +1202,7 @@ async fn run_sample_bench() {
         relations: ser_r,
         proposed_extensions: Default::default(),
         source: SourceMetadata {
+            original: None,
             blake3: Default::default(),
             tags: Default::default(),
             title: "Bench Graph".to_string(),

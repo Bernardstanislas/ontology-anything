@@ -701,6 +701,7 @@ pub fn finish_response(
     );
 
     let source = resp.source.unwrap_or_else(|| SourceMetadata {
+        original: None,
         blake3: Default::default(),
         tags: Default::default(),
         title: options.source_title.clone().unwrap_or_default(),

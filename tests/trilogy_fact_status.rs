@@ -253,7 +253,7 @@ fn amount(v: &Value) -> f64 {
 async fn current_facts_add_up_to_1500_in_the_store() {
     let (engine, prompts) = engine();
     let out = extract(&engine, EXPENSES, OutputFormat::AutoOntologyMcp).await;
-    assert_eq!(out["meta"]["contract_version"], "1.5");
+    assert_eq!(out["meta"]["contract_version"], "1.6");
     assert!(
         prompts
             .lock()

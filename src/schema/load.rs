@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use super::{
-    aom, graphql, jsonld, jsonschema, owl, rdfxml, sql, turtle, xml, EntityTypeDef, IriSource,
-    OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+    aom, graphql, jsonld, jsonschema, owl, prose, rdfxml, sql, turtle, xml, EntityTypeDef,
+    IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub enum SchemaFormat {
     SqlDdl,
     JsonSchema,
     GraphqlSdl,
+    /// Plain English sentences (`A Customer has a name and an email (key).`).
+    Prose,
 }
 
 impl SchemaFormat {
@@ -45,6 +47,7 @@ impl SchemaFormat {
             Self::SqlDdl => "sql ddl",
             Self::JsonSchema => "json schema",
             Self::GraphqlSdl => "graphql sdl",
+            Self::Prose => "plain english",
         }
     }
 }
@@ -52,7 +55,7 @@ impl SchemaFormat {
 /// What a schema file can be, for error messages and `--help`.
 pub const FORMATS_HELP: &str = "this engine's schema (JSON or YAML), an auto-ontology-mcp export, \
 Turtle, N-Triples, RDF/XML, JSON-LD, OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, \
-SQL DDL, JSON Schema or GraphQL SDL";
+SQL DDL, JSON Schema, GraphQL SDL or plain English sentences (`A Customer has a name and an email (key).`)";
 
 const MANCHESTER_FRAMES: &[&str] = &[
     "Prefix:",
@@ -178,6 +181,7 @@ pub fn detect(raw: &str, ext: &str) -> SchemaFormat {
         "graphql" | "gql" => SchemaFormat::GraphqlSdl,
         "jsonld" => SchemaFormat::JsonLd,
         "json" => SchemaFormat::Json,
+        _ if prose::looks_like_prose(t) => SchemaFormat::Prose,
         _ => match serde_yaml::from_str::<Value>(t) {
             Ok(v) if v.is_object() => value_format(&v, true),
             _ => SchemaFormat::Yaml,
@@ -257,6 +261,7 @@ pub fn schema_from_text(
         }
         SchemaFormat::GraphqlSdl => graphql::schema_from_graphql_with_warnings(raw)
             .map_err(|e| format!("GraphQL SDL: {e}"))?,
+        SchemaFormat::Prose => prose::schema_from_prose(raw)?,
         SchemaFormat::Json
         | SchemaFormat::Yaml
         | SchemaFormat::AomExport

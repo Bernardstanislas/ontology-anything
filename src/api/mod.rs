@@ -505,6 +505,12 @@ impl OntologyEngine {
         if options.reject_damaged {
             model_key.push_str("+reject_damaged");
         }
+        // A note in a vault resolves its links there and may name its original.
+        let vault = vault_of(&options, &filename);
+        if let Some(v) = &vault {
+            model_key.push_str("+vault=");
+            model_key.push_str(&v.digest());
+        }
         if let Some(create_missing_refs) = options.create_missing_refs {
             model_key.push_str("+create_missing_refs=");
             model_key.push_str(if create_missing_refs { "true" } else { "false" });
@@ -556,6 +562,7 @@ impl OntologyEngine {
         cfg_pre.media_metadata_only = provider.name() == crate::provider::offline::OFFLINE_PROVIDER;
         cfg_pre.no_location = options.no_location;
         cfg_pre.reject_damaged = options.reject_damaged;
+        cfg_pre.vault = vault;
         let ct_owned = content_type.clone();
         let name_owned = filename.clone();
         let parts = tokio::task::spawn_blocking(move || match data {
@@ -1843,6 +1850,50 @@ fn link_attachments(ir: &mut crate::ir::OntologyIR, docs: &[(String, String)]) {
         "attachment facts linked to their documents"
     );
     ir.relations.extend(links);
+}
+
+/// Where the input sits in the user's Obsidian vault: what the CLI found on disk, else
+/// `vault_root` with the input named by its path (relative to the vault, or absolute
+/// inside it). A name outside the vault gets no context, so no `source.original`.
+fn vault_of(
+    options: &ExtractionOptions,
+    filename: &str,
+) -> Option<Arc<crate::config::VaultContext>> {
+    if let Some(v) = &options.vault {
+        return Some(v.clone());
+    }
+    let root = options
+        .vault_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())?;
+    let name = filename.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let rel = if name.starts_with('/') || name.get(1..2) == Some(":") {
+        name.strip_prefix(root)
+            .and_then(|r| r.strip_prefix('/'))
+            .map(str::to_string)
+    } else {
+        Some(name.trim_start_matches("./").to_string())
+    };
+    let rel = rel.filter(|r| {
+        !r.is_empty() && !r.split('/').any(|s| s == "..") && r.split('/').all(|s| !s.is_empty())
+    });
+    match rel {
+        Some(path) => {
+            info!(vault = root, path = %path, "input named by its path in the vault");
+            Some(Arc::new(crate::config::VaultContext {
+                notes: None,
+                path: Some(path),
+                original: true,
+            }))
+        }
+        None => {
+            info!(vault = root, file = %filename, "input is not inside the vault; no source.original");
+            None
+        }
+    }
 }
 
 /// Sets `file` on every locator of a part read from inside an archive.

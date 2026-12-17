@@ -10,6 +10,8 @@ pub mod log;
 pub mod mail;
 #[cfg(feature = "documents")]
 pub mod media;
+#[cfg(feature = "documents")]
+pub mod obsidian;
 pub mod parquet;
 pub mod rdf;
 #[cfg(feature = "documents")]
@@ -426,6 +428,12 @@ pub struct Prebuilt {
     pub schema: Option<crate::schema::OntologySchema>,
     /// Notes for `meta.warnings` that do not make the result partial.
     pub notes: Vec<String>,
+    /// Passages read without a model (the sections of a Markdown note).
+    pub passages: Vec<crate::ir::Passage>,
+    /// `source.kind` of the result, when the reader knows it (`note`).
+    pub source_kind: Option<String>,
+    /// `source.original`: the input's path in the user's Obsidian vault.
+    pub original: Option<String>,
 }
 
 /// Detects the input and preprocesses it into one or more parts.
@@ -503,6 +511,15 @@ pub(crate) fn parts_at(
             cfg,
             walk,
         );
+    }
+    // An Obsidian note (frontmatter or wikilinks, or any Markdown file inside a vault):
+    // notes, links and sections read without a model.
+    if modality == Modality::Text && obsidian::is_markdown(&detected_mime, file) {
+        if let Some(decoded) = text::decode_text(data, claimed_content_type) {
+            if let Some(parts) = obsidian::preprocess_note(&decoded, file, cfg) {
+                return Ok(parts);
+            }
+        }
     }
     if let Some(format) = oa_convert::Format::from_mime(&detected_mime) {
         let mail = match format {
