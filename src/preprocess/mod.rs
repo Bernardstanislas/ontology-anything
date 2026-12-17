@@ -9,6 +9,7 @@ pub mod mail;
 #[cfg(feature = "documents")]
 pub mod media;
 pub mod parquet;
+pub mod rdf;
 #[cfg(feature = "documents")]
 pub mod structured;
 pub mod text;
@@ -423,6 +424,13 @@ pub(crate) fn parts_at(
     if detected_mime == parquet::PARQUET_MIME {
         return parquet::preprocess_parquet(data, cfg);
     }
+    // RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML) before the JSON and
+    // XML tree readers: its triples are the facts.
+    if modality == Modality::Text {
+        if let Some(parts) = rdf::preprocess_rdf(data, claimed_content_type, &detected_mime, file) {
+            return parts;
+        }
+    }
     if detected_mime == structured::SQLITE_MIME {
         return structured::preprocess_sqlite(data, file);
     }
@@ -541,6 +549,11 @@ fn parts_at(
     let (modality, detected_mime) = detect_modality(data, claimed_content_type)?;
     if detected_mime == parquet::PARQUET_MIME {
         return parquet::preprocess_parquet(data, cfg);
+    }
+    if modality == Modality::Text {
+        if let Some(parts) = rdf::preprocess_rdf(data, claimed_content_type, &detected_mime, None) {
+            return parts;
+        }
     }
     plain_parts(data, claimed_content_type, modality, detected_mime, cfg)
 }

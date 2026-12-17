@@ -33,9 +33,20 @@ pub(crate) fn resolve(base: &str, rel: &str) -> String {
 struct Ctx {
     triples: Vec<Triple>,
     blanks: usize,
+    /// Per triple, 1 + the index in `paths` of the element it is written in.
+    at: Vec<u32>,
+    paths: Vec<String>,
 }
 
 impl Ctx {
+    fn push(&mut self, t: Triple, path: &str) {
+        if self.paths.last().map(String::as_str) != Some(path) {
+            self.paths.push(path.to_string());
+        }
+        self.triples.push(t);
+        self.at.push(self.paths.len() as u32);
+    }
+
     fn blank(&mut self) -> Term {
         self.blanks += 1;
         Term::Blank(format!("x{}", self.blanks))
@@ -63,21 +74,68 @@ fn lang_of<'a>(el: &'a Element, inherited: Option<&'a str>) -> Option<&'a str> {
 
 /// Every triple of an RDF/XML document.
 pub(crate) fn parse_terms(text: &str) -> Result<Vec<Triple>, String> {
+    read(text).map(|cx| cx.triples)
+}
+
+/// The paths of `el`'s children: `{parent}/{local}[n]`, `n` counting the siblings of
+/// that name from 1.
+fn child_paths<'e>(parent: &str, el: &'e Element) -> Vec<(String, &'e Element)> {
+    let mut seen: Vec<(&str, &str, usize)> = Vec::new();
+    el.children
+        .iter()
+        .map(|c| {
+            let n = match seen
+                .iter_mut()
+                .find(|(ns, l, _)| *ns == c.ns && *l == c.local)
+            {
+                Some(s) => {
+                    s.2 += 1;
+                    s.2
+                }
+                None => {
+                    seen.push((&c.ns, &c.local, 1));
+                    1
+                }
+            };
+            (format!("{parent}/{}[{n}]", c.local), c)
+        })
+        .collect()
+}
+
+fn read(text: &str) -> Result<Ctx, String> {
     let doc = xml::parse(text)?;
     let mut cx = Ctx {
         triples: Vec::new(),
         blanks: 0,
+        at: Vec::new(),
+        paths: Vec::new(),
     };
     let base = base_of(&doc.root, "");
     let lang = lang_of(&doc.root, None);
+    let root = format!("/{}", doc.root.local);
     if doc.root.ns == RDF && doc.root.local == "RDF" {
-        for n in &doc.root.children {
-            node(&mut cx, n, &base, lang)?;
+        for (path, n) in child_paths(&root, &doc.root) {
+            node(&mut cx, n, &base, lang, &path)?;
         }
     } else {
-        node(&mut cx, &doc.root, &base, lang)?;
+        node(&mut cx, &doc.root, &base, lang, &root)?;
     }
-    Ok(cx.triples)
+    Ok(cx)
+}
+
+/// Every triple of an RDF/XML document with the path of the element it is written in
+/// (`/RDF/Person[2]/knows[1]`).
+pub(crate) fn parse_located(text: &str) -> Result<super::turtle::LocatedTriples, String> {
+    let cx = read(text)?;
+    let n = cx.triples.len();
+    Ok(super::turtle::LocatedTriples {
+        triples: cx.triples,
+        lines: vec![0; n],
+        pointers: cx.at,
+        graphs: vec![0; n],
+        names: cx.paths,
+        errors: Vec::new(),
+    })
 }
 
 fn node(
@@ -85,6 +143,7 @@ fn node(
     el: &Element,
     base: &str,
     inherited_lang: Option<&str>,
+    path: &str,
 ) -> Result<Term, String> {
     let base = base_of(el, base);
     let lang = lang_of(el, inherited_lang);
@@ -98,8 +157,7 @@ fn node(
         cx.blank()
     };
     if !(el.ns == RDF && el.local == "Description") {
-        cx.triples
-            .push((subject.clone(), rdf("type"), Term::Iri(el.name())));
+        cx.push((subject.clone(), rdf("type"), Term::Iri(el.name())), path);
     }
     for (ns, local, v) in &el.attrs {
         if ns == XML_NS || ns.is_empty() {
@@ -107,19 +165,24 @@ fn node(
         }
         if ns == RDF {
             if local == "type" {
-                cx.triples
-                    .push((subject.clone(), rdf("type"), Term::Iri(resolve(&base, v))));
+                cx.push(
+                    (subject.clone(), rdf("type"), Term::Iri(resolve(&base, v))),
+                    path,
+                );
             }
             continue;
         }
-        cx.triples.push((
-            subject.clone(),
-            format!("{ns}{local}"),
-            Term::literal(v.clone(), None, lang.map(str::to_string)),
-        ));
+        cx.push(
+            (
+                subject.clone(),
+                format!("{ns}{local}"),
+                Term::literal(v.clone(), None, lang.map(str::to_string)),
+            ),
+            path,
+        );
     }
-    for p in &el.children {
-        property(cx, &subject, p, &base, lang)?;
+    for (p_path, p) in child_paths(path, el) {
+        property(cx, &subject, p, &base, lang, &p_path)?;
     }
     Ok(subject)
 }
@@ -130,6 +193,7 @@ fn property(
     el: &Element,
     base: &str,
     inherited_lang: Option<&str>,
+    path: &str,
 ) -> Result<(), String> {
     let base = base_of(el, base);
     let lang = lang_of(el, inherited_lang);
@@ -143,21 +207,21 @@ fn property(
     let object = match el.attr(RDF, "parseType") {
         Some("Resource") => {
             let b = cx.blank();
-            for c in &el.children {
-                property(cx, &b, c, &base, lang)?;
+            for (c_path, c) in child_paths(path, el) {
+                property(cx, &b, c, &base, lang, &c_path)?;
             }
             b
         }
         Some("Collection") => {
             let mut items = Vec::new();
-            for c in &el.children {
-                items.push(node(cx, c, &base, lang)?);
+            for (c_path, c) in child_paths(path, el) {
+                items.push(node(cx, c, &base, lang, &c_path)?);
             }
             let mut rest = Term::Iri(rdf("nil"));
             for item in items.into_iter().rev() {
                 let cell = cx.blank();
-                cx.triples.push((cell.clone(), rdf("first"), item));
-                cx.triples.push((cell.clone(), rdf("rest"), rest));
+                cx.push((cell.clone(), rdf("first"), item), path);
+                cx.push((cell.clone(), rdf("rest"), rest), path);
                 rest = cell;
             }
             rest
@@ -169,8 +233,8 @@ fn property(
                 Term::Iri(resolve(&base, r))
             } else if let Some(n) = el.attr(RDF, "nodeID") {
                 Term::Blank(format!("n{n}"))
-            } else if let Some(c) = el.children.first() {
-                node(cx, c, &base, lang)?
+            } else if let Some((c_path, c)) = child_paths(path, el).into_iter().next() {
+                node(cx, c, &base, lang, &c_path)?
             } else {
                 let extra: Vec<&(String, String, String)> = el
                     .attrs
@@ -187,18 +251,21 @@ fn property(
                     // `<p ex:a="1"/>`: a blank node carrying the attributes.
                     let b = cx.blank();
                     for (ns, local, v) in extra {
-                        cx.triples.push((
-                            b.clone(),
-                            format!("{ns}{local}"),
-                            Term::literal(v.clone(), None, lang.map(str::to_string)),
-                        ));
+                        cx.push(
+                            (
+                                b.clone(),
+                                format!("{ns}{local}"),
+                                Term::literal(v.clone(), None, lang.map(str::to_string)),
+                            ),
+                            path,
+                        );
                     }
                     b
                 }
             }
         }
     };
-    cx.triples.push((subject.clone(), pred, object));
+    cx.push((subject.clone(), pred, object), path);
     Ok(())
 }
 

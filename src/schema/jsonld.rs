@@ -85,6 +85,11 @@ impl Ctx {
     fn merge(&mut self, ctx: &Value) {
         match ctx {
             Value::Array(a) => a.iter().for_each(|c| self.merge(c)),
+            // A remote context is not fetched, but schema.org's (what web pages embed)
+            // only sets its vocabulary.
+            Value::String(url) if url.contains("schema.org") => {
+                self.vocab = Some("https://schema.org/".to_string());
+            }
             Value::Object(m) => {
                 if let Some(v) = m.get("@vocab").and_then(Value::as_str) {
                     self.vocab = Some(v.to_string());
@@ -159,15 +164,39 @@ impl Ctx {
 struct Reader {
     triples: Vec<Triple>,
     blanks: usize,
+    /// Per triple, 1 + the index in `pointers` of the node object it is written in.
+    at: Vec<u32>,
+    pointers: Vec<String>,
+    /// The node object being read (1 + its index in `pointers`).
+    here: u32,
+}
+
+/// `key` escaped for a JSON Pointer.
+fn pointer_key(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
 }
 
 impl Reader {
+    fn push(&mut self, t: Triple) {
+        self.triples.push(t);
+        self.at.push(self.here);
+    }
+
     fn blank(&mut self) -> Term {
         self.blanks += 1;
         Term::Blank(format!("j{}", self.blanks))
     }
 
-    fn node(&mut self, m: &Map<String, Value>, ctx: &Ctx) -> Term {
+    fn node(&mut self, m: &Map<String, Value>, ctx: &Ctx, ptr: &str) -> Term {
+        let outer = self.here;
+        self.pointers.push(ptr.to_string());
+        self.here = self.pointers.len() as u32;
+        let t = self.node_at(m, ctx, ptr);
+        self.here = outer;
+        t
+    }
+
+    fn node_at(&mut self, m: &Map<String, Value>, ctx: &Ctx, ptr: &str) -> Term {
         let mut ctx = ctx.clone();
         if let Some(c) = m.get("@context") {
             ctx.merge(c);
@@ -178,7 +207,7 @@ impl Reader {
             None => self.blank(),
         };
         if let Some(g) = m.get("@graph") {
-            self.values(g, &ctx);
+            self.values(g, &ctx, &format!("{ptr}/@graph"));
         }
         let types: Vec<&Value> = match m.get("@type") {
             Some(Value::Array(a)) => a.iter().collect(),
@@ -187,8 +216,7 @@ impl Reader {
         };
         for t in types.into_iter().filter_map(Value::as_str) {
             if let Some(i) = ctx.vocab_iri(t) {
-                self.triples
-                    .push((subject.clone(), format!("{RDF}type"), Term::Iri(i)));
+                self.push((subject.clone(), format!("{RDF}type"), Term::Iri(i)));
             }
         }
         for (k, v) in m {
@@ -214,22 +242,27 @@ impl Reader {
                 .as_deref()
                 .filter(|t| !matches!(*t, "@id" | "@vocab" | "@json"))
                 .and_then(|t| ctx.vocab_iri(t).or_else(|| Some(ctx.id_iri(t))));
-            let items: Vec<&Value> = match v {
-                Value::Array(a) => a.iter().collect(),
-                other => vec![other],
+            let key_ptr = format!("{ptr}/{}", pointer_key(k));
+            let items: Vec<(String, &Value)> = match v {
+                Value::Array(a) => a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| (format!("{key_ptr}/{i}"), x))
+                    .collect(),
+                other => vec![(key_ptr, other)],
             };
             if list {
                 let terms: Vec<Term> = items
                     .iter()
-                    .map(|x| self.object(x, &ctx, iri_valued, default_dt.as_deref()))
+                    .map(|(p, x)| self.object(x, &ctx, iri_valued, default_dt.as_deref(), p))
                     .collect();
                 let l = self.list(terms);
-                self.triples.push((subject.clone(), pred, l));
+                self.push((subject.clone(), pred, l));
                 continue;
             }
-            for x in items {
-                let o = self.object(x, &ctx, iri_valued, default_dt.as_deref());
-                self.triples.push((subject.clone(), pred.clone(), o));
+            for (p, x) in items {
+                let o = self.object(x, &ctx, iri_valued, default_dt.as_deref(), &p);
+                self.push((subject.clone(), pred.clone(), o));
             }
         }
         subject
@@ -239,16 +272,21 @@ impl Reader {
         let mut rest = Term::Iri(format!("{RDF}nil"));
         for item in items.into_iter().rev() {
             let cell = self.blank();
-            self.triples
-                .push((cell.clone(), format!("{RDF}first"), item));
-            self.triples
-                .push((cell.clone(), format!("{RDF}rest"), rest));
+            self.push((cell.clone(), format!("{RDF}first"), item));
+            self.push((cell.clone(), format!("{RDF}rest"), rest));
             rest = cell;
         }
         rest
     }
 
-    fn object(&mut self, v: &Value, ctx: &Ctx, iri_valued: bool, default_dt: Option<&str>) -> Term {
+    fn object(
+        &mut self,
+        v: &Value,
+        ctx: &Ctx,
+        iri_valued: bool,
+        default_dt: Option<&str>,
+        ptr: &str,
+    ) -> Term {
         match v {
             Value::String(s) if iri_valued => {
                 Term::Iri(ctx.vocab_iri(s).unwrap_or_else(|| ctx.id_iri(s)))
@@ -285,16 +323,25 @@ impl Reader {
                 let items: Vec<Term> = match &m["@list"] {
                     Value::Array(a) => a
                         .iter()
-                        .map(|x| self.object(x, ctx, iri_valued, default_dt))
+                        .enumerate()
+                        .map(|(i, x)| {
+                            self.object(x, ctx, iri_valued, default_dt, &format!("{ptr}/@list/{i}"))
+                        })
                         .collect(),
-                    other => vec![self.object(other, ctx, iri_valued, default_dt)],
+                    other => vec![self.object(
+                        other,
+                        ctx,
+                        iri_valued,
+                        default_dt,
+                        &format!("{ptr}/@list"),
+                    )],
                 };
                 self.list(items)
             }
             Value::Object(m) if m.contains_key("@set") => {
-                self.object(&m["@set"], ctx, iri_valued, default_dt)
+                self.object(&m["@set"], ctx, iri_valued, default_dt, &format!("{ptr}/@set"))
             }
-            Value::Object(m) => self.node(m, ctx),
+            Value::Object(m) => self.node(m, ctx, ptr),
             Value::Null => Term::plain_literal(String::new()),
             Value::Bool(b) => Term::literal(b.to_string(), Some(format!("{XSD}boolean")), None),
             Value::Number(n) => {
@@ -309,11 +356,14 @@ impl Reader {
         }
     }
 
-    fn values(&mut self, v: &Value, ctx: &Ctx) {
+    fn values(&mut self, v: &Value, ctx: &Ctx, ptr: &str) {
         match v {
-            Value::Array(a) => a.iter().for_each(|x| self.values(x, ctx)),
+            Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, x)| self.values(x, ctx, &format!("{ptr}/{i}"))),
             Value::Object(m) => {
-                self.node(m, ctx);
+                self.node(m, ctx, ptr);
             }
             _ => {}
         }
@@ -322,22 +372,44 @@ impl Reader {
 
 /// Every triple of a JSON-LD document.
 pub(crate) fn parse_terms(v: &Value) -> Result<Vec<Triple>, String> {
+    read(v).map(|r| r.triples)
+}
+
+fn read(v: &Value) -> Result<Reader, String> {
     let mut ctx = Ctx::with_defaults();
     let mut r = Reader {
         triples: Vec::new(),
         blanks: 0,
+        at: Vec::new(),
+        pointers: Vec::new(),
+        here: 0,
     };
     match v {
         Value::Object(m) if m.contains_key("@graph") && !m.contains_key("@id") => {
             if let Some(c) = m.get("@context") {
                 ctx.merge(c);
             }
-            r.values(&m["@graph"], &ctx);
+            r.values(&m["@graph"], &ctx, "/@graph");
         }
-        Value::Object(_) | Value::Array(_) => r.values(v, &ctx),
+        Value::Object(_) | Value::Array(_) => r.values(v, &ctx, ""),
         _ => return Err("JSON-LD: expected an object or a list".into()),
     }
-    Ok(r.triples)
+    Ok(r)
+}
+
+/// Every triple of a JSON-LD document with the JSON Pointer of the node object it is
+/// written in (`/@graph/0`).
+pub(crate) fn parse_located(v: &Value) -> Result<super::turtle::LocatedTriples, String> {
+    let r = read(v)?;
+    let n = r.triples.len();
+    Ok(super::turtle::LocatedTriples {
+        triples: r.triples,
+        lines: vec![0; n],
+        pointers: r.at,
+        graphs: vec![0; n],
+        names: r.pointers,
+        errors: Vec::new(),
+    })
 }
 
 #[cfg(test)]

@@ -34,6 +34,15 @@ pub const INPUT_EXTENSIONS: &[(&str, &str)] = &[
     ("yml", "application/yaml"),
     ("xml", "application/xml"),
     ("toml", "application/toml"),
+    // RDF data: read as triples without a model (see `preprocess::rdf`). An `.owl` file
+    // may be Turtle or RDF/XML; its content decides.
+    ("ttl", "text/turtle"),
+    ("nt", "application/n-triples"),
+    ("nq", "application/n-quads"),
+    ("trig", "application/trig"),
+    ("jsonld", "application/ld+json"),
+    ("rdf", "application/rdf+xml"),
+    ("owl", "application/rdf+xml"),
     ("html", "text/html"),
     ("htm", "text/html"),
     ("xhtml", "application/xhtml+xml"),
@@ -198,7 +207,8 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
-/// (SRT, WebVTT, SBV), calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
+/// (SRT, WebVTT, SBV), RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML),
+/// calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
 /// e-mail (`.eml`, `.msg`, mbox: people, messages and replies from the headers, each
 /// attachment read like a ZIP entry, the body skipped offline),
 /// pictures, audio and video (what their embedded EXIF, ID3, Vorbis, MP4 or MOV tags say;
@@ -246,6 +256,11 @@ fn bytes_read_without_model(
     name: Option<&str>,
     depth: usize,
 ) -> bool {
+    // A file declared as RDF (`.ttl`, `.nt`, `.jsonld`...) is read without a model; when it
+    // is broken, its reader says why rather than asking for a schema.
+    if crate::preprocess::rdf::declared(ct).is_some() {
+        return true;
+    }
     let Ok((modality, mime)) = crate::preprocess::detect_modality(data, ct) else {
         return false;
     };
@@ -269,6 +284,10 @@ fn bytes_read_without_model(
             .as_deref()
             .and_then(|n| content_type_for(Path::new(n)));
         return bytes_read_without_model(&inner.data, inner_ct, inner_name.as_deref(), depth + 1);
+    }
+    if let Some(syntax) = crate::preprocess::rdf::sniff_bytes(data, ct, &mime) {
+        debug!(syntax = syntax.name(), "offline input check: rdf data");
+        return true;
     }
     crate::preprocess::structured::is_archive_mime(&mime)
         || matches!(
