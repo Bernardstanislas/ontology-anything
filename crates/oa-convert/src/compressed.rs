@@ -129,6 +129,39 @@ pub struct Decompressed {
     /// The original file name a gzip header carries (FNAME), reduced to its last
     /// path segment; `None` for other codecs or when the header has none.
     pub stored_name: Option<String>,
+    /// The stream ends before its end marker (a download cut short): `data` is what
+    /// decompressed before the cut, its last record possibly incomplete.
+    pub truncated: bool,
+}
+
+impl Decompressed {
+    /// What the cut cost, for warnings and errors; `None` for a whole stream.
+    pub fn damage(&self, packed: usize) -> Option<crate::damage::Damage> {
+        self.truncated.then(|| {
+            crate::damage::Damage::new(
+                format!("{} stream", self.codec.label()),
+                "truncated",
+                packed as u64,
+            )
+        })
+    }
+}
+
+/// True when a decoder stopped because its input ended early, not because the data
+/// is corrupt (a checksum mismatch, a bad block).
+fn is_cut_short(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        return true;
+    }
+    let m = e.to_string();
+    [
+        "failed to fill whole buffer",
+        "incomplete deflate",
+        "incomplete frame",
+        "EOF reached",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
 }
 
 /// Collects output under the limits; fails with `InvalidData` the moment one is crossed.
@@ -196,8 +229,9 @@ fn pump(mut reader: impl Read, sink: &mut Capped<'_>) -> io::Result<()> {
 }
 
 /// Decompresses one gzip, zstd, bzip2 or xz stream within `limits` and what is left of
-/// `budget` (whose bytes it then spends). A truncated stream, a checksum mismatch, a
-/// size over the limit or a bomb-like ratio is an error, never a panic.
+/// `budget` (whose bytes it then spends). A stream cut short gives what decompressed
+/// before the cut with [`Decompressed::truncated`] set; a checksum mismatch, corrupt
+/// data, a size over the limit or a bomb-like ratio is an error, never a panic.
 pub fn decompress(
     data: &[u8],
     limits: &ZipLimits,
@@ -250,13 +284,27 @@ pub fn decompress(
             })
         }
     };
+    let mut truncated = false;
     if let Err(e) = res {
-        warn!(codec = codec.label(), packed = data.len(), read = sink.out.len(), error = %e, "compressed stream refused");
-        let detail = match e.kind() {
-            io::ErrorKind::UnexpectedEof => format!("{} stream is truncated ({e})", codec.label()),
-            _ => format!("cannot decompress {}: {e}", codec.label()),
-        };
-        return Err(crate::malformed("compressed", detail));
+        if is_cut_short(&e) {
+            warn!(
+                codec = codec.label(),
+                packed = data.len(),
+                read = sink.out.len(),
+                error = %e,
+                "{} stream truncated at byte {}; keeping the {} bytes decompressed before the cut",
+                codec.label(),
+                data.len(),
+                sink.out.len()
+            );
+            truncated = true;
+        } else {
+            warn!(codec = codec.label(), packed = data.len(), read = sink.out.len(), error = %e, "compressed stream refused");
+            return Err(crate::malformed(
+                "compressed",
+                format!("cannot decompress {}: {e}", codec.label()),
+            ));
+        }
     }
     let out = sink.out;
     budget.bytes_left = budget.bytes_left.saturating_sub(out.len() as u64);
@@ -272,6 +320,7 @@ pub fn decompress(
         codec,
         data: out,
         stored_name,
+        truncated,
     })
 }
 
@@ -306,6 +355,84 @@ mod tests {
         };
         let mut b = Budget::new(&small);
         assert!(decompress(&gz(b"a,b\n1,2\n"), &small, &mut b).is_err());
+    }
+
+    fn rows(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| format!("{i},name {i},{}\n", i * 7))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn all_codecs(text: &[u8]) -> Vec<(Codec, Vec<u8>)> {
+        let z = zstd::stream::encode_all(text, 3).unwrap();
+        let mut b = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        b.write_all(text).unwrap();
+        let mut x = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(text), &mut x).unwrap();
+        vec![
+            (Codec::Gzip, gz(text)),
+            (Codec::Zstd, z),
+            (Codec::Bzip2, b.finish().unwrap()),
+            (Codec::Xz, x),
+        ]
+    }
+
+    #[test]
+    fn a_stream_cut_short_returns_what_decompressed_before_the_cut() {
+        let text = rows(20_000);
+        for (codec, packed) in all_codecs(&text) {
+            let whole = decompress(
+                &packed,
+                &ZipLimits::default(),
+                &mut Budget::new(&ZipLimits::default()),
+            )
+            .unwrap();
+            assert!(!whole.truncated, "{codec:?}");
+            assert_eq!(whole.data, text);
+            let half = &packed[..packed.len() / 2];
+            let d = decompress(
+                half,
+                &ZipLimits::default(),
+                &mut Budget::new(&ZipLimits::default()),
+            )
+            .unwrap_or_else(|e| panic!("{codec:?}: {e}"));
+            assert!(d.truncated, "{codec:?}");
+            assert!(d.data.len() < text.len(), "{codec:?}");
+            // Every byte kept is the original's, in order.
+            assert_eq!(&text[..d.data.len()], &d.data[..], "{codec:?}");
+            let dmg = d.damage(half.len()).unwrap();
+            assert_eq!(dmg.cause(), format!("{} stream truncated", codec.label()));
+            assert_eq!(dmg.at, half.len() as u64);
+        }
+        // gzip, zstd and bzip2 stream as they go: half the input gives output.
+        let gz_half = gz(&text);
+        let d = decompress(
+            &gz_half[..gz_half.len() / 2],
+            &ZipLimits::default(),
+            &mut Budget::new(&ZipLimits::default()),
+        )
+        .unwrap();
+        assert!(!d.data.is_empty());
+    }
+
+    #[test]
+    fn corrupt_data_is_still_an_error() {
+        let text = rows(2_000);
+        for (codec, packed) in all_codecs(&text) {
+            let mut bad = packed.clone();
+            let n = bad.len();
+            bad[n - 6] ^= 0xFF;
+            assert!(
+                decompress(
+                    &bad,
+                    &ZipLimits::default(),
+                    &mut Budget::new(&ZipLimits::default())
+                )
+                .is_err(),
+                "{codec:?} with a flipped byte must not read"
+            );
+        }
     }
 
     #[test]

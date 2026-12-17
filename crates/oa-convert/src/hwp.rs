@@ -540,6 +540,7 @@ fn hwpx_sections(zip: &mut Archive, doc: &mut Document) -> Vec<String> {
 pub(crate) fn hwpx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "hwpx")?;
     let mut doc = Document::new(Format::Hwpx);
+    doc.damage = zip.damage();
     let sections = hwpx_sections(&mut zip, &mut doc);
     if sections.is_empty() {
         return Err(crate::malformed("hwpx", "no Contents/section*.xml part"));

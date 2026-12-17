@@ -756,3 +756,30 @@ fn readme_quotes_the_recorded_domain_results() {
         format!("{} (before {})", pct(&now["ufr"]), pct(&before["ufr"]))
     );
 }
+
+#[test]
+fn docs_say_truncated_files_keep_their_complete_start() {
+    let readme = read("README.md");
+    let skill = read("skills/ontology-anything/SKILL.md");
+    let main = read("src/main.rs");
+    assert!(main.contains("reject_damaged: bool"), "the CLI flag moved");
+    for (name, doc) in [("README.md", &readme), ("SKILL.md", &skill)] {
+        assert!(
+            doc.contains("read up to its last complete record"),
+            "{name} does not say a truncated file keeps its complete start"
+        );
+        assert!(
+            doc.contains("--reject-damaged"),
+            "{name} misses --reject-damaged"
+        );
+        assert!(
+            doc.contains("\"reject_damaged\": true"),
+            "{name} misses the HTTP/gRPC option"
+        );
+    }
+    assert!(
+        ExtractionOptions::parse(r#"{"reject_damaged": true}"#)
+            .unwrap()
+            .reject_damaged
+    );
+}

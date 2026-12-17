@@ -68,11 +68,24 @@ pub struct Unpacked {
     pub entries: Vec<Entry>,
     /// Plain-English notes on entries that were not read, for the result's warnings.
     pub skipped: Vec<String>,
+    /// Set when the archive was cut short and read from its local file headers: what
+    /// was lost. The entry the cut runs through keeps its complete records only.
+    pub damage: Option<crate::damage::Damage>,
 }
 
 /// True for a ZIP local file header.
 pub fn is_zip(data: &[u8]) -> bool {
     data.starts_with(b"PK\x03\x04")
+}
+
+/// The damage of a ZIP cut short (it opens with a local header but has no readable
+/// central directory), or `None` for a whole ZIP and for anything else.
+pub fn cut_short(data: &[u8]) -> Option<crate::damage::Damage> {
+    if !is_zip(data) {
+        return None;
+    }
+    let err = ZipArchive::new(Cursor::new(data)).err()?;
+    Some(crate::zipx::walk_local(data, 100_000).damage(data, &err, |_| true))
 }
 
 /// True for a gzip stream (`1F 8B 08`).
@@ -431,8 +444,11 @@ fn skip(out: &mut Unpacked, path: &str, why: String) {
 /// listed in [`Unpacked::skipped`].
 pub fn unpack(data: &[u8], limits: &ZipLimits, budget: &mut Budget) -> crate::Result<Unpacked> {
     let started = std::time::Instant::now();
-    let mut zip = ZipArchive::new(Cursor::new(data))
-        .map_err(|e| crate::malformed("zip", format!("not a ZIP archive: {e}")))?;
+    let mut zip = match ZipArchive::new(Cursor::new(data)) {
+        Ok(z) => z,
+        Err(e) if is_zip(data) => return unpack_local(data, limits, budget, &e, started),
+        Err(e) => return Err(crate::malformed("zip", format!("not a ZIP archive: {e}"))),
+    };
     let count = zip.len();
     if count > budget.entries_left {
         warn!(
@@ -546,6 +562,155 @@ pub fn unpack(data: &[u8], limits: &ZipLimits, budget: &mut Budget) -> crate::Re
         elapsed_ms = started.elapsed().as_millis() as u64,
         "zip unpacked"
     );
+    Ok(out)
+}
+
+/// [`unpack`] for a ZIP whose central directory cannot be read (the file was cut short):
+/// entries are walked from their local headers under the same limits. Entries before
+/// the cut are read whole; the one the cut runs through keeps its complete records
+/// (lines, rows, elements) and the half record is dropped.
+fn unpack_local(
+    data: &[u8],
+    limits: &ZipLimits,
+    budget: &mut Budget,
+    err: &zip::result::ZipError,
+    started: std::time::Instant,
+) -> crate::Result<Unpacked> {
+    use crate::damage::{complete_prefix, Records};
+    let walked = crate::zipx::walk_local(data, budget.entries_left);
+    let mut damage = walked.damage(data, err, |_| true);
+    if walked.over_limit {
+        warn!(limit = budget.entries_left, "zip refused: too many entries");
+        return Err(crate::malformed(
+            "zip",
+            format!("archive has more than {} entries", budget.entries_left),
+        ));
+    }
+    budget.entries_left -= walked.entries.len();
+    let mut out = Unpacked::default();
+    for e in &walked.entries {
+        let raw = e.name.clone();
+        if raw.ends_with('/') {
+            continue;
+        }
+        let Some(path) = safe_path(&raw) else {
+            skip(&mut out, &raw, "unsafe path (absolute or `..`)".to_string());
+            continue;
+        };
+        if is_junk(&path) {
+            debug!(entry = %path, "zip metadata entry ignored");
+            continue;
+        }
+        if e.encrypted {
+            skip(&mut out, &path, "encrypted".to_string());
+            continue;
+        }
+        let size = e.size;
+        let packed = e.packed.max(1);
+        if size > limits.max_entry_bytes {
+            skip(
+                &mut out,
+                &path,
+                format!(
+                    "{size} bytes is over the {}-byte entry limit",
+                    limits.max_entry_bytes
+                ),
+            );
+            continue;
+        }
+        if size > RATIO_MIN_BYTES && size / packed > limits.max_ratio {
+            skip(
+                &mut out,
+                &path,
+                format!(
+                    "compression ratio {}:1 is over {}:1 (zip bomb)",
+                    size / packed,
+                    limits.max_ratio
+                ),
+            );
+            continue;
+        }
+        if size > budget.bytes_left {
+            skip(
+                &mut out,
+                &path,
+                format!(
+                    "the archive's {}-byte total size limit is reached",
+                    limits.max_total_bytes
+                ),
+            );
+            budget.bytes_left = 0;
+            continue;
+        }
+        let cap = budget.bytes_left.min(limits.max_entry_bytes);
+        let (buf, whole) = match crate::zipx::read_local(data, e, cap) {
+            Ok(r) => r,
+            Err(why) => {
+                skip(&mut out, &path, format!("cannot decompress ({why})"));
+                if e.cut {
+                    damage.partial = None;
+                    damage.dropped.push(path);
+                }
+                continue;
+            }
+        };
+        let real = buf.len() as u64;
+        if real > size.max(RATIO_MIN_BYTES) && real / packed > limits.max_ratio {
+            skip(
+                &mut out,
+                &path,
+                "inflates past its declared size (zip bomb)".to_string(),
+            );
+            budget.bytes_left = budget.bytes_left.saturating_sub(real.min(cap));
+            continue;
+        }
+        budget.bytes_left -= real;
+        let buf = if whole {
+            buf
+        } else if is_zip(&buf) {
+            // A package or archive cut short: its own reader recovers its entries.
+            buf
+        } else if crate::damage::is_binary(&buf) {
+            skip(
+                &mut out,
+                &path,
+                "cut short (binary, cannot be read in part)".to_string(),
+            );
+            damage.partial = None;
+            damage.dropped.push(path);
+            continue;
+        } else {
+            let kept = complete_prefix(&buf, Records::of(Some(&path), None, &buf)).into_owned();
+            damage.dropped_tail = buf.len().saturating_sub(kept.len()) as u64;
+            if kept.iter().all(u8::is_ascii_whitespace) {
+                damage.partial = None;
+                damage.dropped.push(path);
+                continue;
+            }
+            kept
+        };
+        out.entries.push(Entry { path, data: buf });
+    }
+    warn!(
+        at = data.len(),
+        recovered = damage.recovered,
+        partial = damage.partial.as_deref().unwrap_or(""),
+        dropped = damage.dropped.join(", "),
+        error = %err,
+        "zip central directory unreadable; entries read from their local headers"
+    );
+    if out.entries.is_empty() {
+        return Err(crate::malformed("zip", damage.nothing_left("zip")));
+    }
+    info!(
+        entries = walked.entries.len(),
+        read = out.entries.len(),
+        skipped = out.skipped.len(),
+        bytes = out.entries.iter().map(|e| e.data.len()).sum::<usize>(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "zip unpacked from local headers"
+    );
+    out.damage = Some(damage);
     Ok(out)
 }
 

@@ -512,7 +512,7 @@ pub(crate) fn parts_at(
         };
         return match mail {
             Some(kind) => mail::preprocess_mail(data, kind, file, cfg, walk),
-            None => document::preprocess_document(data, format, cfg),
+            None => document::preprocess_document(data, format, file, cfg),
         };
     }
     if oa_convert::Kind::from_mime(&detected_mime) == Some(oa_convert::Kind::Mbox) {

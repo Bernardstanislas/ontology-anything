@@ -30,6 +30,7 @@ fn percent_decode(s: &str) -> String {
 pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "epub")?;
     let mut doc = Document::new(Format::Epub);
+    doc.damage = zip.damage();
 
     let container = zip.text("META-INF/container.xml")?;
     let mut opf_path = None;

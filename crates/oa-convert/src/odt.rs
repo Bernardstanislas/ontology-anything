@@ -58,6 +58,7 @@ fn meta_title(zip: &mut Archive) -> Option<String> {
 pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "odt")?;
     let mut doc = Document::new(Format::Odt);
+    doc.damage = zip.damage();
     doc.title = meta_title(&mut zip);
     let xml = zip.text("content.xml")?;
 
@@ -287,6 +288,7 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
 pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "ods")?;
     let mut doc = Document::new(Format::Ods);
+    doc.damage = zip.damage();
     doc.title = meta_title(&mut zip);
     let xml = zip.text("content.xml")?;
 
@@ -456,6 +458,7 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
 pub(crate) fn odp(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "odp")?;
     let mut doc = Document::new(Format::Odp);
+    doc.damage = zip.damage();
     doc.title = meta_title(&mut zip);
     let xml = zip.text("content.xml")?;
 

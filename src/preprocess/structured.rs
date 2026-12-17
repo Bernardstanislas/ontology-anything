@@ -139,9 +139,43 @@ pub fn preprocess_archive(
             oa_convert::archive::unpack_tar_gz(data, &walk.limits, &mut walk.budget)
         }
     }
-    .map_err(|e| EngineError::InvalidMedia(format!("cannot read {label}: {e}")))?;
+    .map_err(|e| {
+        match oa_convert::archive::cut_short(data).filter(|_| kind == ArchiveKind::Zip) {
+            // Cut short before one complete file: the cut is the cause.
+            Some(d) => EngineError::InvalidMedia(if cfg.reject_damaged {
+                d.refused(file.unwrap_or(label))
+            } else {
+                d.nothing_left(file.unwrap_or(label))
+            }),
+            None => EngineError::InvalidMedia(format!("cannot read {label}: {e}")),
+        }
+    })?;
+    let name = file.unwrap_or(label);
+    let note = match &unpacked.damage {
+        Some(d) if cfg.reject_damaged => {
+            warn!(archive = label, file = name, cause = %d.cause(), at = d.at, "damaged archive refused (reject_damaged)");
+            return Err(EngineError::InvalidMedia(d.refused(name)));
+        }
+        Some(d) => {
+            let w = d.warning(name);
+            warn!(archive = label, file = name, "{w}");
+            Some(w)
+        }
+        None => None,
+    };
     let entries = unpacked.entries.into_iter().map(|e| (e.path, e.data));
-    parts_of_entries(entries, unpacked.skipped, label, file, cfg, walk)
+    let res = parts_of_entries(entries, unpacked.skipped, label, file, cfg, walk);
+    match (res, note) {
+        // Entries read before the cut are whole: a note, so the result is not partial.
+        (Ok(mut parts), Some(w)) => {
+            parts[0].notes.insert(0, w);
+            Ok(parts)
+        }
+        (Err(EngineError::InvalidMedia(m)), Some(w)) => {
+            Err(EngineError::InvalidMedia(format!("{m} ({w})")))
+        }
+        (res, _) => res,
+    }
 }
 
 /// Files read as one input, the way an archive's entries are: each file through the
@@ -249,8 +283,37 @@ pub fn preprocess_compressed(
             walk.limits.max_depth
         )));
     }
-    let unpacked = oa_convert::compressed::decompress(data, &walk.limits, &mut walk.budget)
+    let mut unpacked = oa_convert::compressed::decompress(data, &walk.limits, &mut walk.budget)
         .map_err(|e| EngineError::InvalidMedia(format!("cannot read {label}: {e}")))?;
+    let name = file.unwrap_or(label);
+    // A stream cut short: refused when asked, else its complete records only.
+    let mut damage = unpacked.damage(data.len());
+    if let Some(d) = damage.as_mut() {
+        if cfg.reject_damaged {
+            warn!(
+                codec = label,
+                file = name,
+                at = d.at,
+                "truncated stream refused (reject_damaged)"
+            );
+            return Err(EngineError::InvalidMedia(d.refused(name)));
+        }
+        let inner_name = file
+            .and_then(oa_convert::compressed::inner_name)
+            .or(unpacked.stored_name.as_deref());
+        let before = unpacked.data.len();
+        unpacked.data = complete_records(std::mem::take(&mut unpacked.data), inner_name);
+        d.dropped_tail = before.saturating_sub(unpacked.data.len()) as u64;
+        if unpacked.data.iter().all(u8::is_ascii_whitespace) {
+            warn!(
+                codec = label,
+                file = name,
+                at = d.at,
+                "truncated stream holds no complete record"
+            );
+            return Err(EngineError::InvalidMedia(d.nothing_left(name)));
+        }
+    }
     let inner: Option<String> = file
         .and_then(oa_convert::compressed::inner_name)
         .map(str::to_string)
@@ -295,7 +358,38 @@ pub fn preprocess_compressed(
         walk,
     );
     walk.depth -= 1;
-    res
+    let mut parts = res?;
+    if let (Some(d), Some(first)) = (damage, parts.first_mut()) {
+        let w = d.warning(name);
+        warn!(codec = label, file = name, "{w}");
+        // A note, not a warning: the rows kept are whole, so the result is not partial.
+        first.notes.insert(0, w);
+    }
+    Ok(parts)
+}
+
+/// The complete records of a decompressed text cut short: up to its last complete line,
+/// row, JSON element or XML element, with the containers the cut left open closed. A
+/// binary inner file (a ZIP package, a PDF) is kept whole: its own reader recovers what
+/// it can.
+pub(crate) fn complete_records(mut data: Vec<u8>, inner_name: Option<&str>) -> Vec<u8> {
+    use oa_convert::damage::{complete_prefix, Records};
+    if oa_convert::archive::is_zip(&data) || oa_convert::damage::is_binary(&data) {
+        return data;
+    }
+    let ct = inner_name.and_then(|n| crate::cli::content_type_for(std::path::Path::new(n)));
+    let kind = Records::of(inner_name, ct, &data);
+    let rebuilt = match complete_prefix(&data, kind) {
+        std::borrow::Cow::Borrowed(b) => Err(b.len()),
+        std::borrow::Cow::Owned(o) => Ok(o),
+    };
+    match rebuilt {
+        Err(len) => {
+            data.truncate(len);
+            data
+        }
+        Ok(o) => o,
+    }
 }
 
 pub fn preprocess_zip(
