@@ -29,6 +29,7 @@ mod geo;
 pub mod graph;
 mod html;
 mod hwp;
+pub mod log;
 pub mod mail;
 mod mbox;
 pub mod media_meta;

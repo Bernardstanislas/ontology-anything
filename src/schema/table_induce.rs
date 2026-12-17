@@ -282,9 +282,10 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
         prebuilt.notes.insert(0, n);
     }
     // Facts carry their own locators and files now; the merged part maps nothing.
-    let mut moved_warnings: Vec<String> = Vec::new();
+    let (mut moved_warnings, mut moved_notes) = (Vec::new(), Vec::new());
     for &i in table_idx.iter().skip(1) {
         moved_warnings.append(&mut parts[i].warnings);
+        moved_notes.append(&mut parts[i].notes);
     }
     {
         let head = &mut parts[first];
@@ -292,6 +293,7 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
         head.locator = None;
         head.file = None;
         head.warnings.append(&mut moved_warnings);
+        head.notes.append(&mut moved_notes);
     }
     let drop: HashSet<usize> = table_idx.into_iter().skip(1).collect();
     let mut i = 0usize;

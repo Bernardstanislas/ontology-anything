@@ -553,7 +553,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
              with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, and tables inside \
              HTML, DOCX, PDF and other documents), nested JSON, YAML, \
              TOML and XML documents, RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, \
-             RDF/XML), databases, code, subtitles, e-mail (.eml, .msg, mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
+             RDF/XML), databases, code, subtitles, logs (Apache/nginx access, syslog, logfmt), e-mail (.eml, .msg, mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),
         );
     }
