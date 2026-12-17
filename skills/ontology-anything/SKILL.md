@@ -82,7 +82,9 @@ relations can carry `properties`, `cardinality` (`one_to_one`, `one_to_many`, `m
 comes from your schema, values are coerced to the declared types, and facts that still break it are
 listed under `held` as `schema_violation`. A held relation names both ends: `source_name`,
 `target_name`, `source_type`, `target_type`, and `source_id` / `target_id` when that end is in
-`entities`.
+`entities`. A value that does not fit its property is held as `kind: property` with
+`detail: {property, value, expected, rule}` (`rule`: `type`, `enum`, `range` or `pattern`); a
+fact held for a missing required property has `detail.missing`.
 
 Rules can also sit next to a property, as in JSON Schema or Pydantic, and compile into `constraints`:
 `sku: {type: string, pattern: "^[A-Z]-\\d+$", unique: true}`, `price: {type: number, minimum: 0}`,

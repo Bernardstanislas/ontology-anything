@@ -536,7 +536,8 @@ impl HeldReason {
 /// A candidate fact that failed verification. Kept apart from `entities`/`relations`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeldFact {
-    /// `entity` or `relation`.
+    /// `entity`, `relation`, or `property`: one value of a fact the schema did not let in
+    /// (`detail` has `property`, `value`, `expected`, `rule`).
     pub kind: String,
     #[serde(rename = "type")]
     pub fact_type: String,
@@ -751,8 +752,31 @@ pub struct OntologyIR {
     pub held: Vec<HeldFact>,
 }
 
+/// `s` in Unicode NFC: a name typed on macOS (decomposed Hangul, `e` + accent) is the
+/// same key as the one typed elsewhere. Borrows when `s` is already NFC (the usual case).
+pub fn nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    match is_nfc_quick(s.chars()) {
+        IsNormalized::Yes => std::borrow::Cow::Borrowed(s),
+        _ => std::borrow::Cow::Owned(s.nfc().collect()),
+    }
+}
+
+/// [`nfc`] of every string in `v`, nested ones too.
+pub fn nfc_value(v: Value) -> Value {
+    match v {
+        Value::String(s) => match nfc(&s) {
+            std::borrow::Cow::Borrowed(_) => Value::String(s),
+            std::borrow::Cow::Owned(n) => Value::String(n),
+        },
+        Value::Array(a) => Value::Array(a.into_iter().map(nfc_value).collect()),
+        Value::Object(m) => Value::Object(m.into_iter().map(|(k, v)| (k, nfc_value(v))).collect()),
+        other => other,
+    }
+}
+
 /// Stable id of an entity: its type and its identity (schema key values, else its
-/// normalized name), hashed. The same entity gets the same id in every run and every
+/// normalized name, in NFC), hashed. The same entity gets the same id in every run and every
 /// document, and two different entities never share one by accident of extraction order.
 pub fn stable_entity_id(entity_type: &str, identity: &str) -> String {
     let mut prefix: String = entity_type
@@ -763,7 +787,7 @@ pub fn stable_entity_id(entity_type: &str, identity: &str) -> String {
     if prefix.is_empty() {
         prefix.push('e');
     }
-    let key: String = identity
+    let key: String = nfc(identity)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

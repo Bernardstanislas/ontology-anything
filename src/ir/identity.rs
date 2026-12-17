@@ -5,8 +5,10 @@ use crate::schema::ConstraintKind;
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Spacing, case and Unicode form (NFC) do not tell two names apart.
 pub(crate) fn normalize(s: &str) -> String {
-    s.split_whitespace()
+    super::nfc(s)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()

@@ -123,7 +123,8 @@ fn matches(dt: Datatype, v: &str) -> bool {
 /// Canonical form of a value for set comparisons across tables: trimmed, lower-cased,
 /// and `12.0` == `12`.
 pub fn norm_key(v: &str) -> String {
-    let s = v.trim();
+    let n = crate::ir::nfc(v);
+    let s = n.trim();
     if let Some(int) = s.strip_suffix(".0") {
         if !int.is_empty() && int.chars().all(|c| c.is_ascii_digit() || c == '-') {
             return int.to_string();
