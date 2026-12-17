@@ -684,9 +684,11 @@ impl Reader {
             {
                 let t = self.ty(&owner, line);
                 match &t.parent {
-                    Some((p, l)) if *p != parent => clash = Some(format!(
+                    Some((p, l)) if *p != parent => {
+                        clash = Some(format!(
                         "{owner} is a {parent} here but a {p} on line {l}; a type has one parent"
-                    )),
+                    ))
+                    }
                     _ => t.parent = Some((parent, line)),
                 }
                 if let Some(d) = desc {
