@@ -1,0 +1,430 @@
+# ontology-anything Turtle export
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix oboInOwl: <http://www.geneontology.org/formats/oboInOwl#> .
+@prefix oa: <urn:ontology-anything:vocab:> .
+@prefix ent: <urn:ontology-anything:entity:> .
+@prefix rel: <urn:ontology-anything:relation:> .
+
+[] a oa:ExtractionRun ;
+    oa:ai_calls "0"^^xsd:integer ;
+    oa:cost_usd "0.0"^^xsd:double ;
+    oa:elapsed_ms "0"^^xsd:integer ;
+    oa:extraction_strategy "grounded_v17" ;
+    oa:input_modality "text" ;
+    oa:model_used "deterministic" ;
+    oa:provider "offline" ;
+    oa:route "deterministic" ;
+    oa:schema_mode "auto" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:tokens_in "0"^^xsd:integer ;
+    oa:tokens_out "0"^^xsd:integer ;
+    oa:verifier "exact" .
+
+ent:customer_df951918990f a oa:Customer ;
+    rdfs:label "Cust 1 \"q\" <&>" ;
+    oa:amount "37.5"^^xsd:double ;
+    oa:city "City 1" ;
+    oa:date "2026-02-02"^^xsd:date ;
+    oa:name "Cust 1 \"q\" <&>" ;
+    oa:order_id "1"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 1 \\\"q\\\" <&>" ;
+    oa:locator "line 1" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_5652c7686ba9 .
+ent:city_5652c7686ba9 a <https://schema.org/City> ;
+    rdfs:label "City 1" ;
+    oa:name "City 1" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "City 1" ;
+    oa:locator "line 1" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+ent:customer_2cdf19d483b3 a oa:Customer ;
+    rdfs:label "Cust 2 \"q\" <&>" ;
+    oa:amount "74.5"^^xsd:double ;
+    oa:city "City 2" ;
+    oa:date "2026-03-03"^^xsd:date ;
+    oa:name "Cust 2 \"q\" <&>" ;
+    oa:order_id "2"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 2 \\\"q\\\" <&>" ;
+    oa:locator "line 2" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_20d1420d5eb9 .
+ent:city_20d1420d5eb9 a <https://schema.org/City> ;
+    rdfs:label "City 2" ;
+    oa:name "City 2" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "City 2" ;
+    oa:locator "line 2" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+ent:customer_91b931b20791 a oa:Customer ;
+    rdfs:label "Cust 3 \"q\" <&>" ;
+    oa:amount "111.5"^^xsd:double ;
+    oa:city "City 3" ;
+    oa:date "2026-04-04"^^xsd:date ;
+    oa:name "Cust 3 \"q\" <&>" ;
+    oa:order_id "3"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 3 \\\"q\\\" <&>" ;
+    oa:locator "line 3" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_3688e40dc3af .
+ent:city_3688e40dc3af a <https://schema.org/City> ;
+    rdfs:label "City 3" ;
+    oa:name "City 3" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "City 3" ;
+    oa:locator "line 3" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+ent:customer_18affe59cb77 a oa:Customer ;
+    rdfs:label "Cust 4 \"q\" <&>" ;
+    oa:amount "148.5"^^xsd:double ;
+    oa:city "City 4" ;
+    oa:date "2026-05-05"^^xsd:date ;
+    oa:name "Cust 4 \"q\" <&>" ;
+    oa:order_id "4"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 4 \\\"q\\\" <&>" ;
+    oa:locator "line 4" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_a6eb6230102b .
+ent:city_a6eb6230102b a <https://schema.org/City> ;
+    rdfs:label "City 4" ;
+    oa:name "City 4" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "City 4" ;
+    oa:locator "line 4" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+ent:customer_ae3eaeac1d86 a oa:Customer ;
+    rdfs:label "Cust 5 \"q\" <&>" ;
+    oa:amount "185.5"^^xsd:double ;
+    oa:city "City 0" ;
+    oa:date "2026-06-06"^^xsd:date ;
+    oa:name "Cust 5 \"q\" <&>" ;
+    oa:order_id "5"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 5 \\\"q\\\" <&>" ;
+    oa:locator "line 5" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_1ed52c41ff2e .
+ent:city_1ed52c41ff2e a <https://schema.org/City> ;
+    rdfs:label "City 0" ;
+    oa:name "City 0" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "City 0" ;
+    oa:locator "line 5" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+ent:customer_e7f4c61f0a1f a oa:Customer ;
+    rdfs:label "Cust 6 \"q\" <&>" ;
+    oa:amount "222.5"^^xsd:double ;
+    oa:city "City 1" ;
+    oa:date "2026-07-07"^^xsd:date ;
+    oa:name "Cust 6 \"q\" <&>" ;
+    oa:order_id "6"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 6 \\\"q\\\" <&>" ;
+    oa:locator "line 6" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_5652c7686ba9 .
+ent:customer_ef53ce0f8827 a oa:Customer ;
+    rdfs:label "Cust 7 \"q\" <&>" ;
+    oa:amount "259.5"^^xsd:double ;
+    oa:city "City 2" ;
+    oa:date "2026-08-08"^^xsd:date ;
+    oa:name "Cust 7 \"q\" <&>" ;
+    oa:order_id "7"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 7 \\\"q\\\" <&>" ;
+    oa:locator "line 7" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_20d1420d5eb9 .
+ent:customer_6995ca9f3fb9 a oa:Customer ;
+    rdfs:label "Cust 8 \"q\" <&>" ;
+    oa:amount "296.5"^^xsd:double ;
+    oa:city "City 3" ;
+    oa:date "2026-09-09"^^xsd:date ;
+    oa:name "Cust 8 \"q\" <&>" ;
+    oa:order_id "8"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 8 \\\"q\\\" <&>" ;
+    oa:locator "line 8" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_3688e40dc3af .
+ent:customer_4cc72387568a a oa:Customer ;
+    rdfs:label "Cust 9 \"q\" <&>" ;
+    oa:amount "333.5"^^xsd:double ;
+    oa:city "City 4" ;
+    oa:date "2026-10-10"^^xsd:date ;
+    oa:name "Cust 9 \"q\" <&>" ;
+    oa:order_id "9"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 9 \\\"q\\\" <&>" ;
+    oa:locator "line 9" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_a6eb6230102b .
+ent:customer_00a0314e58b1 a oa:Customer ;
+    rdfs:label "Cust 10 \"q\" <&>" ;
+    oa:amount "370.5"^^xsd:double ;
+    oa:city "City 0" ;
+    oa:date "2026-11-11"^^xsd:date ;
+    oa:name "Cust 10 \"q\" <&>" ;
+    oa:order_id "10"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 10 \\\"q\\\" <&>" ;
+    oa:locator "line 10" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_1ed52c41ff2e .
+ent:customer_3465265d320d a oa:Customer ;
+    rdfs:label "Cust 11 \"q\" <&>" ;
+    oa:amount "407.5"^^xsd:double ;
+    oa:city "City 1" ;
+    oa:date "2026-12-12"^^xsd:date ;
+    oa:name "Cust 11 \"q\" <&>" ;
+    oa:order_id "11"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 11 \\\"q\\\" <&>" ;
+    oa:locator "line 11" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_5652c7686ba9 .
+ent:customer_c35e6c15c2c2 a oa:Customer ;
+    rdfs:label "Cust 12 \"q\" <&>" ;
+    oa:amount "444.5"^^xsd:double ;
+    oa:city "City 2" ;
+    oa:date "2026-01-13"^^xsd:date ;
+    oa:name "Cust 12 \"q\" <&>" ;
+    oa:order_id "12"^^xsd:integer ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 12 \\\"q\\\" <&>" ;
+    oa:locator "line 12" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" ;
+    oa:has_city ent:city_20d1420d5eb9 .
+rel:rel_f7a5cebf9920 a rdf:Statement ;
+    rdf:subject ent:customer_df951918990f ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_5652c7686ba9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 1 \\\"q\\\" <&>\",\"city\":\"City 1" ;
+    oa:locator "line 1" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_a199670dd838 a rdf:Statement ;
+    rdf:subject ent:customer_2cdf19d483b3 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_20d1420d5eb9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 2 \\\"q\\\" <&>\",\"city\":\"City 2" ;
+    oa:locator "line 2" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_d64fd4923cf2 a rdf:Statement ;
+    rdf:subject ent:customer_91b931b20791 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_3688e40dc3af ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 3 \\\"q\\\" <&>\",\"city\":\"City 3" ;
+    oa:locator "line 3" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_cd4d39a00dc8 a rdf:Statement ;
+    rdf:subject ent:customer_18affe59cb77 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_a6eb6230102b ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 4 \\\"q\\\" <&>\",\"city\":\"City 4" ;
+    oa:locator "line 4" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_2cd6937c309d a rdf:Statement ;
+    rdf:subject ent:customer_ae3eaeac1d86 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_1ed52c41ff2e ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 5 \\\"q\\\" <&>\",\"city\":\"City 0" ;
+    oa:locator "line 5" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_3d05c59a4deb a rdf:Statement ;
+    rdf:subject ent:customer_e7f4c61f0a1f ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_5652c7686ba9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 6 \\\"q\\\" <&>\",\"city\":\"City 1" ;
+    oa:locator "line 6" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_3e70d95c5032 a rdf:Statement ;
+    rdf:subject ent:customer_ef53ce0f8827 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_20d1420d5eb9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 7 \\\"q\\\" <&>\",\"city\":\"City 2" ;
+    oa:locator "line 7" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_78bc2e0ecbd5 a rdf:Statement ;
+    rdf:subject ent:customer_6995ca9f3fb9 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_3688e40dc3af ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 8 \\\"q\\\" <&>\",\"city\":\"City 3" ;
+    oa:locator "line 8" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_ff4472ee8422 a rdf:Statement ;
+    rdf:subject ent:customer_4cc72387568a ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_a6eb6230102b ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 9 \\\"q\\\" <&>\",\"city\":\"City 4" ;
+    oa:locator "line 9" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_dbb344ae748b a rdf:Statement ;
+    rdf:subject ent:customer_00a0314e58b1 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_1ed52c41ff2e ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 10 \\\"q\\\" <&>\",\"city\":\"City 0" ;
+    oa:locator "line 10" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_8ecb6fe4f66a a rdf:Statement ;
+    rdf:subject ent:customer_3465265d320d ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_5652c7686ba9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 11 \\\"q\\\" <&>\",\"city\":\"City 1" ;
+    oa:locator "line 11" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_e2e249a4326e a rdf:Statement ;
+    rdf:subject ent:customer_c35e6c15c2c2 ;
+    rdf:predicate oa:has_city ;
+    rdf:object ent:city_20d1420d5eb9 ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Cust 12 \\\"q\\\" <&>\",\"city\":\"City 2" ;
+    oa:locator "line 12" ;
+    oa:source_blake3 "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "deterministic" ;
+    oa:accepted_by "symbolic_parser" .
+
+oa:Customer a rdfs:Class , owl:Class ;
+    rdfs:label "Customer" ;
+    rdfs:comment "A row of table orders, induced without a model" ;
+    owl:hasKey ( oa:order_id ) .
+oa:City a rdfs:Class , owl:Class ;
+    rdfs:label "City" ;
+    rdfs:comment "A value of column city of table orders" ;
+    owl:equivalentClass <https://schema.org/City> .
+oa:amount a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "amount" ;
+    rdfs:domain oa:Customer ;
+    rdfs:range xsd:decimal .
+oa:city a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "city" ;
+    rdfs:domain oa:Customer ;
+    rdfs:range xsd:string .
+oa:date a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "date" ;
+    rdfs:domain oa:Customer ;
+    rdfs:range xsd:date .
+oa:name a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "name" ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( oa:Customer oa:City ) ] ;
+    rdfs:range xsd:string .
+oa:order_id a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "order_id" ;
+    rdfs:domain oa:Customer ;
+    rdfs:range xsd:integer .
+oa:has_city a rdf:Property , owl:ObjectProperty , owl:FunctionalProperty ;
+    rdfs:label "HAS_CITY" ;
+    rdfs:comment "Column city of table orders" ;
+    rdfs:domain oa:Customer ;
+    rdfs:range oa:City .
+oa:CustomerShape a sh:NodeShape ;
+    sh:targetClass oa:Customer ;
+    sh:property [ sh:path oa:name ; sh:minCount 1 ] ,
+        [ sh:path oa:has_city ; sh:class <https://schema.org/City> ; sh:maxCount 1 ] .
+oa:CityShape a sh:NodeShape ;
+    sh:targetClass oa:City , <https://schema.org/City> ;
+    sh:property [ sh:path oa:name ; sh:minCount 1 ] .

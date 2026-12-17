@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use super::neo4j_csv::Kind;
+use super::stream::TextOut;
 use super::{fact_evidences, fact_locators, json_list, meta_pairs, value_text};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
 
@@ -65,11 +66,7 @@ struct Key {
 
 /// Property keys for one element kind: `<prefix><n>`, renamed `prop_<name>` when a
 /// property shares a fixed attribute's name.
-fn keys<'a>(
-    props: &BTreeMap<&'a str, Vec<&'a Value>>,
-    prefix: &str,
-    fixed: &[&str],
-) -> Vec<(&'a str, Key)> {
+fn keys(props: &BTreeMap<&str, Vec<&Value>>, prefix: &str, fixed: &[&str]) -> Vec<(String, Key)> {
     props
         .iter()
         .enumerate()
@@ -80,7 +77,7 @@ fn keys<'a>(
                 k.to_string()
             };
             (
-                *k,
+                k.to_string(),
                 Key {
                     id: format!("{prefix}{i}"),
                     name,
@@ -171,8 +168,17 @@ fn lineage_data(out: &mut String, prefix: &str, l: Option<&FactLineage>) {
 }
 
 pub fn serialize(ir: &OntologyIR) -> String {
-    let ids = stable_id_map(ir);
-    let mut out = String::with_capacity(ir.entities.len() * 320 + ir.relations.len() * 240 + 2048);
+    let mut bytes = Vec::new();
+    let mut out = TextOut::new(&mut bytes, false);
+    // Writing into a `Vec` cannot fail.
+    let _ = write(ir.clone(), &mut out).and_then(|_| out.finish());
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Writes the GraphML document into `out` while consuming `ir`: each node and edge is
+/// dropped once written.
+pub(crate) fn write(mut ir: OntologyIR, out: &mut TextOut<'_>) -> std::io::Result<()> {
+    let ids = stable_id_map(&ir);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(
         "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\" \
@@ -181,13 +187,13 @@ pub fn serialize(ir: &OntologyIR) -> String {
          http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd\">\n",
     );
 
-    let meta = meta_pairs(ir);
+    let meta = meta_pairs(&ir);
     let meta_kinds: Vec<Kind> = meta
         .iter()
         .map(|(_, v)| Kind::infer([v].into_iter()))
         .collect();
     for ((k, _), kind) in meta.iter().zip(&meta_kinds) {
-        key_decl(&mut out, &format!("g_{k}"), "graph", k, attr_type(*kind));
+        key_decl(out, &format!("g_{k}"), "graph", k, attr_type(*kind));
     }
     for (id, name, ty) in [
         ("n_type", "type", "string"),
@@ -199,10 +205,10 @@ pub fn serialize(ir: &OntologyIR) -> String {
         ("n_locators", "locators", "string"),
         ("n_evidences", "evidences", "string"),
     ] {
-        key_decl(&mut out, id, "node", name, ty);
+        key_decl(out, id, "node", name, ty);
     }
     for k in LINEAGE_KEYS {
-        key_decl(&mut out, &format!("n_{k}"), "node", k, "string");
+        key_decl(out, &format!("n_{k}"), "node", k, "string");
     }
     let mut nprops: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for e in &ir.entities {
@@ -211,8 +217,9 @@ pub fn serialize(ir: &OntologyIR) -> String {
         }
     }
     let nkeys = keys(&nprops, "np", NODE_FIXED);
+    drop(nprops);
     for (_, k) in &nkeys {
-        key_decl(&mut out, &k.id, "node", &k.name, attr_type(k.kind));
+        key_decl(out, &k.id, "node", &k.name, attr_type(k.kind));
     }
     for (id, name, ty) in [
         ("e_type", "type", "string"),
@@ -222,10 +229,10 @@ pub fn serialize(ir: &OntologyIR) -> String {
         ("e_locators", "locators", "string"),
         ("e_evidences", "evidences", "string"),
     ] {
-        key_decl(&mut out, id, "edge", name, ty);
+        key_decl(out, id, "edge", name, ty);
     }
     for k in LINEAGE_KEYS {
-        key_decl(&mut out, &format!("e_{k}"), "edge", k, "string");
+        key_decl(out, &format!("e_{k}"), "edge", k, "string");
     }
     let mut eprops: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for r in &ir.relations {
@@ -234,57 +241,60 @@ pub fn serialize(ir: &OntologyIR) -> String {
         }
     }
     let ekeys = keys(&eprops, "ep", EDGE_FIXED);
+    drop(eprops);
     for (_, k) in &ekeys {
-        key_decl(&mut out, &k.id, "edge", &k.name, attr_type(k.kind));
+        key_decl(out, &k.id, "edge", &k.name, attr_type(k.kind));
     }
 
     out.push_str("  <graph id=\"G\" edgedefault=\"directed\">\n");
     for ((k, v), kind) in meta.iter().zip(&meta_kinds) {
-        data(&mut out, "    ", &format!("g_{k}"), &data_text(v, *kind));
+        data(out, "    ", &format!("g_{k}"), &data_text(v, *kind));
     }
     // (locators, evidence quotes) written, for the log.
     let mut written = (0usize, 0usize);
     let mut nodes: HashSet<&str> = HashSet::new();
-    for e in &ir.entities {
+    for e in std::mem::take(&mut ir.entities) {
         let Some(id) = ids.get(&e.id) else { continue };
         if !nodes.insert(id.as_str()) {
             continue;
         }
         let _ = writeln!(out, "    <node id=\"{}\">", esc(id));
-        data(&mut out, "      ", "n_type", &e.entity_type);
+        data(out, "      ", "n_type", &e.entity_type);
         if let Some(n) = e.display_name() {
-            data(&mut out, "      ", "n_label", &n);
+            data(out, "      ", "n_label", &n);
         }
         if !e.aliases.is_empty() {
             data(
-                &mut out,
+                out,
                 "      ",
                 "n_aliases",
                 &serde_json::to_string(&e.aliases).unwrap_or_default(),
             );
         }
         if let Some(c) = e.confidence {
-            data(&mut out, "      ", "n_confidence", &c.to_string());
+            data(out, "      ", "n_confidence", &c.to_string());
         }
         if let Some(ev) = evidence(&e.provenance) {
-            data(&mut out, "      ", "n_evidence", ev);
+            data(out, "      ", "n_evidence", ev);
         }
         if let Some(p) = e.provenance.first() {
-            data(&mut out, "      ", "n_locator", &p.to_locator());
+            data(out, "      ", "n_locator", &p.to_locator());
         }
-        let (l, ev) = provenance_data(&mut out, "n_", &e.provenance);
+        let (l, ev) = provenance_data(out, "n_", &e.provenance);
         written.0 += l;
         written.1 += ev;
-        lineage_data(&mut out, "n_", e.lineage.as_deref());
+        lineage_data(out, "n_", e.lineage.as_deref());
         for (name, k) in &nkeys {
-            if let Some(v) = e.properties.get(*name).filter(|v| !v.is_null()) {
-                data(&mut out, "      ", &k.id, &data_text(v, k.kind));
+            if let Some(v) = e.properties.get(name).filter(|v| !v.is_null()) {
+                data(out, "      ", &k.id, &data_text(v, k.kind));
             }
         }
         out.push_str("    </node>\n");
+        out.spill()?;
     }
+    drop(nodes);
     let mut edge_ids: HashSet<String> = HashSet::new();
-    for r in &ir.relations {
+    for r in std::mem::take(&mut ir.relations) {
         let (Some(s), Some(t)) = (ids.get(&r.source_id), ids.get(&r.target_id)) else {
             continue;
         };
@@ -302,26 +312,27 @@ pub fn serialize(ir: &OntologyIR) -> String {
             esc(s),
             esc(t)
         );
-        data(&mut out, "      ", "e_type", &r.relation_type);
+        data(out, "      ", "e_type", &r.relation_type);
         if let Some(c) = r.confidence {
-            data(&mut out, "      ", "e_confidence", &c.to_string());
+            data(out, "      ", "e_confidence", &c.to_string());
         }
         if let Some(ev) = evidence(&r.provenance) {
-            data(&mut out, "      ", "e_evidence", ev);
+            data(out, "      ", "e_evidence", ev);
         }
         if let Some(p) = r.provenance.first() {
-            data(&mut out, "      ", "e_locator", &p.to_locator());
+            data(out, "      ", "e_locator", &p.to_locator());
         }
-        let (l, ev) = provenance_data(&mut out, "e_", &r.provenance);
+        let (l, ev) = provenance_data(out, "e_", &r.provenance);
         written.0 += l;
         written.1 += ev;
-        lineage_data(&mut out, "e_", r.lineage.as_deref());
+        lineage_data(out, "e_", r.lineage.as_deref());
         for (name, k) in &ekeys {
-            if let Some(v) = r.properties.get(*name).filter(|v| !v.is_null()) {
-                data(&mut out, "      ", &k.id, &data_text(v, k.kind));
+            if let Some(v) = r.properties.get(name).filter(|v| !v.is_null()) {
+                data(out, "      ", &k.id, &data_text(v, k.kind));
             }
         }
         out.push_str("    </edge>\n");
+        out.spill()?;
     }
     out.push_str("  </graph>\n</graphml>\n");
     tracing::debug!(
@@ -330,5 +341,5 @@ pub fn serialize(ir: &OntologyIR) -> String {
         evidence = written.1,
         "provenance written"
     );
-    out
+    Ok(())
 }

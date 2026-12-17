@@ -1,0 +1,16 @@
+{
+  "input_modality": "text",
+  "schema_mode": "auto",
+  "extraction_strategy": "grounded_v17",
+  "cache_hit": false,
+  "provider": "offline",
+  "model_used": "deterministic",
+  "elapsed_ms": 0,
+  "cost_usd": 0.0,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "ai_calls": 0,
+  "route": "deterministic",
+  "source_blake3": "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0",
+  "verifier": "exact"
+}

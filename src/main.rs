@@ -715,23 +715,72 @@ fn pretty_output(args: &ExtractArgs) -> bool {
     args.pretty || (args.output.is_none() && std::io::stdout().is_terminal())
 }
 
-/// A property graph written compactly is streamed into its destination while it is
-/// serialized, so a large table is never held twice (as facts and as a document).
+/// Every output format is streamed into its destination while it is serialized, so a
+/// large table is never held twice (as facts and as a document). A JSON document
+/// re-indented for `--pretty` and a run with a loss report go through the bytes instead.
 fn stream_sink(args: &ExtractArgs) -> Option<SharedSink> {
-    if args.format.output() != OutputFormat::PropertyGraph
-        || args.loss_report
-        || pretty_output(args)
-    {
+    if !streams(args) {
         return None;
     }
-    let writer: Box<dyn Write + Send> = match &args.output {
+    if let (OutputFormat::Neo4jCsv, Some(dir)) = (args.format.output(), &args.output) {
+        return Some(OutputSink::shared_dir(dir.clone()));
+    }
+    Some(OutputSink::shared(destination(args)))
+}
+
+/// The result is written while it is serialized (see [`stream_sink`]).
+fn streams(args: &ExtractArgs) -> bool {
+    !args.loss_report && !(prints_json(args, args.format.output()) && pretty_output(args))
+}
+
+/// True when the output is a JSON document, which ends in a newline: a JSON format, or
+/// `neo4j_csv`'s envelope printed without `-o`. A text format is written as it is.
+fn prints_json(args: &ExtractArgs, format: OutputFormat) -> bool {
+    !format.is_text() || (format == OutputFormat::Neo4jCsv && args.output.is_none())
+}
+
+/// The `-o` file (created at its first write), else stdout.
+fn destination(args: &ExtractArgs) -> Box<dyn Write + Send> {
+    match &args.output {
         Some(path) => Box::new(LazyFile {
             path: path.clone(),
             file: None,
         }),
         None => Box::new(std::io::stdout()),
-    };
-    Some(OutputSink::shared(writer))
+    }
+}
+
+/// Writes `ir` where `-o` (or stdout) says, as a reader opens it, while consuming it:
+/// the same bytes [`stream_sink`] gets for one file.
+fn write_ir_out(
+    args: &ExtractArgs,
+    ir: ontology_engine::ir::OntologyIR,
+    format: OutputFormat,
+    base_iri: Option<&str>,
+    aom: ontology_engine::serializer::auto_ontology_mcp::AomSerializeOptions,
+) -> AnyResult<()> {
+    if let (OutputFormat::Neo4jCsv, Some(dir)) = (format, &args.output) {
+        ontology_engine::serializer::write_neo4j_files(ir, dir)?;
+        log_neo4j_import(dir);
+        return Ok(());
+    }
+    let mut dest = destination(args);
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut dest);
+    ontology_engine::serializer::write_ir(
+        ir,
+        format,
+        base_iri,
+        aom,
+        None,
+        ontology_engine::serializer::Layout::Raw,
+        &mut out,
+    )?;
+    if prints_json(args, format) {
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    info!(format = format.as_str(), output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), streamed = true, "output written");
+    Ok(())
 }
 
 /// A file created at its first write: a run that fails before writing its result leaves
@@ -765,10 +814,17 @@ impl Write for LazyFile {
 fn write_result(args: &ExtractArgs, res: &Extracted, sink: Option<&SharedSink>) -> AnyResult<()> {
     match sink.filter(|_| res.streamed) {
         Some(sink) => {
+            let format = args.format.output();
+            if let (OutputFormat::Neo4jCsv, Some(dir)) = (format, &args.output) {
+                log_neo4j_import(dir);
+                return Ok(());
+            }
             let mut sink = sink.lock().map_err(|_| "output sink poisoned")?;
-            sink.write_all(b"\n")?;
+            if prints_json(args, format) {
+                sink.write_all(b"\n")?;
+            }
             sink.flush()?;
-            info!(output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), streamed = true, "output written");
+            info!(format = format.as_str(), output = %args.output.as_deref().map_or("stdout".into(), |p| p.display().to_string()), streamed = true, "output written");
             Ok(())
         }
         None => write_json(args, &res.bytes),
@@ -1000,6 +1056,12 @@ fn write_files(dir: &Path, files: &serde_json::Map<String, serde_json::Value>) -
         std::fs::write(&path, text.as_str().unwrap_or_default())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
+    log_neo4j_import(dir);
+    Ok(())
+}
+
+/// Says how to import the `neo4j_csv` files written into `dir`.
+fn log_neo4j_import(dir: &Path) {
     let nodes = dir.join(ontology_engine::serializer::neo4j_csv::NODES_FILE);
     let rels = dir.join(ontology_engine::serializer::neo4j_csv::RELATIONSHIPS_FILE);
     let command = format!(
@@ -1007,9 +1069,8 @@ fn write_files(dir: &Path, files: &serde_json::Map<String, serde_json::Value>) -
         nodes.display(),
         rels.display()
     );
-    info!(dir = %dir.display(), files = files.len(), %command, "neo4j import files written");
+    info!(dir = %dir.display(), files = 3, %command, "neo4j import files written");
     eprintln!("Import into Neo4j with:\n  {command}");
-    Ok(())
 }
 
 /// Folder input: every supported file, one JSON object per line
@@ -1309,6 +1370,33 @@ async fn extract_dir_merged(
         merged.source.uri = Some(uri.to_string());
     }
 
+    if streams(args) {
+        let summary = Summary {
+            entities: merged.entities.len(),
+            relations: merged.relations.len(),
+            partial: merged.meta.partial,
+            warnings: merged.meta.warnings.clone(),
+            route: merged.meta.route.clone(),
+            has_loss_report: false,
+        };
+        write_ir_out(
+            args,
+            merged,
+            target_format,
+            base_iri.as_deref(),
+            aom_options,
+        )?;
+        info!(
+            folder = %args.file.display(),
+            ok,
+            failed,
+            skipped,
+            format = target_format.as_str(),
+            streamed = true,
+            "merged folder extract finished"
+        );
+        return Ok(exit_for(&[summary]));
+    }
     let snapshot = args.loss_report.then(|| merged.clone());
     let bytes = ontology_engine::serializer::serialize_ir_bytes_consuming_with_options(
         merged,

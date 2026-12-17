@@ -21,6 +21,9 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::io::Write;
+
+use super::stream::{write_value, Items};
 
 use crate::ir::{entity_identity, stable_entity_id, Entity, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
@@ -89,6 +92,20 @@ pub fn serialize(ir: &OntologyIR) -> Value {
 }
 
 pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
+    let mut bytes = Vec::new();
+    // Writing into a `Vec` cannot fail.
+    let _ = write(ir.clone(), base_iri, &mut bytes);
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// Writes the JSON-LD document into `out` while consuming `ir`: each node of `@graph` is
+/// built as a small `Value`, written and dropped before the next, so the document is
+/// never held. Keys come in the order a `Value` tree writes them (sorted).
+pub(crate) fn write(
+    mut ir: OntologyIR,
+    base_iri: &str,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
     let ns = Ns::new(base_iri);
     let mut context = Map::new();
     context.insert("@vocab".into(), json!(ns.vocab));
@@ -151,17 +168,15 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
             .entry(verb)
             .or_insert_with(|| json!({ "@id": verb_iri(&r.relation_type), "@type": "@id" }));
     }
-    // Stable IRIs, also for strategies whose ids are run-local (`ent_1`).
-    let iri_of: HashMap<&str, String> = ir
+    // Stable IRIs, also for strategies whose ids are run-local (`ent_1`). A stable id is
+    // its own IRI under the entity namespace, so only the others are kept.
+    let iri_of: HashMap<String, String> = ir
         .entities
         .iter()
+        .filter(|e| !is_stable_id(&e.id))
         .map(|e: &Entity| {
-            let id = if is_stable_id(&e.id) {
-                e.id.clone()
-            } else {
-                stable_entity_id(&e.entity_type, &entity_identity(&ir.schema, e))
-            };
-            (e.id.as_str(), format!("{}{id}", ns.entity))
+            let id = stable_entity_id(&e.entity_type, &entity_identity(&ir.schema, e));
+            (e.id.clone(), format!("{}{id}", ns.entity))
         })
         .collect();
     let iri = |id: &str| -> String {
@@ -171,16 +186,21 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
             .unwrap_or_else(|| format!("{}{id}", ns.entity))
     };
 
+    out.write_all(b"{\"@context\":")?;
+    serde_json::to_writer(&mut *out, &Value::Object(context))?;
+    out.write_all(b",\"@graph\":[")?;
+    let mut items = Items::new();
+
+    let relations = std::mem::take(&mut ir.relations);
     let mut outgoing: HashMap<&str, Vec<&crate::ir::Relation>> = HashMap::new();
-    for rel in &ir.relations {
+    for rel in &relations {
         outgoing
             .entry(rel.source_id.as_str())
             .or_default()
             .push(rel);
     }
 
-    let mut graph: Vec<Value> = Vec::with_capacity(ir.entities.len() * 2 + 8);
-    for ent in &ir.entities {
+    for ent in std::mem::take(&mut ir.entities) {
         let mut node = Map::new();
         node.insert("@id".into(), json!(iri(&ent.id)));
         let known = ir
@@ -226,11 +246,12 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
                 node.insert(verb, Value::Array(targets));
             }
         }
-        graph.push(Value::Object(node));
+        items.value(out, &Value::Object(node))?;
     }
+    drop(outgoing);
 
     // Each relation as a statement, so its evidence survives in RDF.
-    for rel in &ir.relations {
+    for rel in relations {
         let mut st = Map::new();
         st.insert("@id".into(), json!(format!("{}{}", ns.relation, rel.id)));
         st.insert("@type".into(), json!("rdf:Statement"));
@@ -255,8 +276,11 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
             st.insert("lineage".into(), json!(l));
         }
         status_keys(&mut st, rel.status, rel.retracted_reason.as_deref());
-        graph.push(Value::Object(st));
+        items.value(out, &Value::Object(st))?;
     }
+
+    // The schema's declarations are few: built together, then written.
+    let mut graph: Vec<Value> = Vec::new();
 
     // The schema as RDFS / OWL declarations.
     for et in &ir.schema.entity_types {
@@ -487,19 +511,22 @@ pub fn serialize_with_base(ir: &OntologyIR, base_iri: &str) -> Value {
         }));
     }
 
-    shapes(ir, &ns, &class_iri, &verb_iri, &mut graph);
-
-    let mut root = json!({
-        "@context": Value::Object(context),
-        "meta": ir.meta,
-        "source": ir.source,
-        "schema": ir.schema,
-        "@graph": graph
-    });
-    if !ir.held.is_empty() {
-        root["held"] = json!(ir.held);
+    shapes(&ir, &ns, &class_iri, &verb_iri, &mut graph);
+    for v in &graph {
+        items.value(out, v)?;
     }
-    root
+    out.write_all(b"]")?;
+    if !ir.held.is_empty() {
+        out.write_all(b",\"held\":")?;
+        write_value(out, &ir.held)?;
+    }
+    out.write_all(b",\"meta\":")?;
+    write_value(out, &ir.meta)?;
+    out.write_all(b",\"schema\":")?;
+    write_value(out, &ir.schema)?;
+    out.write_all(b",\"source\":")?;
+    write_value(out, &ir.source)?;
+    out.write_all(b"}")
 }
 
 /// `fact_status` (`superseded` / `retracted`) and `retracted_reason` of a fact the source

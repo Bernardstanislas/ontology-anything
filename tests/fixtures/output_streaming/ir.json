@@ -1,0 +1,237 @@
+{
+  "meta": {
+    "input_modality": "text",
+    "schema_mode": "hybrid",
+    "extraction_strategy": "grounded_v17",
+    "cache_hit": false,
+    "provider": "offline",
+    "model_used": "deterministic",
+    "elapsed_ms": 42,
+    "cost_usd": 0.000125,
+    "tokens_in": 1200,
+    "tokens_out": 340,
+    "ai_calls": 2,
+    "route": "small",
+    "warnings": ["merged 3 files: report.pdf, sales.xlsx, chat.json", "line\nbreak \"quoted\" \u0001 ctrl"],
+    "partial": true,
+    "source_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "source_tags": {"authority": "Finance team", "kind": "report", "trust": "high", "uri": "https://example.org/q3"}
+  },
+  "schema": {
+    "entity_types": [
+      {
+        "name": "Person",
+        "description": "A human being",
+        "properties": {
+          "name": {"type": "string", "required": true},
+          "email": {"type": "string"},
+          "age": {"type": "integer", "description": "Age in years"},
+          "born": {"type": "date"},
+          "valid_from": {"type": "datetime"},
+          "valid_until": {"type": "datetime"},
+          "role": {"type": "string", "enum_values": ["engineer", "manager"]}
+        },
+        "keys": ["email"],
+        "synonyms": ["Individual"],
+        "related_synonyms": ["Human"],
+        "label": "person",
+        "iri": "https://schema.org/Person",
+        "same_as": ["http://xmlns.com/foaf/0.1/Person"],
+        "disjoint_with": ["Company"]
+      },
+      {
+        "name": "Employee",
+        "properties": {"salary": {"type": "number", "unit": "USD"}, "role": {"type": "string", "enum_values": ["engineer", "manager"]}},
+        "subclass_of": "Person"
+      },
+      {
+        "name": "Company",
+        "description": "An organization",
+        "properties": {"name": {"type": "string"}, "founded": {"type": "integer"}, "revenue": {"type": "number"}},
+        "keys": ["name"]
+      },
+      {
+        "name": "Order",
+        "properties": {"order_id": {"type": "integer"}, "amount": {"type": "number"}, "placed": {"type": "date"}, "customer_code": {"type": "string"}},
+        "keys": ["order_id", "customer_code"]
+      }
+    ],
+    "relation_types": [
+      {"name": "WORKS_AT", "source": "Person", "target": "Company", "cardinality": "many_to_one", "description": "Employment",
+       "properties": {"since": {"type": "date"}}, "iri": "https://schema.org/worksFor", "same_as": ["http://example.org/employedBy"]},
+      {"name": "PLACED_BY", "source": "Order", "target": "Person", "key_columns": [{"source": "customer_code", "target": "email"}]},
+      {"name": "MANAGES", "source": "Person", "target": "Person", "subclass_of": "KNOWS", "disjoint_with": ["REPORTS_TO"]},
+      {"name": "KNOWS", "source": "Person", "target": "Person"},
+      {"name": "REPORTS_TO", "source": "Person", "target": "Person"},
+      {"name": "COLLEAGUE_OF", "source": "Person", "target": "Person"},
+      {"name": "MENTIONS", "source": "*", "target": "Company"}
+    ],
+    "constraints": [
+      {"kind": "unique", "target": "Person.email"},
+      {"kind": "pattern", "target": "Person.email", "params": {"pattern": "^[^@]+@[^@]+$"}},
+      {"kind": "range", "target": "Person.age", "params": {"min": 0, "max": 150}},
+      {"kind": "range", "target": "Company.revenue", "params": {"min": 0.5}},
+      {"kind": "enum", "target": "Employee.role", "params": {"values": ["engineer", "manager"]}},
+      {"kind": "required", "target": "Order.order_id"},
+      {"kind": "irreflexive", "target": "MANAGES"},
+      {"kind": "asymmetric", "target": "REPORTS_TO"},
+      {"kind": "property_chain", "target": "COLLEAGUE_OF", "params": {"chain": ["WORKS_AT", "WORKS_AT"]}},
+      {"kind": "different_from", "target": "Company", "params": {"members": ["Acme", "Acme Ltd"]}},
+      {"kind": "relation_count", "target": "Person", "params": {"relation": "WORKS_AT", "min": 1, "max": 2}},
+      {"kind": "less_than", "target": "Person.valid_from", "params": {"other": "valid_until"}},
+      {"kind": "cardinality", "target": "WORKS_AT", "params": {"max": 1}}
+    ]
+  },
+  "entities": [
+    {
+      "id": "person_0123456789ab",
+      "type": "Person",
+      "properties": {"name": "Alice \"Ally\" Kim", "email": "Alice@Example.org", "age": 34, "born": "1990-02-03",
+                     "valid_from": "2024-01-01", "valid_until": "not a date", "role": "manager",
+                     "tags": ["a;b", "c,d", "ünïcödé 日本"], "score": 0.1, "big": 1e20, "neg": -7, "nothing": null,
+                     "nested": {"z": 1, "a": [true, false]}},
+      "aliases": ["Ally", "A. Kim"],
+      "provenance": [
+        {"modality": "text", "evidence": "Alice \"Ally\" Kim joined Acme", "verified": true, "page": 3, "file": "report.pdf"},
+        {"modality": "text", "evidence": "Ally leads Berlin", "verified": true, "page": 9, "file": "report.pdf"},
+        {"modality": "text", "evidence": "rejected quote", "verified": false, "sheet": "Sales", "cell_range": "A1:D20", "file": "sales.xlsx"}
+      ],
+      "confidence": 0.93,
+      "lineage": {"source_blake3": "abc123", "strategy": "grounded_v17", "models": ["model-a", "model-b"], "accepted_by": "exact_quote_verifier"}
+    },
+    {
+      "id": "ent_2",
+      "type": "Employee",
+      "properties": {"name": "Bob <b> & 'co' | #1", "salary": 120000.5, "role": "engineer", "email": "bob@example.org"},
+      "provenance": [
+        {"modality": "text", "evidence": "Bob earns", "verified": true, "cell": 4, "file": "notebook.ipynb"},
+        {"modality": "text", "evidence": "Bob posted", "verified": true, "timestamp": "2024-05-01T10:00:00Z", "thread": "1714557600.0001", "file": "chat.json", "line": 12}
+      ],
+      "confidence": 0.8
+    },
+    {
+      "id": "company_aaaaaaaaaaaa",
+      "type": "Company",
+      "properties": {"name": "Acme", "founded": 1999, "revenue": 1234.5},
+      "provenance": [{"modality": "text", "evidence": "Acme, founded 1999", "verified": true, "pointer": "/companies/0", "file": "data.json"}],
+      "confidence": 1.0
+    },
+    {
+      "id": "company_bbbbbbbbbbbb",
+      "type": "Company",
+      "properties": {"name": "Acme Ltd", "founded": "unknown"},
+      "provenance": [{"modality": "video", "evidence": "Acme Ltd logo", "start_ms": 65000, "end_ms": 68000, "frame_index": 12}],
+      "status": "superseded"
+    },
+    {
+      "id": "ent_5",
+      "type": "Person",
+      "properties": {"name": "Carol", "email": "carol@example.org", "valid_from": "2023-06-01T00:00:00Z"},
+      "provenance": [{"modality": "image", "evidence": "Carol", "bbox": [10, 20, 30, 40], "verified": true}],
+      "status": "retracted",
+      "retracted_reason": "Carol never worked here\twas a typo",
+      "lineage": {"source_blake3": "abc123", "strategy": "grounded_v17", "accepted_by": "fuzzy_quote_verifier"}
+    },
+    {
+      "id": "ent_6",
+      "type": "Person",
+      "properties": {"name": "Carol", "email": "Carol@example.org "},
+      "provenance": [{"modality": "text", "evidence": "Carol, the new lead", "verified": true, "char_start": 10, "char_end": 29, "chunk_id": 1}]
+    },
+    {
+      "id": "ent_6",
+      "type": "Person",
+      "properties": {"name": "Carol duplicate id"},
+      "provenance": []
+    },
+    {
+      "id": "order_1",
+      "type": "Order",
+      "properties": {"order_id": 1001, "amount": 19.99, "placed": "2026-01-02", "customer_code": "alice@example.org"},
+      "provenance": [{"modality": "text", "sheet": "Orders", "cell_range": "A2:D2", "file": "sales.xlsx"}]
+    },
+    {
+      "id": "order_2",
+      "type": "Order",
+      "properties": {"order_id": "1002", "amount": 5, "customer_code": "bob@example.org"},
+      "provenance": [{"modality": "text", "sheet": "Orders", "cell_range": "A3:D3", "file": "sales.xlsx"}],
+      "status": "superseded"
+    },
+    {
+      "id": "ent_10",
+      "type": "",
+      "properties": {"title": "Untyped thing"},
+      "provenance": [{"modality": "text"}]
+    },
+    {
+      "id": "ent_11",
+      "type": "Gadget",
+      "properties": {"label": "  ", "id": "G-1", "weight": 1.5, "on": true},
+      "provenance": [{"modality": "audio", "start_ms": 1000, "evidence": "the gadget"}]
+    },
+    {
+      "id": "ent_12",
+      "type": "Gadget",
+      "properties": {},
+      "provenance": []
+    }
+  ],
+  "relations": [
+    {"id": "r1", "type": "WORKS_AT", "source_id": "person_0123456789ab", "target_id": "company_aaaaaaaaaaaa",
+     "properties": {"since": "2024-01-01", "valid_from": "2024-01-01", "valid_until": "2025-13-45"},
+     "provenance": [{"modality": "text", "evidence": "Alice joined Acme", "verified": true, "page": 3, "file": "report.pdf"},
+                    {"modality": "text", "evidence": "Alice at Acme", "verified": true, "page": 9, "file": "report.pdf"}],
+     "confidence": 0.9,
+     "lineage": {"source_blake3": "abc123", "strategy": "grounded_v17", "models": ["model-a"], "accepted_by": "model"}},
+    {"id": "r2", "type": "WORKS_AT", "source_id": "ent_2", "target_id": "company_aaaaaaaaaaaa", "properties": {},
+     "provenance": [{"modality": "text", "evidence": "Bob posted", "verified": true, "timestamp": "2024-05-01T10:00:00Z", "file": "chat.json"}]},
+    {"id": "r3", "type": "WORKS_AT", "source_id": "ent_5", "target_id": "company_bbbbbbbbbbbb", "properties": {},
+     "provenance": [], "status": "retracted", "retracted_reason": "withdrawn by HR"},
+    {"id": "r4", "type": "MANAGES", "source_id": "person_0123456789ab", "target_id": "ent_2", "properties": {"weight": 2, "note": "a \"b\"\nc"},
+     "provenance": [{"modality": "text", "evidence": "Alice manages Bob", "verified": false}], "status": "superseded"},
+    {"id": "r5", "type": "MANAGES", "source_id": "person_0123456789ab", "target_id": "ent_2", "properties": {},
+     "provenance": [{"modality": "text", "evidence": "Alice manages Bob again", "verified": true}]},
+    {"id": "r6", "type": "PLACED_BY", "source_id": "order_1", "target_id": "person_0123456789ab", "properties": {},
+     "provenance": [{"modality": "text", "sheet": "Orders", "cell_range": "A2:D2", "file": "sales.xlsx"}]},
+    {"id": "r7", "type": "PLACED_BY", "source_id": "order_2", "target_id": "ent_2", "properties": {"valid_from": "2026-02-30"}, "provenance": []},
+    {"id": "r8", "type": "MENTIONS", "source_id": "ent_11", "target_id": "company_aaaaaaaaaaaa", "properties": {"weight": 0.25}, "provenance": [{"modality": "audio", "start_ms": 1000}]},
+    {"id": "r9", "type": "KNOWS", "source_id": "ent_6", "target_id": "missing_entity", "properties": {}, "provenance": []},
+    {"id": "r10", "type": "", "source_id": "ent_6", "target_id": "ent_5", "properties": {}, "provenance": []},
+    {"id": "r11", "type": "some new verb", "source_id": "ghost_source", "target_id": "ent_5", "properties": {"valid_until": "nope"}, "provenance": [], "confidence": 0.5},
+    {"id": "r12", "type": "KNOWS", "source_id": "ent_6", "target_id": "ent_10", "properties": {}, "provenance": [], "status": "superseded"},
+    {"id": "r13", "type": "KNOWS", "source_id": "ent_6", "target_id": "ent_10", "properties": {}, "provenance": []}
+  ],
+  "proposed_extensions": {
+    "entity_types": [{"name": "Gadget", "description": "Hardware", "suggested_entities": [{"name": "G-1"}]}],
+    "relation_types": [{"name": "MENTIONS", "source": "Gadget", "target": "Company"}]
+  },
+  "source": {
+    "title": "",
+    "kind": "folder",
+    "author": "Q3 Team",
+    "published_on": "2026-10-01",
+    "summary": "Merged folder of three files",
+    "blake3": "def456",
+    "tags": {"authority": "Finance team", "kind": "report", "trust": "high", "uri": "https://example.org/q3"}
+  },
+  "passages": [
+    {"text": "Alice joined Acme in 2024.", "kind": "quote", "heading": "Hiring", "locator": "page 3", "terms": ["Alice", "Acme"]},
+    {"text": "   ", "kind": "note", "locator": "page 4", "terms": []},
+    {"text": "Quarter summary", "kind": "summary", "locator": "page 1", "terms": []},
+    {"text": "Odd kind", "kind": "weird", "locator": "page 2", "terms": ["x"]}
+  ],
+  "glossary": [
+    {"name": "ARR", "definition": "Annual recurring revenue"},
+    {"name": " ", "definition": "blank name"},
+    {"name": "Churn", "definition": ""}
+  ],
+  "held": [
+    {"kind": "entity", "type": "Person", "name": "Dave", "reason": "evidence_not_found", "confidence": 0.3,
+     "provenance": {"modality": "text", "evidence": "Dave maybe", "verified": false}},
+    {"kind": "relation", "type": "WORKS_AT", "name": "Erin -> Acme", "reason": "conflict",
+     "detail": {"candidates": [{"target": "Acme"}, {"target": "Acme Ltd"}], "quote": "Erin at Acme"},
+     "source_type": "Person", "target_type": "Company", "target_id": "company_aaaaaaaaaaaa"},
+    {"kind": "relation", "type": "KNOWS", "name": "Fay -> Gus", "reason": "unresolved_reference",
+     "detail": {"dropped_evidence": "Fay knows Gus"}}
+  ]
+}

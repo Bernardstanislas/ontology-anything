@@ -11,7 +11,7 @@
 //! Since 1.5 (auto-ontology-mcp AOM-231) every superseded or retracted version is a row of
 //! its own with its own `_valid_from` / `_valid_until`, sent after the current records of
 //! its batch, and names the current record of its key as a portable
-//! `_superseded_by: {"keys": {...}}` (see `version_rows`). The store matches a record's
+//! `_superseded_by: {"keys": {...}}` (see `Successors`). The store matches a record's
 //! keys to the current row and puts a record that states a retired `_status` only on a
 //! retired row with the same values, or on a new one, never on the current row. So every
 //! `on_conflict` mode sends the versions: `skip` leaves a version the store already holds
@@ -25,7 +25,9 @@ use tracing::debug;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::ir::temporal::{self, DayMonthOrder};
-use crate::ir::{FactStatus, OntologyIR};
+use crate::ir::{Entity, FactStatus, OntologyIR, Relation};
+
+use super::stream::Items;
 use crate::pipeline::resolver::to_snake_case;
 
 /// The consumer this output is written for, stated in `meta.contract`.
@@ -573,8 +575,44 @@ fn record_key(row: &Map<String, Value>, keys: &[String]) -> Option<Vec<String>> 
         .collect()
 }
 
-/// One record and the status of the fact it was written from.
-type VersionedRow = (Map<String, Value>, Option<FactStatus>);
+/// The current record of each key met so far in one type's `add_records` rows, which
+/// come in [`version_order`]. Every superseded or retracted version is a row of its own
+/// with its `_status`, `_retracted_reason`, `_valid_from` and `_valid_until`; when a
+/// current record shares its key, the version also names it as
+/// `_superseded_by: {"keys": {...}}`, which the store resolves after the whole batch is
+/// written.
+#[derive(Default)]
+struct Successors(HashMap<Vec<String>, Map<String, Value>>);
+
+impl Successors {
+    /// Keeps `row`'s key values when it is current; names its successor when it is a
+    /// retired version whose key a current record has. True when it named one.
+    fn link(
+        &mut self,
+        row: &mut Map<String, Value>,
+        status: Option<FactStatus>,
+        keys: &[String],
+    ) -> bool {
+        match (status, record_key(row, keys)) {
+            (None, Some(key)) => {
+                self.0.entry(key).or_insert_with(|| {
+                    keys.iter()
+                        .filter_map(|k| row.get(k).map(|v| (k.clone(), v.clone())))
+                        .collect()
+                });
+                false
+            }
+            (Some(_), Some(key)) => match self.0.get(&key) {
+                Some(cur) => {
+                    row.insert("_superseded_by".into(), json!({ "keys": cur }));
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+}
 
 /// The order of one type's records, as indices into `statuses`: current records first,
 /// then superseded and retracted versions, each in source order. auto-ontology-mcp's
@@ -598,41 +636,138 @@ pub(crate) fn record_order(ir: &OntologyIR, of_type: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// One type's `add_records` rows in [`version_order`]. Every superseded or retracted
-/// version is a row of its own with its `_status`, `_retracted_reason`, `_valid_from` and
-/// `_valid_until`; when a current record shares its key, the version also names it as
-/// `_superseded_by: {"keys": {...}}`, which the store resolves after the whole batch is
-/// written. Returns the rows and how many versions name a successor.
-fn version_rows(rows: Vec<VersionedRow>, keys: &[String]) -> (Vec<Value>, usize) {
-    let statuses: Vec<Option<FactStatus>> = rows.iter().map(|(_, st)| *st).collect();
-    let mut rows: Vec<Option<Map<String, Value>>> =
-        rows.into_iter().map(|(r, _)| Some(r)).collect();
-    // key as the store matches it -> the current record's own key values
-    let mut successors: HashMap<Vec<String>, Map<String, Value>> = HashMap::new();
-    let mut linked = 0usize;
-    let mut out: Vec<Value> = Vec::with_capacity(rows.len());
-    for i in version_order(&statuses) {
-        let mut row = rows[i].take().unwrap_or_default();
-        let key = record_key(&row, keys);
-        match (statuses[i], key) {
-            (None, Some(key)) => {
-                successors.entry(key).or_insert_with(|| {
-                    keys.iter()
-                        .filter_map(|k| row.get(k).map(|v| (k.clone(), v.clone())))
-                        .collect()
-                });
-            }
-            (Some(_), Some(key)) => {
-                if let Some(cur) = successors.get(&key) {
-                    row.insert("_superseded_by".into(), json!({ "keys": cur }));
-                    linked += 1;
-                }
-            }
-            _ => {}
-        }
-        out.push(Value::Object(row));
+/// `valid_from` and `valid_until` of a fact that are set, each with its normalized text
+/// (`None` when it cannot be read as a time).
+fn temporal_props(
+    props: &BTreeMap<String, Value>,
+) -> impl Iterator<Item = (&'static str, &Value, Option<String>)> {
+    ["valid_from", "valid_until"]
+        .into_iter()
+        .filter_map(move |p| {
+            props
+                .get(p)
+                .filter(|v| !v.is_null())
+                .map(|v| (p, v, normalize_temporal(v)))
+        })
+}
+
+/// One entity's `add_records` row: its properties under their column names (key values
+/// canonical), where it comes from, its lineage note, its valid times and its status.
+fn entity_row(ent: &Entity, keys: Option<&Vec<String>>) -> Map<String, Value> {
+    let mut row = Map::new();
+    for (k, v) in &ent.properties {
+        let col = column_name(k);
+        let v = if keys.is_some_and(|ks| ks.contains(&col)) {
+            canonical_key_value(v)
+        } else {
+            v.clone()
+        };
+        row.insert(col, v);
     }
-    (out, linked)
+    if let Some(first_prov) = ent.provenance.first() {
+        row.insert(
+            "_locator".to_string(),
+            Value::String(first_prov.to_locator()),
+        );
+        if let Some(ev) = verified_evidence(first_prov) {
+            row.insert("_evidence".to_string(), Value::String(ev.to_string()));
+        }
+    }
+    if let Some(l) = &ent.lineage {
+        row.insert("_note".to_string(), Value::String(lineage_note(l)));
+    }
+    for (prop, _, norm) in temporal_props(&ent.properties) {
+        if let Some(norm) = norm {
+            row.insert(format!("_{prop}"), Value::String(norm));
+        }
+    }
+    if let Some(st) = ent.status {
+        row.insert("_status".to_string(), json!(st.as_str()));
+        if st == FactStatus::Retracted {
+            if let Some(r) = ent
+                .retracted_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+            {
+                row.insert("_retracted_reason".to_string(), json!(r));
+            }
+        }
+    }
+    row
+}
+
+/// The name an entity is written under: its display name, else its id.
+fn entity_display(ent: &Entity) -> String {
+    ent.display_name()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| ent.id.clone())
+}
+
+/// A relation's `save_concept` verb and the target name it is written with (as found and
+/// trimmed), or `None` when the relation is not written.
+fn relation_ends<'a>(
+    rel: &'a Relation,
+    names: &'a HashMap<&str, String>,
+) -> Option<(String, &'a str)> {
+    if rel.relation_type.trim().is_empty() {
+        return None;
+    }
+    let verb = relation_verb(&rel.relation_type);
+    let target = names
+        .get(rel.target_id.as_str())
+        .map(String::as_str)
+        .unwrap_or(rel.target_id.as_str());
+    (!verb.trim().is_empty() && !target.trim().is_empty()).then_some((verb, target))
+}
+
+/// One relation of a concept as `save_concept` takes it.
+fn relation_item(
+    rel: &Relation,
+    verb: &str,
+    target_trimmed: &str,
+    status_by_id: &HashMap<&str, Option<FactStatus>>,
+) -> Value {
+    let evidence = rel
+        .provenance
+        .first()
+        .and_then(verified_evidence)
+        .map(str::to_string)
+        .unwrap_or_default();
+    let description = match &rel.lineage {
+        Some(l) => format!("{} -> {} ({})", verb, target_trimmed, lineage_note(l)),
+        None => format!("{} -> {}", verb, target_trimmed),
+    };
+    let mut r = json!({
+        "relation": verb,
+        "target": target_trimmed,
+        "description": description,
+        "evidence": evidence
+    });
+    for (prop, _, norm) in temporal_props(&rel.properties) {
+        if let Some(norm) = norm {
+            r[prop] = Value::String(norm);
+        }
+    }
+    if !rel.properties.is_empty() {
+        r["properties"] = json!(rel.properties);
+    }
+    // A relation of a superseded or retracted entity version is no current fact either.
+    let status = rel
+        .status
+        .or_else(|| status_by_id.get(rel.source_id.as_str()).copied().flatten());
+    if let Some(st) = status {
+        r["status"] = json!(st.as_str());
+        if st == FactStatus::Retracted {
+            if let Some(reason) = rel
+                .retracted_reason
+                .as_deref()
+                .filter(|x| !x.trim().is_empty())
+            {
+                r["retracted_reason"] = json!(reason);
+            }
+        }
+    }
+    r
 }
 
 pub fn serialize(ir: &OntologyIR) -> Value {
@@ -640,6 +775,22 @@ pub fn serialize(ir: &OntologyIR) -> Value {
 }
 
 pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Value {
+    let mut bytes = Vec::new();
+    // Writing into a `Vec` cannot fail.
+    let _ = write(ir.clone(), opts, &mut bytes);
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// Writes the tool arguments into `out` while consuming `ir`: each concept and record is
+/// built as a small `Value`, written and dropped before the next. Keys come in the order
+/// a `Value` tree writes them (sorted): `concepts`, `entities`, `glossary`, `held`, `meta`,
+/// `passages`, `records`, `source`. `meta` names invalid valid times of records written
+/// after it, so those are found first.
+pub(crate) fn write(
+    mut ir: OntologyIR,
+    opts: AomSerializeOptions,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     // Every type that has records needs a `define_entity`, and every record key a
     // column (see [`store_names`]).
     let mut seen_props: BTreeMap<&str, BTreeMap<&str, Vec<&Value>>> = BTreeMap::new();
@@ -649,7 +800,7 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
             slot.entry(k.as_str()).or_default().push(v);
         }
     }
-    let names = store_names(ir);
+    let names = store_names(&ir);
 
     // 1. Entity schema definitions -> `define_entity` arguments
     let mut keys_by_type: HashMap<&str, Vec<String>> = HashMap::new();
@@ -866,277 +1017,139 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         entity_defs.push(def);
     }
 
-    // 2. Records grouped by entity type -> `add_records` arguments
-    let mut rows_by_entity: BTreeMap<String, Vec<VersionedRow>> = BTreeMap::new();
+    drop(seen_props);
+
+    // Names and statuses of the entities, and every valid time a record or relation
+    // cannot state, in the order the rows and relations come in the source.
     let mut entity_name_by_id: HashMap<&str, String> = HashMap::new();
     let mut omitted_temporal: Vec<String> = Vec::new();
-
     for ent in &ir.entities {
-        let display = ent
-            .display_name()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| ent.id.clone());
-        entity_name_by_id.insert(ent.id.as_str(), display.clone());
-        if ent.entity_type.trim().is_empty() {
-            continue;
-        }
-
-        let keys = keys_by_type.get(ent.entity_type.as_str());
-        let mut row = Map::new();
-        for (k, v) in &ent.properties {
-            let col = column_name(k);
-            let v = if keys.is_some_and(|ks| ks.contains(&col)) {
-                canonical_key_value(v)
-            } else {
-                v.clone()
-            };
-            row.insert(col, v);
-        }
-        if let Some(first_prov) = ent.provenance.first() {
-            row.insert(
-                "_locator".to_string(),
-                Value::String(first_prov.to_locator()),
-            );
-            if let Some(ev) = verified_evidence(first_prov) {
-                row.insert("_evidence".to_string(), Value::String(ev.to_string()));
-            }
-        }
-        if let Some(l) = &ent.lineage {
-            row.insert("_note".to_string(), Value::String(lineage_note(l)));
-        }
-        for (prop, meta_col) in [
-            ("valid_from", "_valid_from"),
-            ("valid_until", "_valid_until"),
-        ] {
-            if let Some(v) = ent.properties.get(prop).filter(|v| !v.is_null()) {
-                match normalize_temporal(v) {
-                    Some(norm) => {
-                        row.insert(meta_col.to_string(), Value::String(norm));
-                    }
-                    None => {
-                        omitted_temporal.push(format!(
-                            "{} {:?} {}={}",
-                            ent.entity_type, display, meta_col, v
-                        ));
-                    }
+        let display = entity_display(ent);
+        if !ent.entity_type.trim().is_empty() {
+            for (prop, v, norm) in temporal_props(&ent.properties) {
+                if norm.is_none() {
+                    omitted_temporal.push(format!("{} {:?} _{prop}={v}", ent.entity_type, display));
                 }
             }
         }
-        if let Some(st) = ent.status {
-            row.insert("_status".to_string(), json!(st.as_str()));
-            if st == FactStatus::Retracted {
-                if let Some(r) = ent
-                    .retracted_reason
-                    .as_deref()
-                    .filter(|r| !r.trim().is_empty())
-                {
-                    row.insert("_retracted_reason".to_string(), json!(r));
-                }
-            }
-        }
-        rows_by_entity
-            .entry(ent.entity_type.clone())
-            .or_default()
-            .push((row, ent.status));
+        entity_name_by_id.insert(ent.id.as_str(), display);
     }
-
-    let (mut retired_rows, mut linked_rows) = (0usize, 0usize);
-    let records: Vec<Value> = rows_by_entity
-        .into_iter()
-        .map(|(entity_name, rows)| {
-            let keys = keys_by_type
-                .get(entity_name.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            retired_rows += rows.iter().filter(|(_, st)| st.is_some()).count();
-            let (rows, linked) = version_rows(rows, keys);
-            linked_rows += linked;
-            json!({
-                "entity": entity_name,
-                "on_conflict": opts.on_conflict.as_str(),
-                "create_missing_refs": opts.create_missing_refs,
-                "records": rows
-            })
-        })
-        .collect();
-
-    // 3. Concepts with snake_case relation verbs -> `save_concept` arguments
     let status_by_id: HashMap<&str, Option<FactStatus>> = ir
         .entities
         .iter()
         .map(|e| (e.id.as_str(), e.status))
         .collect();
-    let mut rels_by_source: HashMap<&str, Vec<Value>> = HashMap::new();
-    for rel in &ir.relations {
-        if rel.relation_type.trim().is_empty() {
+    // source id -> the relations written on its concept, as indices.
+    let mut rels_by_source: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, rel) in ir.relations.iter().enumerate() {
+        let Some((verb, target_name)) = relation_ends(rel, &entity_name_by_id) else {
+            continue;
+        };
+        for (prop, v, norm) in temporal_props(&rel.properties) {
+            if norm.is_none() {
+                let source_name = entity_name_by_id
+                    .get(rel.source_id.as_str())
+                    .map(String::as_str)
+                    .unwrap_or(rel.source_id.as_str());
+                omitted_temporal.push(format!(
+                    "relation {source_name} {verb} -> {target_name} {prop}={v}"
+                ));
+            }
+        }
+        rels_by_source
+            .entry(rel.source_id.as_str())
+            .or_default()
+            .push(i);
+    }
+
+    // 3. Concepts with snake_case relation verbs -> `save_concept` arguments
+    out.write_all(b"{\"concepts\":[")?;
+    let mut items = Items::new();
+    let mut concepts = 0usize;
+    for c in type_concepts(&ir) {
+        items.value(out, &c)?;
+        concepts += 1;
+    }
+    // Versions of one name share a Term: older versions first, so the current one's
+    // description, body and relations are written last.
+    let mut by_version: Vec<usize> = (0..ir.entities.len()).collect();
+    by_version.sort_by_key(|&i| ir.entities[i].status.is_none());
+    // A relation the store already holds as superseded or retracted (from an older
+    // version of the same Term) is current again only when said so.
+    let mut retired_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for i in by_version {
+        let ent = &ir.entities[i];
+        let name = entity_display(ent);
+        if name.trim().is_empty() {
             continue;
         }
-        let verb = relation_verb(&rel.relation_type);
-        let target_name = entity_name_by_id
-            .get(rel.target_id.as_str())
-            .cloned()
-            .unwrap_or_else(|| rel.target_id.clone());
-        let target_trimmed = target_name.trim();
-        if verb.trim().is_empty() || target_trimmed.is_empty() {
-            continue;
-        }
-        let evidence = rel
+        let locator = ent
+            .provenance
+            .first()
+            .map(|p| p.to_locator())
+            .unwrap_or_else(|| ir.meta.input_modality.as_str().to_string());
+        let evidence = ent
             .provenance
             .first()
             .and_then(verified_evidence)
             .map(str::to_string)
             .unwrap_or_default();
-
-        rels_by_source
-            .entry(rel.source_id.as_str())
-            .or_default()
-            .push({
-                let description = match &rel.lineage {
-                    Some(l) => format!("{} -> {} ({})", verb, target_trimmed, lineage_note(l)),
-                    None => format!("{} -> {}", verb, target_trimmed),
-                };
-                let mut r = json!({
-                    "relation": verb,
-                    "target": target_trimmed,
-                    "description": description,
-                    "evidence": evidence
-                });
-                for prop in ["valid_from", "valid_until"] {
-                    if let Some(v) = rel.properties.get(prop).filter(|v| !v.is_null()) {
-                        match normalize_temporal(v) {
-                            Some(norm) => {
-                                r[prop] = Value::String(norm);
-                            }
-                            None => {
-                                let source_name = entity_name_by_id
-                                    .get(rel.source_id.as_str())
-                                    .map(String::as_str)
-                                    .unwrap_or(rel.source_id.as_str());
-                                omitted_temporal.push(format!(
-                                    "relation {} {} -> {} {}={}",
-                                    source_name, verb, target_name, prop, v
-                                ));
-                            }
-                        }
-                    }
-                }
-                if !rel.properties.is_empty() {
-                    r["properties"] = json!(rel.properties);
-                }
-                // A relation of a superseded or retracted entity version is no current
-                // fact either.
-                let status = rel
-                    .status
-                    .or_else(|| status_by_id.get(rel.source_id.as_str()).copied().flatten());
-                if let Some(st) = status {
-                    r["status"] = json!(st.as_str());
-                    if st == FactStatus::Retracted {
-                        if let Some(reason) = rel
-                            .retracted_reason
-                            .as_deref()
-                            .filter(|x| !x.trim().is_empty())
-                        {
-                            r["retracted_reason"] = json!(reason);
-                        }
-                    }
-                }
-                r
-            });
-    }
-
-    let mut concepts: Vec<Value> = type_concepts(ir);
-    // Versions of one name share a Term: older versions first, so the current one's
-    // description, body and relations are written last.
-    let mut by_version: Vec<&crate::ir::Entity> = ir.entities.iter().collect();
-    by_version.sort_by_key(|e| e.status.is_none());
-    let first_concept = concepts.len();
-    concepts.extend(by_version.into_iter().filter_map(|ent| {
-            let name = ent
-                .display_name()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| ent.id.clone());
-            if name.trim().is_empty() {
-                return None;
-            }
-            let locator = ent
-                .provenance
-                .first()
-                .map(|p| p.to_locator())
-                .unwrap_or_else(|| ir.meta.input_modality.as_str().to_string());
-            let evidence = ent
-                .provenance
-                .first()
-                .and_then(verified_evidence)
-                .map(str::to_string)
-                .unwrap_or_default();
-            let description = format!("{} ({})", name, ent.entity_type);
-            let mut body = format!(
-                "## Overview\nType: {}\nProperties: {}",
-                ent.entity_type,
-                serde_json::to_string(&ent.properties).unwrap_or_default()
-            );
-            if let Some(l) = &ent.lineage {
-                body.push_str(&format!(
-                    "\n\n## Lineage\n- Accepted by: {}\n- Strategy: {}\n- Models: {}\n- Source BLAKE3: {}",
-                    l.accepted_by,
-                    l.strategy,
-                    l.models.join(", "),
-                    l.source_blake3
-                ));
-            }
-            let relations = rels_by_source.remove(ent.id.as_str()).unwrap_or_default();
-
-            Some(json!({
-                "name": name,
-                "description": description,
-                "body": body,
-                "synonyms": ent.aliases,
-                "locator": locator,
-                "evidence": evidence,
-                "relations": relations
-            }))
-        }));
-    // A relation the store already holds as superseded or retracted (from an older
-    // version of the same Term) is current again only when said so.
-    let mut retired_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
-    for c in &mut concepts[first_concept..] {
-        let name = c["name"].as_str().unwrap_or_default().to_string();
-        for r in c["relations"].as_array_mut().into_iter().flatten() {
-            let triple = (
-                name.clone(),
-                r["relation"].as_str().unwrap_or_default().to_string(),
-                r["target"].as_str().unwrap_or_default().to_string(),
-            );
+        let description = format!("{} ({})", name, ent.entity_type);
+        let mut body = format!(
+            "## Overview\nType: {}\nProperties: {}",
+            ent.entity_type,
+            serde_json::to_string(&ent.properties).unwrap_or_default()
+        );
+        if let Some(l) = &ent.lineage {
+            body.push_str(&format!(
+                "\n\n## Lineage\n- Accepted by: {}\n- Strategy: {}\n- Models: {}\n- Source BLAKE3: {}",
+                l.accepted_by,
+                l.strategy,
+                l.models.join(", "),
+                l.source_blake3
+            ));
+        }
+        let mut relations: Vec<Value> = Vec::new();
+        for j in rels_by_source.remove(ent.id.as_str()).unwrap_or_default() {
+            let rel = &ir.relations[j];
+            let Some((verb, target_name)) = relation_ends(rel, &entity_name_by_id) else {
+                continue;
+            };
+            let target = target_name.trim();
+            let mut r = relation_item(rel, &verb, target, &status_by_id);
+            let triple = (name.clone(), verb, target.to_string());
             if r.get("status").is_some() {
                 retired_triples.insert(triple);
             } else if retired_triples.contains(&triple) {
                 r["status"] = json!("unverified");
             }
+            relations.push(r);
         }
+        let c = json!({
+            "name": name,
+            "description": description,
+            "body": body,
+            "synonyms": ent.aliases,
+            "locator": locator,
+            "evidence": evidence,
+            "relations": relations
+        });
+        items.value(out, &c)?;
+        concepts += 1;
     }
+    drop((rels_by_source, retired_triples));
+    // Every relation is written; the records below need only the entities.
+    ir.relations = Vec::new();
+    out.write_all(b"]")?;
 
-    // 4. Passages -> `save_passages` items (kind is quote, summary or note)
-    let passages: Vec<Value> = ir
-        .passages
-        .iter()
-        .filter(|p| !p.text.trim().is_empty())
-        .map(|p| {
-            let mut v = json!({
-                "text": p.text,
-                "kind": passage_kind(&p.kind),
-                "locator": p.locator,
-                "terms": p.terms
-            });
-            if let Some(h) = &p.heading {
-                v["heading"] = json!(h);
-            }
-            v
-        })
-        .collect();
+    // 1. Entity definitions, built above.
+    out.write_all(b",\"entities\":")?;
+    serde_json::to_writer(&mut *out, &entity_defs)?;
 
     // 5. Glossary entries -> `save_glossary` items (require non-empty name and definition)
-    let mut glossary: Vec<Value> = Vec::new();
     let mut omitted_glossary = 0usize;
+    out.write_all(b",\"glossary\":[")?;
+    let mut items = Items::new();
     for g in &ir.glossary {
         let name = g.name.trim();
         let def = g.definition.trim();
@@ -1144,80 +1157,23 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
             omitted_glossary += 1;
             continue;
         }
-        glossary.push(json!({
-            "name": name,
-            "definition": def
-        }));
+        items.value(out, &json!({ "name": name, "definition": def }))?;
     }
+    out.write_all(b"]")?;
 
     // 6. Held facts (conflicts, schema violations, unverified candidates)
-    let held: Vec<Value> = ir
-        .held
-        .iter()
-        .map(|h| {
-            let quote = h
-                .provenance
-                .as_ref()
-                .and_then(|p| p.evidence.as_deref())
-                .filter(|q| !q.is_empty())
-                .or_else(|| {
-                    h.detail
-                        .as_ref()
-                        .and_then(|d| {
-                            d.get("dropped_evidence")
-                                .or_else(|| d.get("quote"))
-                                .and_then(Value::as_str)
-                        })
-                        .filter(|q| !q.is_empty())
-                });
-            let split_ends = (h.kind == "relation")
-                .then(|| h.name.split_once(" -> "))
-                .flatten();
-            let source_name = h
-                .ends
-                .source_name
-                .as_deref()
-                .or_else(|| split_ends.map(|(s, _)| s.trim()));
-            let target_name = h
-                .ends
-                .target_name
-                .as_deref()
-                .or_else(|| split_ends.map(|(_, t)| t.trim()));
-
-            let mut item = json!({
-                "kind": h.kind,
-                "type": h.fact_type,
-                "name": h.name,
-                "reason": h.reason.as_str(),
-            });
-            let obj = item.as_object_mut().unwrap();
-            if let Some(q) = quote {
-                obj.insert("quote".into(), json!(q));
-            }
-            if let Some(sn) = source_name {
-                obj.insert("source_name".into(), json!(sn));
-            }
-            if let Some(tn) = target_name {
-                obj.insert("target_name".into(), json!(tn));
-            }
-            if let Some(ref st) = h.ends.source_type {
-                obj.insert("source_type".into(), json!(st));
-            }
-            if let Some(ref tt) = h.ends.target_type {
-                obj.insert("target_type".into(), json!(tt));
-            }
-            if let Some(ref d) = h.detail {
-                obj.insert("detail".into(), d.clone());
-            }
-            item
-        })
-        .collect();
+    out.write_all(b",\"held\":[")?;
+    let mut items = Items::new();
+    for h in &ir.held {
+        items.value(out, &held_item(h))?;
+    }
+    out.write_all(b"]")?;
 
     let mut meta = serde_json::to_value(&ir.meta).unwrap_or_else(|_| json!({}));
     if let Some(m) = meta.as_object_mut() {
         m.insert("contract".into(), json!(CONTRACT));
         m.insert("contract_version".into(), json!(CONTRACT_VERSION));
-        let mut extra_warnings = store_loss_warnings(ir);
+        let mut extra_warnings = store_loss_warnings(&ir);
         if !omitted_temporal.is_empty() {
             extra_warnings.push(format!(
                 "auto_ontology_mcp: omitted invalid temporal metadata ({}): {}",
@@ -1237,18 +1193,158 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
             }
         }
     }
+    out.write_all(b",\"meta\":")?;
+    serde_json::to_writer(&mut *out, &meta)?;
+    drop(meta);
+
+    // 4. Passages -> `save_passages` items (kind is quote, summary or note)
+    out.write_all(b",\"passages\":[")?;
+    let mut items = Items::new();
+    let mut passages = 0usize;
+    for p in ir.passages.iter().filter(|p| !p.text.trim().is_empty()) {
+        let mut v = json!({
+            "text": p.text,
+            "kind": passage_kind(&p.kind),
+            "locator": p.locator,
+            "terms": p.terms
+        });
+        if let Some(h) = &p.heading {
+            v["heading"] = json!(h);
+        }
+        items.value(out, &v)?;
+        passages += 1;
+    }
+    out.write_all(b"]")?;
+
+    // 2. Records grouped by entity type -> `add_records` arguments, each entity dropped
+    // once its row is written.
+    drop((entity_name_by_id, status_by_id));
+    let records = ir.entities.len();
+    let mut of_type: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, ent) in ir.entities.iter().enumerate() {
+        if !ent.entity_type.trim().is_empty() {
+            of_type.entry(ent.entity_type.clone()).or_default().push(i);
+        }
+    }
+    let mut slots: Vec<Option<Entity>> = std::mem::take(&mut ir.entities)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let (mut retired_rows, mut linked_rows) = (0usize, 0usize);
+    out.write_all(b",\"records\":[")?;
+    let mut batches = Items::new();
+    for (entity_name, idx) in of_type {
+        let keys = keys_by_type.get(entity_name.as_str());
+        let key_cols = keys.map(Vec::as_slice).unwrap_or(&[]);
+        batches.next(out)?;
+        out.write_all(b"{\"create_missing_refs\":")?;
+        serde_json::to_writer(&mut *out, &opts.create_missing_refs)?;
+        out.write_all(b",\"entity\":")?;
+        serde_json::to_writer(&mut *out, &entity_name)?;
+        out.write_all(b",\"on_conflict\":")?;
+        serde_json::to_writer(&mut *out, opts.on_conflict.as_str())?;
+        out.write_all(b",\"records\":[")?;
+        let statuses: Vec<Option<FactStatus>> = idx
+            .iter()
+            .map(|&i| slots[i].as_ref().and_then(|e| e.status))
+            .collect();
+        retired_rows += statuses.iter().filter(|st| st.is_some()).count();
+        let mut successors = Successors::default();
+        let mut rows = Items::new();
+        for k in version_order(&statuses) {
+            let Some(ent) = slots[idx[k]].take() else {
+                continue;
+            };
+            let mut row = entity_row(&ent, keys);
+            drop(ent);
+            if successors.link(&mut row, statuses[k], key_cols) {
+                linked_rows += 1;
+            }
+            rows.value(out, &Value::Object(row))?;
+        }
+        out.write_all(b"]}")?;
+    }
+    drop(slots);
+    out.write_all(b"]")?;
+
+    out.write_all(b",\"source\":")?;
+    serde_json::to_writer(&mut *out, &source_value(&ir))?;
+    out.write_all(b"}")?;
     debug!(
         entities = entity_defs.len(),
-        records = ir.entities.len(),
-        concepts = concepts.len(),
-        passages = passages.len(),
-        held = held.len(),
+        records,
+        concepts,
+        passages,
+        held = ir.held.len(),
         retired_rows,
         linked_rows,
         contract_version = CONTRACT_VERSION,
         "auto_ontology_mcp serialized"
     );
+    Ok(())
+}
 
+/// A held fact (conflict, schema violation, unverified candidate) as the store keeps it.
+fn held_item(h: &crate::ir::HeldFact) -> Value {
+    let quote = h
+        .provenance
+        .as_ref()
+        .and_then(|p| p.evidence.as_deref())
+        .filter(|q| !q.is_empty())
+        .or_else(|| {
+            h.detail
+                .as_ref()
+                .and_then(|d| {
+                    d.get("dropped_evidence")
+                        .or_else(|| d.get("quote"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|q| !q.is_empty())
+        });
+    let split_ends = (h.kind == "relation")
+        .then(|| h.name.split_once(" -> "))
+        .flatten();
+    let source_name = h
+        .ends
+        .source_name
+        .as_deref()
+        .or_else(|| split_ends.map(|(s, _)| s.trim()));
+    let target_name = h
+        .ends
+        .target_name
+        .as_deref()
+        .or_else(|| split_ends.map(|(_, t)| t.trim()));
+
+    let mut item = json!({
+        "kind": h.kind,
+        "type": h.fact_type,
+        "name": h.name,
+        "reason": h.reason.as_str(),
+    });
+    let obj = item.as_object_mut().unwrap();
+    if let Some(q) = quote {
+        obj.insert("quote".into(), json!(q));
+    }
+    if let Some(sn) = source_name {
+        obj.insert("source_name".into(), json!(sn));
+    }
+    if let Some(tn) = target_name {
+        obj.insert("target_name".into(), json!(tn));
+    }
+    if let Some(ref st) = h.ends.source_type {
+        obj.insert("source_type".into(), json!(st));
+    }
+    if let Some(ref tt) = h.ends.target_type {
+        obj.insert("target_type".into(), json!(tt));
+    }
+    if let Some(ref d) = h.detail {
+        obj.insert("detail".into(), d.clone());
+    }
+    item
+}
+
+/// `source` with the authority and URI the tags give, and a title when it has neither.
+fn source_value(ir: &OntologyIR) -> Value {
     let mut source = serde_json::to_value(&ir.source).unwrap_or_else(|_| json!({}));
     if let Some(obj) = source.as_object_mut() {
         if let Some(auth) = ir
@@ -1300,16 +1396,7 @@ pub fn serialize_with_options(ir: &OntologyIR, opts: AomSerializeOptions) -> Val
         }
     }
 
-    json!({
-        "meta": meta,
-        "source": source,
-        "entities": entity_defs,
-        "records": records,
-        "concepts": concepts,
-        "passages": passages,
-        "glossary": glossary,
-        "held": held
-    })
+    source
 }
 
 #[cfg(test)]
@@ -1318,6 +1405,26 @@ mod tests {
 
     fn row(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    type VersionedRow = (Map<String, Value>, Option<FactStatus>);
+
+    /// One type's rows in the order the writer sends them, linked as it links them.
+    fn version_rows(rows: Vec<VersionedRow>, keys: &[String]) -> (Vec<Value>, usize) {
+        let statuses: Vec<Option<FactStatus>> = rows.iter().map(|(_, st)| *st).collect();
+        let mut rows: Vec<Option<Map<String, Value>>> =
+            rows.into_iter().map(|(r, _)| Some(r)).collect();
+        let mut successors = Successors::default();
+        let mut linked = 0;
+        let mut out = Vec::new();
+        for i in version_order(&statuses) {
+            let mut row = rows[i].take().unwrap();
+            if successors.link(&mut row, statuses[i], keys) {
+                linked += 1;
+            }
+            out.push(Value::Object(row));
+        }
+        (out, linked)
     }
 
     fn versions() -> Vec<VersionedRow> {

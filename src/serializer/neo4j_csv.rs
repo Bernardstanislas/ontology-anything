@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use tracing::debug;
 
+use super::stream::TextOut;
 use super::{fact_evidences, fact_locators, json_list, value_text};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR, Provenance};
 
@@ -209,131 +210,252 @@ fn lineage_cells(l: Option<&FactLineage>) -> [String; 4] {
 }
 
 pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
-    let ids = stable_id_map(ir);
+    let mut files = Collect::default();
+    // Writing into strings cannot fail.
+    let _ = write(ir.clone(), &mut files);
+    let mut take = |name: &str| {
+        files
+            .0
+            .iter_mut()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| std::mem::take(t))
+            .unwrap_or_default()
+    };
+    Neo4jFiles {
+        nodes: take(NODES_FILE),
+        relationships: take(RELATIONSHIPS_FILE),
+        meta: take(META_FILE),
+    }
+}
+
+/// Where the three files go: each is opened by name and written through a [`TextOut`].
+pub(crate) trait FileSink {
+    fn file(
+        &mut self,
+        name: &str,
+        body: &mut dyn FnMut(&mut TextOut<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()>;
+}
+
+/// The files as strings, for [`serialize`].
+#[derive(Default)]
+struct Collect(Vec<(String, String)>);
+
+impl FileSink for Collect {
+    fn file(
+        &mut self,
+        name: &str,
+        body: &mut dyn FnMut(&mut TextOut<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        let mut out = TextOut::new(&mut bytes, false);
+        body(&mut out)?;
+        out.finish()?;
+        self.0.push((
+            name.to_string(),
+            String::from_utf8(bytes).unwrap_or_default(),
+        ));
+        Ok(())
+    }
+}
+
+/// The files as the members of the envelope's `files` object: `"name":"text"`, the text
+/// JSON-escaped as it is written.
+pub(crate) struct EnvelopeFiles<'a> {
+    pub(crate) out: &'a mut dyn std::io::Write,
+    pub(crate) first: bool,
+}
+
+impl FileSink for EnvelopeFiles<'_> {
+    fn file(
+        &mut self,
+        name: &str,
+        body: &mut dyn FnMut(&mut TextOut<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.first) {
+            self.out.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *self.out, name).map_err(std::io::Error::other)?;
+        self.out.write_all(b":\"")?;
+        let mut out = TextOut::new(&mut *self.out, true);
+        body(&mut out)?;
+        out.finish()?;
+        self.out.write_all(b"\"")
+    }
+}
+
+/// The files written into a folder, which is created when missing.
+pub(crate) struct DirFiles<'a> {
+    pub(crate) dir: &'a std::path::Path,
+}
+
+impl FileSink for DirFiles<'_> {
+    fn file(
+        &mut self,
+        name: &str,
+        body: &mut dyn FnMut(&mut TextOut<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let path = self.dir.join(name);
+        let named = |e: std::io::Error| {
+            std::io::Error::new(e.kind(), format!("cannot write {}: {e}", path.display()))
+        };
+        std::fs::create_dir_all(self.dir).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot create {}: {e}", self.dir.display()),
+            )
+        })?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).map_err(named)?);
+        let mut out = TextOut::new(&mut file, false);
+        body(&mut out).map_err(named)?;
+        out.finish().map_err(named)?;
+        std::io::Write::flush(&mut file).map_err(named)
+    }
+}
+
+/// Writes `meta.json`, `nodes.csv` and `relationships.csv` (in that order, the order of
+/// the envelope's `files`) into `files` while consuming `ir`: each node and relationship
+/// row is written and its fact dropped before the next.
+pub(crate) fn write(mut ir: OntologyIR, files: &mut dyn FileSink) -> std::io::Result<()> {
+    files.file(META_FILE, &mut |out| {
+        out.push_str(&serde_json::to_string_pretty(&ir.meta).unwrap_or_default());
+        Ok(())
+    })?;
+    let ids = stable_id_map(&ir);
 
     // Nodes.
+    let mut entities = std::mem::take(&mut ir.entities);
     let mut props: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for e in &ir.entities {
+    for e in &entities {
         for (k, v) in &e.properties {
             props.entry(k.as_str()).or_default().push(v);
         }
     }
-    let cols: Vec<(&str, Kind)> = props
+    let cols: Vec<(String, Kind)> = props
         .iter()
-        .map(|(k, vs)| (*k, Kind::infer(vs.iter().copied())))
+        .map(|(k, vs)| (k.to_string(), Kind::infer(vs.iter().copied())))
         .collect();
-    let mut nodes = String::with_capacity(ir.entities.len() * 160 + 256);
-    let mut header = vec![
-        "id:ID".to_string(),
-        ":LABEL".to_string(),
-        "aliases:string[]".to_string(),
-        "confidence:float".to_string(),
-        "evidence".to_string(),
-        "locator".to_string(),
-    ];
-    header.extend(LINEAGE_HEADER.map(String::from));
-    header.extend(cols.iter().map(|(k, kind)| {
-        field(&format!(
-            "{}{}",
-            column(k, NODE_FIXED),
-            kind.header_suffix()
-        ))
-    }));
-    header.extend(PROVENANCE_HEADER.map(String::from));
-    line(&mut nodes, &header);
+    drop(props);
     // (locators, evidence quotes) written, for the log.
     let mut kept = (0usize, 0usize);
-    let mut written: HashSet<&str> = HashSet::new();
-    for e in &ir.entities {
-        let Some(id) = ids.get(&e.id) else { continue };
-        if !written.insert(id.as_str()) {
-            continue;
-        }
-        let mut row = vec![
-            field(id),
-            field(&e.entity_type.replace(';', "_")),
-            cell(
-                Some(&Value::Array(
-                    e.aliases.iter().cloned().map(Value::String).collect(),
-                )),
-                Kind::TextList,
-            ),
-            e.confidence.map(|c| c.to_string()).unwrap_or_default(),
-            field(evidence(&e.provenance).unwrap_or("")),
-            field(
-                &e.provenance
-                    .first()
-                    .map(|p| p.to_locator())
-                    .unwrap_or_default(),
-            ),
+    files.file(NODES_FILE, &mut |nodes| {
+        let mut header = vec![
+            "id:ID".to_string(),
+            ":LABEL".to_string(),
+            "aliases:string[]".to_string(),
+            "confidence:float".to_string(),
+            "evidence".to_string(),
+            "locator".to_string(),
         ];
-        row.extend(lineage_cells(e.lineage.as_deref()));
-        row.extend(
-            cols.iter()
-                .map(|(k, kind)| cell(e.properties.get(*k), *kind)),
-        );
-        row.extend(provenance_cells(&e.provenance, &mut kept));
-        line(&mut nodes, &row);
-    }
+        header.extend(LINEAGE_HEADER.map(String::from));
+        header.extend(cols.iter().map(|(k, kind)| {
+            field(&format!(
+                "{}{}",
+                column(k, NODE_FIXED),
+                kind.header_suffix()
+            ))
+        }));
+        header.extend(PROVENANCE_HEADER.map(String::from));
+        line(nodes, &header);
+        let mut written: HashSet<&str> = HashSet::new();
+        for e in std::mem::take(&mut entities) {
+            let Some(id) = ids.get(&e.id) else { continue };
+            if !written.insert(id.as_str()) {
+                continue;
+            }
+            let mut row = vec![
+                field(id),
+                field(&e.entity_type.replace(';', "_")),
+                cell(
+                    Some(&Value::Array(
+                        e.aliases.iter().cloned().map(Value::String).collect(),
+                    )),
+                    Kind::TextList,
+                ),
+                e.confidence.map(|c| c.to_string()).unwrap_or_default(),
+                field(evidence(&e.provenance).unwrap_or("")),
+                field(
+                    &e.provenance
+                        .first()
+                        .map(|p| p.to_locator())
+                        .unwrap_or_default(),
+                ),
+            ];
+            row.extend(lineage_cells(e.lineage.as_deref()));
+            row.extend(
+                cols.iter()
+                    .map(|(k, kind)| cell(e.properties.get(k), *kind)),
+            );
+            row.extend(provenance_cells(&e.provenance, &mut kept));
+            line(nodes, &row);
+            nodes.spill()?;
+        }
+        Ok(())
+    })?;
 
     // Relationships whose two ends are nodes.
+    let mut relations = std::mem::take(&mut ir.relations);
     let mut rprops: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for r in &ir.relations {
+    for r in &relations {
         for (k, v) in &r.properties {
             rprops.entry(k.as_str()).or_default().push(v);
         }
     }
-    let rcols: Vec<(&str, Kind)> = rprops
+    let rcols: Vec<(String, Kind)> = rprops
         .iter()
-        .map(|(k, vs)| (*k, Kind::infer(vs.iter().copied())))
+        .map(|(k, vs)| (k.to_string(), Kind::infer(vs.iter().copied())))
         .collect();
-    let mut rels = String::with_capacity(ir.relations.len() * 160 + 256);
-    let mut header = vec![
-        ":START_ID".to_string(),
-        ":END_ID".to_string(),
-        ":TYPE".to_string(),
-        "id".to_string(),
-        "confidence:float".to_string(),
-        "evidence".to_string(),
-        "locator".to_string(),
-    ];
-    header.extend(LINEAGE_HEADER.map(String::from));
-    header.extend(
-        rcols
-            .iter()
-            .map(|(k, kind)| field(&format!("{}{}", column(k, REL_FIXED), kind.header_suffix()))),
-    );
-    header.extend(PROVENANCE_HEADER.map(String::from));
-    line(&mut rels, &header);
+    drop(rprops);
     let mut dangling = 0usize;
-    for r in &ir.relations {
-        let (Some(s), Some(t)) = (ids.get(&r.source_id), ids.get(&r.target_id)) else {
-            dangling += 1;
-            continue;
-        };
-        let mut row = vec![
-            field(s),
-            field(t),
-            field(&r.relation_type),
-            field(&stable_relation_id(&r.relation_type, s, t)),
-            r.confidence.map(|c| c.to_string()).unwrap_or_default(),
-            field(evidence(&r.provenance).unwrap_or("")),
-            field(
-                &r.provenance
-                    .first()
-                    .map(|p| p.to_locator())
-                    .unwrap_or_default(),
-            ),
+    files.file(RELATIONSHIPS_FILE, &mut |rels| {
+        let mut header = vec![
+            ":START_ID".to_string(),
+            ":END_ID".to_string(),
+            ":TYPE".to_string(),
+            "id".to_string(),
+            "confidence:float".to_string(),
+            "evidence".to_string(),
+            "locator".to_string(),
         ];
-        row.extend(lineage_cells(r.lineage.as_deref()));
-        row.extend(
-            rcols
-                .iter()
-                .map(|(k, kind)| cell(r.properties.get(*k), *kind)),
+        header.extend(LINEAGE_HEADER.map(String::from));
+        header.extend(
+            rcols.iter().map(|(k, kind)| {
+                field(&format!("{}{}", column(k, REL_FIXED), kind.header_suffix()))
+            }),
         );
-        row.extend(provenance_cells(&r.provenance, &mut kept));
-        line(&mut rels, &row);
-    }
+        header.extend(PROVENANCE_HEADER.map(String::from));
+        line(rels, &header);
+        for r in std::mem::take(&mut relations) {
+            let (Some(s), Some(t)) = (ids.get(&r.source_id), ids.get(&r.target_id)) else {
+                dangling += 1;
+                continue;
+            };
+            let mut row = vec![
+                field(s),
+                field(t),
+                field(&r.relation_type),
+                field(&stable_relation_id(&r.relation_type, s, t)),
+                r.confidence.map(|c| c.to_string()).unwrap_or_default(),
+                field(evidence(&r.provenance).unwrap_or("")),
+                field(
+                    &r.provenance
+                        .first()
+                        .map(|p| p.to_locator())
+                        .unwrap_or_default(),
+                ),
+            ];
+            row.extend(lineage_cells(r.lineage.as_deref()));
+            row.extend(
+                rcols
+                    .iter()
+                    .map(|(k, kind)| cell(r.properties.get(k), *kind)),
+            );
+            row.extend(provenance_cells(&r.provenance, &mut kept));
+            line(rels, &row);
+            rels.spill()?;
+        }
+        Ok(())
+    })?;
     if dangling > 0 {
         debug!(dangling, "neo4j_csv: relations with a missing end skipped");
     }
@@ -343,12 +465,7 @@ pub fn serialize(ir: &OntologyIR) -> Neo4jFiles {
         evidence = kept.1,
         "provenance written"
     );
-    let meta = serde_json::to_string_pretty(&ir.meta).unwrap_or_default();
-    Neo4jFiles {
-        nodes,
-        relationships: rels,
-        meta,
-    }
+    Ok(())
 }
 
 #[cfg(test)]
