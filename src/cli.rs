@@ -501,6 +501,7 @@ pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<Str
     schema.expand_inheritance();
     schema.validate()?;
     warnings.extend(schema.relation_rule_warnings());
+    warnings.extend(schema.unit_warnings());
     info!(
         path = %path.display(),
         format = format.as_str(),

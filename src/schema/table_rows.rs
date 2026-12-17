@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use crate::pipeline::grounded_v2::structured::Cell;
 use crate::pipeline::schema_driven::{decimal_comma_column, read_number};
+use crate::schema::units::{self, Dim, Unit};
 
 /// Values a sheet writes for "no value" next to numbers; never read as one.
 const EMPTY_MARKS: &[&str] = &[
@@ -140,7 +141,8 @@ fn footnote_start(v: &str, strong: bool) -> bool {
 }
 
 /// The unit written in a title or footnote: `(단위: 천원)` -> `천원`, `Unit: USD thousands`
-/// -> `USD thousands`. The value is taken as written; numbers are never scaled by it.
+/// -> `USD thousands`. Numbers are never scaled by a word such as `천`; a unit of
+/// [`crate::schema::units`] (`(단위: g)`) converts the table's quantities.
 pub fn stated_unit(text: &str) -> Option<String> {
     let at = text.char_indices().find_map(|(i, _)| {
         ["단위", "units", "unit", "单位", "單位"]
@@ -163,7 +165,8 @@ pub fn stated_unit(text: &str) -> Option<String> {
 }
 
 /// The unit a header names in brackets: `Price (USD)` -> `USD`, `매출액(원)` -> `KRW`,
-/// `Discount [%]` -> `%`. Only units of [`UNITS`]; `Weight (kg)` names none here.
+/// `Discount [%]` -> `%`. Only units of [`UNITS`]; a physical unit such as `Weight (kg)`
+/// is read by [`measure_format`].
 pub fn header_unit(header: &str) -> Option<&'static str> {
     let t = header.trim();
     let open = t.rfind(['(', '[', '（'])?;
@@ -269,17 +272,123 @@ pub struct NumberFormat {
     pub integer: bool,
     pub unit: Option<&'static str>,
     pub decimal_comma: bool,
+    /// A column of physical quantities ([`measure_format`]): every value is converted to
+    /// `to`, a bare number read in `bare` (the header's or title's unit).
+    pub measure: Option<MeasureFormat>,
+}
+
+/// How a column of quantities is converted to one unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureFormat {
+    pub bare: &'static Unit,
+    pub to: &'static Unit,
 }
 
 impl NumberFormat {
     /// The JSON number of a cell of this column, or `None` when it does not read so.
     pub fn value(&self, v: &str) -> Option<serde_json::Value> {
-        let w = read_written(v, self.decimal_comma)?;
-        if self.integer && w.value.fract() == 0.0 && w.value.abs() < 9.0e15 {
-            return Some(serde_json::Value::from(w.value as i64));
+        let n = match self.measure {
+            Some(m) => {
+                let w = units::read_measure(v, self.decimal_comma)?;
+                let from = match w.unit {
+                    Some(u) => units::lookup(u)?,
+                    None => m.bare,
+                };
+                from.convert(w.value, m.to)?
+            }
+            None => read_written(v, self.decimal_comma)?.value,
+        };
+        if self.integer && n.fract() == 0.0 && n.abs() < 9.0e15 {
+            return Some(serde_json::Value::from(n as i64));
         }
-        serde_json::Number::from_f64(w.value).map(serde_json::Value::Number)
+        serde_json::Number::from_f64(n).map(serde_json::Value::Number)
     }
+}
+
+/// A unit a column can be converted in: a physical one, not a currency or `%` (those stay
+/// as [`number_format`] reads them).
+fn physical(u: &'static Unit) -> Option<&'static Unit> {
+    (!matches!(u.dim, Dim::Currency | Dim::Ratio)).then_some(u)
+}
+
+/// True when every value of a column is a number with a known unit beside it (`1.5 t`,
+/// `3 m`, `$5`) or a bare number, and at least one writes a unit: a column of quantities,
+/// which never names its rows, even when its units differ in dimension.
+pub fn quantities<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    let mut unit = false;
+    for v in values.filter(|v| !is_empty_mark(v)) {
+        match units::read_measure(v, false) {
+            Some(w) => match w.unit {
+                Some(u) if units::lookup(u).is_some() => unit = true,
+                Some(_) => return false,
+                None => {}
+            },
+            None => return false,
+        }
+    }
+    unit
+}
+
+/// The format of a column of physical quantities: values that write a unit beside the
+/// digits (`1.5 t`, `300 kg`, `72kg`) or bare numbers under a header or title that names
+/// one (`Weight (g)`, `(단위: g)`). Every value is converted to the header's or title's
+/// unit, else to the unit the column writes most. `None` when a value is no number, names
+/// a unit not known, or the units span more than one dimension (`2 m` beside `3 kg`):
+/// such a column is not made a number. `stated` is the title's unit, used only when the
+/// caller allows it for the column.
+pub fn measure_format<'a>(
+    header: &str,
+    values: impl Iterator<Item = &'a str> + Clone,
+    stated: Option<&str>,
+) -> Option<(NumberFormat, &'static str)> {
+    let header_u = units::header_unit(header).and_then(physical);
+    let stated_u = stated.and_then(units::lookup).and_then(physical);
+    let real = values.filter(|v| !is_empty_mark(v));
+    let decimal_comma = decimal_comma_column(real.clone());
+    // Per unit written in a cell, in order of first use: how often.
+    let mut seen: Vec<(&'static Unit, usize)> = Vec::new();
+    let mut bare = 0usize;
+    for v in real.clone() {
+        let w = units::read_measure(v, decimal_comma)?;
+        match w.unit {
+            Some(text) => {
+                let u = physical(units::lookup(text)?)?;
+                match seen.iter_mut().find(|(s, _)| std::ptr::eq(*s, u)) {
+                    Some((_, n)) => *n += 1,
+                    None => seen.push((u, 1)),
+                }
+            }
+            None => bare += 1,
+        }
+    }
+    let most = seen
+        .iter()
+        .fold(None::<(&'static Unit, usize)>, |best, &(u, n)| match best {
+            Some((_, b)) if b >= n => best,
+            _ => Some((u, n)),
+        })
+        .map(|(u, _)| u);
+    let to = header_u.or(stated_u).or(most)?;
+    if seen.iter().any(|(u, _)| u.dim != to.dim) || (bare + seen.len() == 0) {
+        return None;
+    }
+    // Bare numbers beside written units and no header unit: read in the column's unit.
+    let bare_unit = header_u.or(stated_u).unwrap_or(to);
+    let fmt = NumberFormat {
+        integer: true,
+        unit: None,
+        decimal_comma,
+        measure: Some(MeasureFormat {
+            bare: bare_unit,
+            to,
+        }),
+    };
+    let mut integer = true;
+    for v in real {
+        let n = fmt.value(v)?;
+        integer &= n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0);
+    }
+    Some((NumberFormat { integer, ..fmt }, to.symbol))
 }
 
 /// True for a value a sheet writes where no number is.
@@ -311,6 +420,7 @@ pub fn number_format<'a>(values: impl Iterator<Item = &'a str> + Clone) -> Optio
         integer,
         unit: unit.flatten(),
         decimal_comma,
+        measure: None,
     })
 }
 
