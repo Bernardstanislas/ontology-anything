@@ -575,8 +575,7 @@ impl Parser {
             if in_graph && *t == Tok::Punct('}') {
                 return Ok(());
             }
-            let (start_line, start_tok, start_triples) =
-                (self.line(), self.at, self.triples.len());
+            let (start_line, start_tok, start_triples) = (self.line(), self.at, self.triples.len());
             if let Err(e) = self.statement(in_graph) {
                 if !self.recover {
                     return Err(e);
@@ -622,7 +621,9 @@ impl Parser {
             return Ok(());
         };
         match t {
-            Tok::Word(w) if w.eq_ignore_ascii_case("@prefix") || w.eq_ignore_ascii_case("prefix") => {
+            Tok::Word(w)
+                if w.eq_ignore_ascii_case("@prefix") || w.eq_ignore_ascii_case("prefix") =>
+            {
                 self.next();
                 let p = match self.next() {
                     Some(Tok::Pname(p)) => p.trim_end_matches(':').to_string(),
@@ -1232,6 +1233,7 @@ pub(crate) fn schema_from_triples(
                     description: None,
                     enum_values: None,
                     unit: None,
+                    aliases: Vec::new(),
                 },
             );
             let name = class_name(c);
@@ -1317,48 +1319,90 @@ pub(crate) fn schema_from_triples(
         let local = local_name(s);
         if datatype {
             let mut ty = range.as_deref().and_then(xsd_type);
-            let Some(d) = domain else {
+            // `rdfs:domain [ a owl:Class ; owl:unionOf ( :A :B ) ]`: each member class.
+            let mut domains: Vec<String> = domain.into_iter().collect();
+            if domains.is_empty() {
+                let union_of = format!("{OWL}unionOf");
+                for b in objects(s, &format!("{RDFS}domain")) {
+                    if !matches!(b, Term::Blank(_)) {
+                        continue;
+                    }
+                    if let Some(t) = idx.first(&b, &union_of) {
+                        read.insert(t.clone());
+                        domains.extend(list_items_in(&idx, &t.2).iter().filter_map(iri_of));
+                    }
+                }
+            }
+            if domains.is_empty() {
                 debug!(property = %s, "datatype property without rdfs:domain skipped");
                 skipped += 1;
                 continue;
-            };
-            if let Some(et) = class_at.get(&d).map(|&i| &mut entity_types[i]) {
-                // `rdfs:range [ a rdfs:Datatype ; owl:oneOf ("a" "b") ]`: the allowed values.
-                let one_of = format!("{OWL}oneOf");
-                let one_of_items = objects(s, &format!("{RDFS}range"))
-                    .into_iter()
-                    .filter(|r| matches!(r, Term::Blank(_)))
-                    .find_map(|r| {
-                        let t = idx.first(&r, &one_of)?;
-                        read.insert(t.clone());
-                        Some(list_items_in(&idx, &t.2))
-                    });
-                if ty.is_none() {
-                    if let Some(ref items) = one_of_items {
-                        ty = infer_one_of_xsd_type(items);
-                    }
-                }
-                let enum_values = one_of_items.map(|items| {
-                    items
+            }
+            for d in domains {
+                let Some(et) = class_at.get(&d).map(|&i| &mut entity_types[i]) else {
+                    continue;
+                };
+                {
+                    // `rdfs:range [ a rdfs:Datatype ; owl:oneOf ("a" "b") ]`: the allowed values.
+                    let one_of = format!("{OWL}oneOf");
+                    let one_of_items = objects(s, &format!("{RDFS}range"))
                         .into_iter()
-                        .map(|i| match i {
-                            Term::Literal { value, .. } | Term::Iri(value) => value,
-                            Term::Blank(b) => b,
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let property = to_snake(&local);
-                et.implied_name &= property != "name";
-                et.properties.insert(
-                    property,
-                    PropertyDef {
-                        prop_type: ty.unwrap_or("string").to_string(),
-                        required: false,
-                        description: text_of(s),
-                        enum_values,
-                        unit: unit_of(&idx, s),
-                    },
-                );
+                        .filter(|r| matches!(r, Term::Blank(_)))
+                        .find_map(|r| {
+                            let t = idx.first(&r, &one_of)?;
+                            read.insert(t.clone());
+                            Some(list_items_in(&idx, &t.2))
+                        });
+                    if ty.is_none() {
+                        if let Some(ref items) = one_of_items {
+                            ty = infer_one_of_xsd_type(items);
+                        }
+                    }
+                    let enum_values = one_of_items.map(|items| {
+                        items
+                            .into_iter()
+                            .map(|i| match i {
+                                Term::Literal { value, .. } | Term::Iri(value) => value,
+                                Term::Blank(b) => b,
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let property = to_snake(&local);
+                    et.implied_name &= property != "name";
+                    // Every `rdfs:label` and `skos:altLabel` text other than the property's own
+                    // name is a name a table header may use for it (`Full Name`, `氏名`).
+                    let mut aliases: Vec<String> = Vec::new();
+                    for pred in [format!("{RDFS}label"), format!("{SKOS}altLabel")] {
+                        for o in objects(s, &pred) {
+                            if let Term::Literal { value, .. } = o {
+                                let v = value.trim();
+                                let own = |n: &str| {
+                                    n.chars()
+                                        .filter(|c| c.is_alphanumeric())
+                                        .flat_map(char::to_lowercase)
+                                        .collect::<String>()
+                                };
+                                if !v.is_empty()
+                                    && own(v) != own(&property)
+                                    && !aliases.iter().any(|a| a == v)
+                                {
+                                    aliases.push(v.to_string());
+                                }
+                            }
+                        }
+                    }
+                    et.properties.insert(
+                        property,
+                        PropertyDef {
+                            prop_type: ty.unwrap_or("string").to_string(),
+                            required: false,
+                            description: text_of(s),
+                            enum_values,
+                            unit: unit_of(&idx, s),
+                            aliases,
+                        },
+                    );
+                }
             }
             continue;
         }
@@ -2038,6 +2082,7 @@ fn read_owl_rules(
                 description: None,
                 enum_values: None,
                 unit: None,
+                aliases: Vec::new(),
             });
         match prop.enum_values.as_mut() {
             Some(existing) => {

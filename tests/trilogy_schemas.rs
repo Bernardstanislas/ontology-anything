@@ -416,7 +416,12 @@ fn meta_ontology_chain_disjoint_and_asymmetric_rules_load_and_round_trip() {
         "{stderr}"
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(warnings(&doc).is_empty(), "{}", warnings(&doc));
+    // No schema warning; the lone `name` column fits Agent, Person and Robot alike, so
+    // it is left out and said so.
+    assert_eq!(
+        warnings(&doc),
+        "column \"name\" matches nothing in the schema (it fits Agent.name, Person.name and Robot.name equally, so it was left out)",
+    );
     let rels = doc["schema"]["relation_types"].as_array().unwrap();
     let pg_parent = rels.iter().find(|r| r["name"] == "hasParent").unwrap();
     assert_eq!(
@@ -441,7 +446,11 @@ fn meta_ontology_chain_disjoint_and_asymmetric_rules_load_and_round_trip() {
         &csv,
         &args(&again).iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    assert!(warnings(&back).is_empty(), "{}", warnings(&back));
+    assert_eq!(
+        warnings(&back),
+        warnings(&doc),
+        "only the same column warning"
+    );
     assert_eq!(
         back["schema"]["relation_types"],
         doc["schema"]["relation_types"]

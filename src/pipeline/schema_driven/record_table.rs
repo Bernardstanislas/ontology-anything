@@ -27,6 +27,9 @@ use super::{
 };
 use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{Entity, Modality, Provenance, Relation};
+use crate::pipeline::grounded_v2::structured::header_match::{
+    self, exact_prop, strip_name_id_suffix, strip_unit, HeaderRole,
+};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
 use crate::schema::table_rows::{is_total_label, LeftOut, LeftOutRows, RowScan};
@@ -62,135 +65,10 @@ enum Col {
     Extra(String),
 }
 
-/// Header without a bracketed unit: `Price (USD)` -> `Price`, `Weight [kg]` -> `Weight`.
-fn strip_unit(h: &str) -> &str {
-    let t = h.trim();
-    match t.find(['(', '[']) {
-        Some(i) if i > 0 && t.ends_with([')', ']']) => t[..i].trim(),
-        _ => t,
-    }
-}
-
 fn type_names(et: &EntityTypeDef) -> Vec<String> {
     std::iter::once(fold(&et.name))
         .chain(et.synonyms.iter().map(|s| fold(s)))
         .collect()
-}
-
-/// The declared property (or key) of `et` that header `h` names.
-fn prop_of(et: &EntityTypeDef, h: &str) -> Option<String> {
-    let f = fold(strip_unit(h));
-    let full = fold(h);
-    if f.is_empty() && full.is_empty() {
-        return None;
-    }
-    let tf = fold(&et.name);
-    et.properties
-        .keys()
-        .chain(et.keys.iter())
-        .find(|p| {
-            let pf = fold(p);
-            pf == f || pf == full || format!("{tf}{pf}") == f || format!("{tf}{pf}") == full
-        })
-        .cloned()
-}
-
-/// True when a relation name (folded, e.g. `ownedby`, `withsupplier`, `signedby`)
-/// matches a column header base (e.g. `owner`, `supplier`, `signer`).
-fn rel_matches_header(rel_folded: &str, base: &str) -> bool {
-    if rel_folded.contains(base) {
-        return true;
-    }
-    if let Some(stem) = base
-        .strip_suffix("er")
-        .or_else(|| base.strip_suffix("or"))
-        .filter(|s| s.chars().count() >= 3)
-    {
-        return rel_folded.starts_with(stem) || rel_folded.contains(&format!("{stem}ed"));
-    }
-    false
-}
-
-/// Strips a trailing `name` or `id` suffix from a folded column header (`suppliername` -> `supplier`).
-fn strip_name_id_suffix(f: &str) -> &str {
-    f.strip_suffix("name")
-        .or_else(|| f.strip_suffix("id"))
-        .filter(|s| s.chars().count() >= 3)
-        .unwrap_or(f)
-}
-
-/// The entity type a header names (`company`, `company_name`, `supplier`), other than
-/// `row_ty`, and how it links to the row type.
-fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<Col> {
-    let f = fold(strip_unit(h));
-    let named = schema.entity_types.iter().find(|et| {
-        et.name != row_ty
-            && type_names(et).iter().any(|n| {
-                *n == f
-                    || format!("{n}name") == f
-                    || format!("{n}id") == f
-                    || format!("{n}title") == f
-            })
-    });
-    let link = |ty: &str| -> Option<(String, bool)> {
-        let base = strip_name_id_suffix(&f);
-        let cands: Vec<(String, bool)> = schema
-            .relation_types
-            .iter()
-            .filter_map(|r| {
-                if (r.source == row_ty || r.source == "*") && r.target == ty {
-                    Some((r.name.clone(), true))
-                } else if r.source == ty && (r.target == row_ty || r.target == "*") {
-                    Some((r.name.clone(), false))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        match cands.len() {
-            0 => None,
-            1 => cands.into_iter().next(),
-            _ => cands.into_iter().find(|(r, _)| {
-                let rf = fold(r);
-                rel_matches_header(&rf, &f) || rel_matches_header(&rf, base)
-            }),
-        }
-    };
-    if let Some(et) = named {
-        return Some(Col::Entity {
-            ty: et.name.clone(),
-            rel: link(&et.name),
-        });
-    }
-    // A relation from or to the row type named after the column:
-    // `supplier` / `supplier_name` -> WITH_SUPPLIER, `owner` -> OWNED_BY, `signer` -> SIGNED_BY.
-    let base = strip_name_id_suffix(&f);
-    if base.chars().count() >= 4 {
-        let hits: Vec<(String, String, bool)> = schema
-            .relation_types
-            .iter()
-            .filter_map(|r| {
-                if !rel_matches_header(&fold(&r.name), base) {
-                    return None;
-                }
-                if r.source == row_ty && r.target != "*" {
-                    Some((r.target.clone(), r.name.clone(), true))
-                } else if r.target == row_ty && r.source != "*" {
-                    Some((r.source.clone(), r.name.clone(), false))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if hits.len() == 1 {
-            let (ty, rel, row_is_source) = hits.into_iter().next().unwrap();
-            return Some(Col::Entity {
-                ty,
-                rel: Some((rel, row_is_source)),
-            });
-        }
-    }
-    None
 }
 
 /// Resolves an unmapped column in a wide row to a declared property of one of the row's
@@ -259,7 +137,7 @@ fn ref_entity_prop(
         let Some(et) = schema.entity_types.iter().find(|e| e.name == *ty) else {
             continue;
         };
-        if let Some(prop) = prop_of(et, h) {
+        if let Some(prop) = exact_prop(et, h) {
             if prop != "name" {
                 unprefixed.push((i, prop));
             }
@@ -272,29 +150,30 @@ fn ref_entity_prop(
     None
 }
 
-/// The row type of a table and each column's role, when at least two headers are its
-/// properties or keys.
-fn map_columns(schema: &OntologySchema, headers: &[String]) -> Option<(String, Vec<Col>)> {
-    let mut best: Option<(&EntityTypeDef, usize)> = None;
-    for et in &schema.entity_types {
-        let n = headers.iter().filter(|h| prop_of(et, h).is_some()).count();
-        if n >= 2 && best.is_none_or(|(_, b)| n > b) {
-            best = Some((et, n));
-        }
-    }
-    let (et, _) = best?;
-    let names = type_names(et);
+/// A table's row type, each column's role, and its unmatched-column warnings.
+type ColumnPlan = (String, Vec<Col>, Vec<String>);
+
+/// A table's row type, each column's role, and a warning per column that matches nothing
+/// in the schema. The rules are [`header_match`]'s, shared with the grounded table route;
+/// `None` when no entity type has at least two of the headers as properties or keys.
+fn map_columns(
+    schema: &OntologySchema,
+    headers: &[String],
+    rows: &[Vec<Option<Cell>>],
+) -> Option<ColumnPlan> {
+    let plan = header_match::plan(schema, headers, rows);
+    let row_ty = plan.row_type.clone()?;
     let mut cols: Vec<Col> = headers
         .iter()
-        .map(|h| {
-            let f = fold(strip_unit(h));
-            if names.contains(&f) {
-                return Col::Name;
-            }
-            if let Some(p) = prop_of(et, h) {
-                return if p == "name" { Col::Name } else { Col::Prop(p) };
-            }
-            entity_col(schema, &et.name, h).unwrap_or_else(|| Col::Extra(snake(h)))
+        .zip(&plan.columns)
+        .map(|(h, role)| match role {
+            Some(HeaderRole::Name(t)) if *t == row_ty => Col::Name,
+            Some(HeaderRole::Prop(t, p)) if *t == row_ty => Col::Prop(p.clone()),
+            Some(HeaderRole::Entity { ty, rel }) => Col::Entity {
+                ty: ty.clone(),
+                rel: rel.clone(),
+            },
+            _ => Col::Extra(snake(h)),
         })
         .collect();
     // Second pass: attach wide-row secondary columns to their referenced entity columns.
@@ -305,7 +184,14 @@ fn map_columns(schema: &OntologySchema, headers: &[String]) -> Option<(String, V
             }
         }
     }
-    Some((et.name.clone(), cols))
+    let unmatched: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Col::Extra(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let warnings = plan.warnings(headers, &unmatched);
+    Some((row_ty, cols, warnings))
 }
 
 fn snake(h: &str) -> String {
@@ -892,7 +778,7 @@ fn parse_pipe_tables(text: &str, schema: &OntologySchema) -> Option<ParsedTables
                         prev.rows.extend(block_rows.drain(1..));
                         prev_spans.push((block_start, block_end));
                         true
-                    } else if map_columns(schema, &first_texts).is_none()
+                    } else if map_columns(schema, &first_texts, &[]).is_none()
                         && looks_like_data_row(&first_texts)
                     {
                         prev.rows.append(&mut block_rows);
@@ -974,9 +860,9 @@ pub(super) fn extract(
     mode: SchemaMode,
 ) -> Option<TableFacts> {
     let (tables, mut prose) = parse_tables(text, mime, schema)?;
-    let plans: Vec<Option<(String, Vec<Col>)>> = tables
+    let plans: Vec<Option<ColumnPlan>> = tables
         .iter()
-        .map(|(t, _)| map_columns(schema, &t.headers))
+        .map(|(t, _)| map_columns(schema, &t.headers, &t.rows))
         .collect();
     let pivots: Vec<bool> = tables
         .iter()
@@ -1000,9 +886,17 @@ pub(super) fn extract(
     for (((t, spans), plan), pivot) in tables.iter().zip(&plans).zip(&pivots) {
         let span = spans.first().copied().unwrap_or_else(|| table_span(t));
         match plan {
-            Some((ty, cols)) => {
+            Some((ty, cols, unmatched)) => {
                 b.record_table(t, ty, cols, &chars);
                 b.out.tables_mapped += 1;
+                // Strict mode leaves these columns out; other modes keep them as
+                // undeclared properties.
+                if mode == SchemaMode::Strict {
+                    for w in unmatched {
+                        warn!(row_type = %ty, "{w}");
+                        b.out.warnings.push(w.clone());
+                    }
+                }
             }
             None if *pivot => {
                 if b.pivot_table(schema, t, &chars) {
@@ -1044,7 +938,7 @@ pub fn applies(text: &str, mime: &str, schema: &OntologySchema) -> bool {
     };
     tables
         .iter()
-        .any(|(t, _)| map_columns(schema, &t.headers).is_some() || is_pivot(t))
+        .any(|(t, _)| map_columns(schema, &t.headers, &t.rows).is_some() || is_pivot(t))
 }
 
 #[cfg(test)]

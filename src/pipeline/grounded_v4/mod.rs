@@ -551,7 +551,7 @@ impl GroundedV4Strategy {
     ) -> Vec<structured::HeaderMapping> {
         let mut mappings: Vec<structured::HeaderMapping> = tables
             .iter()
-            .map(|t| structured::deterministic_mapping(&t.headers, schema))
+            .map(|t| structured::deterministic_mapping_table(t, schema))
             .collect();
         let ask = structured::mapping_question(tables, &mappings, schema);
         if ask.is_empty() {

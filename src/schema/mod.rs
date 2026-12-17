@@ -812,6 +812,11 @@ pub struct PropertyDef {
     /// Unit of measure of the value (`kg`, a QUDT unit IRI), kept as the schema wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Other names the property goes by in source data, such as table headers or JSON
+    /// keys (`Full Name`, `성명`). Written `aliases` (or `labels`) in YAML and JSON, read
+    /// from `rdfs:label` and `skos:altLabel` in OWL, and written back as `skos:altLabel`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1903,7 +1908,14 @@ const RELATION_KEYS: &[&str] = &[
     "key_columns",
     "key_name",
 ];
-const PROPERTY_KEYS: &[&str] = &["type", "required", "description", "enum_values", "unit"];
+const PROPERTY_KEYS: &[&str] = &[
+    "type",
+    "required",
+    "description",
+    "enum_values",
+    "unit",
+    "aliases",
+];
 const CONSTRAINT_KEYS: &[&str] = &["kind", "target", "params"];
 
 /// The known key `key` most likely misspells: one it abbreviates (`uniq` -> `unique`,

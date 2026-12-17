@@ -25,6 +25,7 @@ fn prop(t: &str) -> PropertyDef {
         description: None,
         enum_values: None,
         unit: None,
+        aliases: Vec::new(),
     }
 }
 

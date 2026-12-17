@@ -336,6 +336,7 @@ mod tests {
                 description: None,
                 enum_values: None,
                 unit: None,
+                aliases: Vec::new(),
             },
         );
         let schema = OntologySchema {

@@ -309,6 +309,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     let mut project_props = BTreeMap::new();
@@ -320,6 +321,7 @@ fn synthetic_graph(raw_entities: usize) -> (OntologySchema, Vec<Entity>, Vec<Rel
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
 

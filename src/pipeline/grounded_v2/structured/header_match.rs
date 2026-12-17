@@ -1,0 +1,1096 @@
+//! One set of rules that matches table headers to a schema without a model, shared by the
+//! record-table reader ([`crate::pipeline::schema_driven`]) and the header mapping of the
+//! grounded table route ([`super::deterministic_mapping`]), so the two never disagree.
+//!
+//! Rules, strongest first; a weaker rule only fills a column the stronger ones left open:
+//!
+//! 1. **Exact**: the header, folded (case, spacing and punctuation dropped, a bracketed unit
+//!    dropped), is a property or key name, `<type><property>`, or one of the property's
+//!    `aliases`.
+//! 2. **Types and relations**: the header names an entity type or synonym (`Company`,
+//!    `company_name`), or the object of a relation from the row type (`Employer` ->
+//!    `EMPLOYED_BY` -> `Company`).
+//! 3. **Tokens**: the header split into words (spaces, `_`, `-`, camelCase; brackets
+//!    dropped), less generic modifiers (`full`, `job`, `employee`, `primary`, ...) and the
+//!    row type's own names, is the property's name or stem (`Full Name` -> `name`,
+//!    `Job Title` -> `title`, `E-mail` -> `email`, `Start Date` -> `started`), here or
+//!    through a small built-in multilingual dictionary (`이름`, `氏名`, `nombre` -> `name`).
+//! 4. **Value shape** only breaks ties: a `Date` header goes to the one date property when
+//!    its cells read as dates, a `Contact` header to the one email property when its cells
+//!    hold `@`. Two candidates left means no match: nothing is guessed.
+//!
+//! No model call, no outside word list: the dictionary below is this crate's own.
+
+use std::collections::HashSet;
+
+use super::Cell;
+use crate::ir::temporal;
+use crate::schema::{EntityTypeDef, OntologySchema, PropertyDef};
+
+/// What a header names in the schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderRole {
+    /// The name of an entity of this type.
+    Name(String),
+    /// A declared property (or key) of this type, not `name`.
+    Prop(String, String),
+    /// An entity of a type other than the row type, linked to the row entity by `rel`
+    /// (the row entity is the source when the flag is true).
+    Entity {
+        ty: String,
+        rel: Option<(String, bool)>,
+    },
+}
+
+/// How a table's headers map to the schema.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TablePlan {
+    /// The entity type one row describes: the type whose properties at least two headers
+    /// name.
+    pub row_type: Option<String>,
+    /// Each column's role, `None` where no rule matched.
+    pub columns: Vec<Option<HeaderRole>>,
+    /// Columns left open because more than one property fits them equally, with those
+    /// properties (`Date` with two date properties).
+    pub ambiguous: Vec<(usize, Vec<String>)>,
+}
+
+impl TablePlan {
+    /// Warnings for the columns `unmatched` names (indices into `headers`): the column
+    /// name only, never a cell.
+    pub fn warnings(&self, headers: &[String], unmatched: &[usize]) -> Vec<String> {
+        unmatched
+            .iter()
+            .filter_map(|&i| {
+                let h = headers.get(i)?.trim();
+                if h.is_empty() {
+                    return None;
+                }
+                Some(match self.ambiguous.iter().find(|(c, _)| *c == i) {
+                    Some((_, props)) if props.len() > 1 => format!(
+                        "column \"{h}\" matches nothing in the schema (it fits {} equally, so it was left out)",
+                        and_list(props)
+                    ),
+                    Some((_, props)) => format!(
+                        "column \"{h}\" matches nothing in the schema (another column fits {} too, so both were left out)",
+                        and_list(props)
+                    ),
+                    None => format!("column \"{h}\" matches nothing in the schema"),
+                })
+            })
+            .collect()
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// Case, spacing and punctuation folded away: `Start-Date` -> `startdate`.
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Header without a bracketed unit: `Price (USD)` -> `Price`, `Weight [kg]` -> `Weight`.
+pub fn strip_unit(h: &str) -> &str {
+    let t = h.trim();
+    match t.find(['(', '[']) {
+        Some(i) if i > 0 && t.ends_with([')', ']']) => t[..i].trim(),
+        _ => t,
+    }
+}
+
+/// A header's words, lower case: split at spaces, `_`, `-`, `.`, `/` and camelCase
+/// humps, with bracketed parts dropped (`startDate (UTC)` -> `start`, `date`).
+pub fn tokens(h: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut prev: Option<char> = None;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            out.push(cur.to_lowercase());
+            cur.clear();
+        }
+    };
+    for c in h.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                flush(&mut cur, &mut out);
+                depth += 1;
+            }
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            c if c.is_alphanumeric() => {
+                let hump = c.is_uppercase()
+                    && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit());
+                if hump {
+                    flush(&mut cur, &mut out);
+                }
+                cur.push(c);
+            }
+            _ => flush(&mut cur, &mut out),
+        }
+        prev = Some(c);
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// Words that qualify a header without naming what it holds (`Full Name`, `Job Title`,
+/// `Employee Name`, `Primary Email`).
+const GENERIC: &[&str] = &[
+    "full",
+    "job",
+    "employee",
+    "employees",
+    "staff",
+    "member",
+    "user",
+    "person",
+    "people",
+    "customer",
+    "client",
+    "contact",
+    "primary",
+    "main",
+    "first",
+    "preferred",
+    "official",
+    "current",
+    "display",
+    "legal",
+    "work",
+    "business",
+    "personal",
+    "mobile",
+    "cell",
+    "e",
+    "직원",
+    "사원",
+    "담당자",
+    "고객",
+];
+
+/// Words that make `name` only part of a name: `First Name` is not the full name.
+const NAME_PARTS: &[&str] = &[
+    "first", "given", "last", "middle", "family", "sur", "nick", "maiden",
+];
+
+/// Words that only say a column holds a date (`Start Date` -> `start`).
+const DATE_WORDS: &[&str] = &["date", "day", "on", "at", "dt"];
+
+/// Built-in multilingual header dictionary: each group is one concept, every spelling
+/// folded. The first entry is the concept's key.
+const CONCEPTS: &[&[&str]] = &[
+    &[
+        "name", "fullname", "이름", "성명", "성함", "氏名", "名前", "姓名", "名称", "nombre",
+        "nom", "nome",
+    ],
+    &[
+        "email",
+        "mail",
+        "emailaddress",
+        "mailaddress",
+        "이메일",
+        "메일",
+        "전자메일",
+        "이메일주소",
+        "メール",
+        "メールアドレス",
+        "邮箱",
+        "电子邮件",
+        "correo",
+        "correoelectronico",
+        "courriel",
+    ],
+    &[
+        "title", "jobtitle", "position", "직함", "직위", "직책", "役職", "职位", "职务", "cargo",
+        "puesto", "titre", "poste",
+    ],
+    &[
+        "phone",
+        "telephone",
+        "tel",
+        "phonenumber",
+        "전화",
+        "전화번호",
+        "휴대폰",
+        "電話",
+        "電話番号",
+        "电话",
+        "teléfono",
+        "telefono",
+        "téléphone",
+    ],
+    &[
+        "address",
+        "addr",
+        "주소",
+        "住所",
+        "地址",
+        "dirección",
+        "direccion",
+        "adresse",
+    ],
+    &[
+        "organization",
+        "organisation",
+        "org",
+        "company",
+        "firm",
+        "institution",
+        "agency",
+        "회사",
+        "회사명",
+        "기관",
+        "기관명",
+        "소속",
+        "会社",
+        "公司",
+        "empresa",
+        "entreprise",
+    ],
+    &["city", "도시", "市", "ciudad", "ville"],
+    &["country", "국가", "나라", "国", "país", "pais", "pays"],
+    &["date", "날짜", "일자", "日付", "日期", "fecha"],
+    &["contact", "연락처", "連絡先", "联系方式", "contacto"],
+];
+
+/// The concept key of a folded word, or the word itself.
+fn canon(w: &str) -> &str {
+    CONCEPTS
+        .iter()
+        .find(|g| g.contains(&w))
+        .map(|g| g[0])
+        .unwrap_or(w)
+}
+
+/// `started` -> `start`, `titles` -> `title`: a folded word without one `-ed`, `-ing` or
+/// `-s` ending, when at least three letters stay.
+fn stem(w: &str) -> &str {
+    for suf in ["ing", "ed", "s"] {
+        if let Some(s) = w.strip_suffix(suf) {
+            if s.chars().count() >= 3 {
+                return s;
+            }
+        }
+    }
+    w
+}
+
+fn is_temporal(p: &PropertyDef) -> bool {
+    matches!(p.prop_type.to_lowercase().as_str(), "date" | "datetime")
+}
+
+fn type_names(et: &EntityTypeDef) -> Vec<String> {
+    std::iter::once(fold(&et.name))
+        .chain(et.synonyms.iter().map(|s| fold(s)))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The declared property (or key) of `et` that header `h` names exactly: its name,
+/// `<type><name>`, or one of its `aliases`, after folding (rule 1).
+pub fn exact_prop(et: &EntityTypeDef, h: &str) -> Option<String> {
+    let f = fold(strip_unit(h));
+    let full = fold(h);
+    if f.is_empty() && full.is_empty() {
+        return None;
+    }
+    let tf = fold(&et.name);
+    let hit = |n: &str| !n.is_empty() && (n == f || n == full);
+    et.properties
+        .keys()
+        .chain(et.keys.iter())
+        .find(|p| {
+            let pf = fold(p);
+            hit(&pf) || hit(&format!("{tf}{pf}"))
+        })
+        .or_else(|| {
+            et.properties
+                .iter()
+                .find(|(_, d)| d.aliases.iter().any(|a| hit(&fold(a))))
+                .map(|(p, _)| p)
+        })
+        .cloned()
+}
+
+/// True when a relation name (folded, e.g. `ownedby`, `withsupplier`, `signedby`)
+/// matches a column header base (e.g. `owner`, `supplier`, `signer`).
+fn rel_matches_header(rel_folded: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    if rel_folded.contains(base) {
+        return true;
+    }
+    if let Some(stem) = base
+        .strip_suffix("er")
+        .or_else(|| base.strip_suffix("or"))
+        .filter(|s| s.chars().count() >= 3)
+    {
+        return rel_folded.starts_with(stem) || rel_folded.contains(&format!("{stem}ed"));
+    }
+    false
+}
+
+/// A folded column header without a trailing `name` or `id` (`suppliername` -> `supplier`).
+pub fn strip_name_id_suffix(f: &str) -> &str {
+    f.strip_suffix("name")
+        .or_else(|| f.strip_suffix("id"))
+        .filter(|s| s.chars().count() >= 3)
+        .unwrap_or(f)
+}
+
+/// The relation linking `row_ty` and `ty` for a column whose folded header is `f`: the one
+/// relation between them, or the one the header names among several.
+fn link(schema: &OntologySchema, row_ty: &str, ty: &str, f: &str) -> Option<(String, bool)> {
+    let base = strip_name_id_suffix(f);
+    let cands: Vec<(String, bool)> = schema
+        .relation_types
+        .iter()
+        .filter_map(|r| {
+            if (r.source == row_ty || r.source == "*") && r.target == ty {
+                Some((r.name.clone(), true))
+            } else if r.source == ty && (r.target == row_ty || r.target == "*") {
+                Some((r.name.clone(), false))
+            } else {
+                None
+            }
+        })
+        .collect();
+    match cands.len() {
+        0 => None,
+        1 => cands.into_iter().next(),
+        _ => cands.into_iter().find(|(r, _)| {
+            let rf = fold(r);
+            rel_matches_header(&rf, f) || rel_matches_header(&rf, base)
+        }),
+    }
+}
+
+/// The entity type other than `row_ty` that header `h` names (`company`, `company_name`,
+/// `supplier` for `WITH_SUPPLIER`), and how it links to the row type (rule 2).
+pub fn entity_col(schema: &OntologySchema, row_ty: &str, h: &str) -> Option<HeaderRole> {
+    let f = fold(strip_unit(h));
+    let named = schema.entity_types.iter().find(|et| {
+        et.name != row_ty
+            && type_names(et).iter().any(|n| {
+                *n == f
+                    || format!("{n}name") == f
+                    || format!("{n}id") == f
+                    || format!("{n}title") == f
+            })
+    });
+    if let Some(et) = named {
+        return Some(HeaderRole::Entity {
+            ty: et.name.clone(),
+            rel: link(schema, row_ty, &et.name, &f),
+        });
+    }
+    // A relation from or to the row type named after the column:
+    // `supplier` / `supplier_name` -> WITH_SUPPLIER, `owner` -> OWNED_BY, `signer` -> SIGNED_BY.
+    let base = strip_name_id_suffix(&f);
+    if base.chars().count() >= 4 {
+        let hits: Vec<(String, String, bool)> = schema
+            .relation_types
+            .iter()
+            .filter_map(|r| {
+                if !rel_matches_header(&fold(&r.name), base) {
+                    return None;
+                }
+                if r.source == row_ty && r.target != "*" {
+                    Some((r.target.clone(), r.name.clone(), true))
+                } else if r.target == row_ty && r.source != "*" {
+                    Some((r.source.clone(), r.name.clone(), false))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if hits.len() == 1 {
+            let (ty, rel, row_is_source) = hits.into_iter().next().unwrap();
+            return Some(HeaderRole::Entity {
+                ty,
+                rel: Some((rel, row_is_source)),
+            });
+        }
+    }
+    None
+}
+
+/// The header's words less generic modifiers and `own` (the row type's names), unless
+/// one of them names another entity type. Empty when nothing is left.
+fn rest_words(h: &str, own: &[String], others: &HashSet<String>) -> Vec<String> {
+    tokens(h)
+        .into_iter()
+        .filter(|w| others.contains(w) || !(GENERIC.contains(&w.as_str()) || own.contains(w)))
+        .collect()
+}
+
+/// The folded forms a header may name a property by: what is left after modifiers
+/// (`Full Name` -> `name`), and that less a trailing date word when `temporal`
+/// (`Start Date` -> `start`).
+fn header_forms(h: &str, own: &[String], others: &HashSet<String>, temporal: bool) -> Vec<String> {
+    let all = tokens(h);
+    let rest = rest_words(h, own, others);
+    // `First Name`, `Last Name`: part of a name is not the name.
+    if rest.len() == 1
+        && canon(&rest[0]) == "name"
+        && all.iter().any(|w| NAME_PARTS.contains(&w.as_str()))
+    {
+        return Vec::new();
+    }
+    let mut forms: Vec<String> = Vec::new();
+    let mut push = |f: String| {
+        if !f.is_empty() && !forms.contains(&f) {
+            forms.push(f);
+        }
+    };
+    push(rest.concat());
+    if temporal && rest.len() > 1 && DATE_WORDS.contains(&rest[rest.len() - 1].as_str()) {
+        push(rest[..rest.len() - 1].concat());
+    }
+    forms
+}
+
+/// The folded forms a property answers to: its name, its stem, its concept, and the same
+/// for each word-trimmed variant (`start_date` -> `start` for a date).
+fn prop_forms(name: &str, def: Option<&PropertyDef>) -> Vec<String> {
+    let mut forms = vec![fold(name)];
+    if def.is_some_and(is_temporal) {
+        let words = tokens(name);
+        if words.len() > 1 && DATE_WORDS.contains(&words[words.len() - 1].as_str()) {
+            forms.push(words[..words.len() - 1].concat());
+        }
+    }
+    if let Some(d) = def {
+        forms.extend(d.aliases.iter().map(|a| fold(a)));
+    }
+    forms.retain(|f| !f.is_empty());
+    forms
+}
+
+/// True when two folded forms name the same thing: equal, the same stem, or the same
+/// dictionary concept.
+fn same(a: &str, b: &str) -> bool {
+    a == b || stem(a) == stem(b) || canon(a) == canon(b)
+}
+
+/// The properties (or keys) of `et` that header `h` names by its words (rule 3), with
+/// `own` the row type's names stripped as modifiers.
+fn token_props(
+    et: &EntityTypeDef,
+    h: &str,
+    own: &[String],
+    others: &HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in et.properties.keys().chain(et.keys.iter()) {
+        if out.contains(p) {
+            continue;
+        }
+        let def = et.properties.get(p);
+        let hf = header_forms(h, own, others, def.is_some_and(is_temporal));
+        let pf = prop_forms(p, def);
+        if hf.iter().any(|a| pf.iter().any(|b| same(a, b))) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// What the cells of one column look like.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Shape {
+    dates: bool,
+    emails: bool,
+}
+
+fn shape(rows: &[Vec<Option<Cell>>], col: usize) -> Shape {
+    let values: Vec<&str> = rows
+        .iter()
+        .take(50)
+        .filter_map(|r| r.get(col)?.as_ref())
+        .map(|c| c.value.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if values.is_empty() {
+        return Shape::default();
+    }
+    let order = temporal::infer_day_month_order(values.iter().copied());
+    let dated = values
+        .iter()
+        .filter(|v| {
+            v.chars().any(|c| !c.is_ascii_digit()) && temporal::parse_datetime(v, order).is_some()
+        })
+        .count();
+    let mailed = values
+        .iter()
+        .filter(|v| {
+            v.split_once('@')
+                .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
+        })
+        .count();
+    Shape {
+        dates: dated * 10 >= values.len() * 8,
+        emails: mailed * 10 >= values.len() * 8,
+    }
+}
+
+/// The candidates a kind-only header stands for (`Date` -> every date property,
+/// `Contact` -> every email or phone property) among `props`.
+fn kind_candidates(
+    et: &EntityTypeDef,
+    h: &str,
+    own: &[String],
+    others: &HashSet<String>,
+) -> Vec<String> {
+    let rest: String = {
+        let r = rest_words(h, own, others);
+        if r.is_empty() {
+            tokens(h).concat()
+        } else {
+            r.concat()
+        }
+    };
+    match canon(&rest) {
+        "date" => et
+            .properties
+            .iter()
+            .filter(|(_, d)| is_temporal(d))
+            .map(|(p, _)| p.clone())
+            .collect(),
+        "contact" => et
+            .properties
+            .keys()
+            .filter(|p| matches!(canon(&fold(p)), "email" | "phone"))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Keeps the candidates the column's cells fit: date properties for dates, email
+/// properties for addresses with `@`.
+fn by_shape(et: &EntityTypeDef, cands: Vec<String>, s: Shape) -> Vec<String> {
+    if s.dates {
+        let t: Vec<String> = cands
+            .iter()
+            .filter(|p| et.properties.get(*p).is_some_and(is_temporal))
+            .cloned()
+            .collect();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    if s.emails {
+        let e: Vec<String> = cands
+            .iter()
+            .filter(|p| canon(&fold(p)) == "email")
+            .cloned()
+            .collect();
+        if !e.is_empty() {
+            return e;
+        }
+    }
+    cands
+}
+
+/// What the loose rules (3 and 4) make of column `col` against `et`: a property, or the
+/// candidates that tie.
+enum Loose {
+    One(String),
+    Tie(Vec<String>),
+    None,
+}
+
+fn loose_prop(
+    et: &EntityTypeDef,
+    h: &str,
+    rows: &[Vec<Option<Cell>>],
+    col: usize,
+    claimed: &HashSet<String>,
+    others: &HashSet<String>,
+) -> Loose {
+    let own = type_names(et);
+    let free = |v: Vec<String>| -> Vec<String> {
+        v.into_iter().filter(|p| !claimed.contains(p)).collect()
+    };
+    let named = free(token_props(et, h, &own, others));
+    let (cands, needs_shape) = if named.is_empty() {
+        (free(kind_candidates(et, h, &own, others)), true)
+    } else {
+        (named, false)
+    };
+    if cands.is_empty() {
+        return Loose::None;
+    }
+    let s = if rows.is_empty() {
+        Shape::default()
+    } else {
+        shape(rows, col)
+    };
+    // A kind-only header (`Date`) is taken only when its cells show that kind.
+    if needs_shape && !(s.dates || s.emails) {
+        return if cands.len() > 1 {
+            Loose::Tie(cands)
+        } else {
+            Loose::None
+        };
+    }
+    let cands = if cands.len() > 1 || needs_shape {
+        by_shape(et, cands, s)
+    } else {
+        cands
+    };
+    match cands.len() {
+        1 => {
+            let p = cands.into_iter().next().unwrap();
+            let fits = !needs_shape
+                || (s.dates && et.properties.get(&p).is_some_and(is_temporal))
+                || (s.emails && canon(&fold(&p)) == "email");
+            if fits {
+                Loose::One(p)
+            } else {
+                Loose::None
+            }
+        }
+        _ => Loose::Tie(cands),
+    }
+}
+
+/// The entity type a header names through the dictionary or its words (`Organization`
+/// for a `Company` type, `Employer Name` stripped of `name`), other than `row_ty`.
+fn loose_type(schema: &OntologySchema, row_ty: Option<&str>, h: &str) -> Option<String> {
+    let all_types = other_names(schema, None);
+    let words: Vec<String> = tokens(h)
+        .into_iter()
+        .filter(|w| all_types.contains(w) || !GENERIC.contains(&w.as_str()))
+        .collect();
+    let mut forms = vec![words.concat()];
+    if words.len() > 1 && matches!(words[words.len() - 1].as_str(), "name" | "id") {
+        forms.push(words[..words.len() - 1].concat());
+    }
+    let hits: Vec<&EntityTypeDef> = schema
+        .entity_types
+        .iter()
+        .filter(|et| Some(et.name.as_str()) != row_ty)
+        .filter(|et| {
+            type_names(et)
+                .iter()
+                .any(|n| forms.iter().any(|f| !f.is_empty() && canon(f) == canon(n)))
+        })
+        .collect();
+    (hits.len() == 1).then(|| hits[0].name.clone())
+}
+
+/// Number of headers that name a property or key of `et`: exactly (rule 1), and by any
+/// rule (with rule 3 only where it gives one property).
+fn support(et: &EntityTypeDef, headers: &[String], others: &HashSet<String>) -> (usize, usize) {
+    let own = type_names(et);
+    let mut exact = 0usize;
+    let mut any = 0usize;
+    for h in headers {
+        if exact_prop(et, h).is_some() {
+            exact += 1;
+            any += 1;
+        } else if token_props(et, h, &own, others).len() == 1 {
+            any += 1;
+        }
+    }
+    (exact, any)
+}
+
+/// Folded names and synonyms of every entity type except `ty`.
+fn other_names(schema: &OntologySchema, ty: Option<&str>) -> HashSet<String> {
+    schema
+        .entity_types
+        .iter()
+        .filter(|e| Some(e.name.as_str()) != ty)
+        .flat_map(type_names)
+        .collect()
+}
+
+/// The row type of a table: the type whose properties or keys most headers name exactly
+/// (at least two, the first type on a tie); failing that, by any rule.
+pub fn row_type<'a>(schema: &'a OntologySchema, headers: &[String]) -> Option<&'a EntityTypeDef> {
+    let mut best_exact: Option<(&EntityTypeDef, usize)> = None;
+    let mut best_any: Option<(&EntityTypeDef, usize)> = None;
+    for et in &schema.entity_types {
+        let others = other_names(schema, Some(&et.name));
+        let (exact, any) = support(et, headers, &others);
+        if exact >= 2 && best_exact.is_none_or(|(_, b)| exact > b) {
+            best_exact = Some((et, exact));
+        }
+        if any >= 2 && best_any.is_none_or(|(_, b)| any > b) {
+            best_any = Some((et, any));
+        }
+    }
+    best_exact.or(best_any).map(|(et, _)| et)
+}
+
+/// Maps a table's headers (and, for ties, the shape of its first rows' cells) to the
+/// schema by the rules of this module.
+pub fn plan(schema: &OntologySchema, headers: &[String], rows: &[Vec<Option<Cell>>]) -> TablePlan {
+    let row = row_type(schema, headers);
+    let mut out = TablePlan {
+        row_type: row.map(|r| r.name.clone()),
+        columns: vec![None; headers.len()],
+        ambiguous: Vec::new(),
+    };
+    let row_name = row.map(|r| r.name.as_str());
+    let others = other_names(schema, row_name);
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut entity_types_named: HashSet<String> = HashSet::new();
+    // Rules 1 and 2.
+    if let Some(et) = row {
+        let names = type_names(et);
+        for (i, h) in headers.iter().enumerate() {
+            let f = fold(strip_unit(h));
+            let role = if names.contains(&f) {
+                Some(HeaderRole::Name(et.name.clone()))
+            } else if let Some(p) = exact_prop(et, h) {
+                Some(if p == "name" {
+                    HeaderRole::Name(et.name.clone())
+                } else {
+                    HeaderRole::Prop(et.name.clone(), p)
+                })
+            } else {
+                entity_col(schema, &et.name, h)
+            };
+            match &role {
+                Some(HeaderRole::Name(_)) => {
+                    claimed.insert("name".into());
+                }
+                Some(HeaderRole::Prop(_, p)) => {
+                    claimed.insert(p.clone());
+                }
+                Some(HeaderRole::Entity { ty, .. }) => {
+                    entity_types_named.insert(ty.clone());
+                }
+                None => {}
+            }
+            out.columns[i] = role;
+        }
+    }
+    // Rules 3 and 4 on the open columns; two columns that reach the same property both
+    // stay open.
+    let mut wanted: Vec<(usize, HeaderRole)> = Vec::new();
+    for (i, h) in headers.iter().enumerate() {
+        if out.columns[i].is_some() {
+            continue;
+        }
+        match row {
+            Some(et) => match loose_prop(et, h, rows, i, &claimed, &others) {
+                Loose::One(p) => wanted.push((
+                    i,
+                    if p == "name" {
+                        HeaderRole::Name(et.name.clone())
+                    } else {
+                        HeaderRole::Prop(et.name.clone(), p)
+                    },
+                )),
+                Loose::Tie(c) => out.ambiguous.push((i, c)),
+                Loose::None => {
+                    // A type an exact column already names keeps that one column.
+                    if let Some(ty) =
+                        loose_type(schema, row_name, h).filter(|t| !entity_types_named.contains(t))
+                    {
+                        let f = fold(strip_unit(h));
+                        let rel = link(schema, &et.name, &ty, &f);
+                        wanted.push((i, HeaderRole::Entity { ty, rel }));
+                    }
+                }
+            },
+            None => {
+                // No row type: a header that names a type, or a property one type owns.
+                if let Some(ty) = loose_type(schema, None, h) {
+                    wanted.push((i, HeaderRole::Name(ty)));
+                    continue;
+                }
+                let owners: Vec<(String, String)> = schema
+                    .entity_types
+                    .iter()
+                    .filter_map(|et| {
+                        let others = other_names(schema, Some(&et.name));
+                        let p = exact_prop(et, h).or_else(|| {
+                            match token_props(et, h, &type_names(et), &others).as_slice() {
+                                [p] => Some(p.clone()),
+                                _ => None,
+                            }
+                        })?;
+                        Some((et.name.clone(), p))
+                    })
+                    .collect();
+                match owners.as_slice() {
+                    [(ty, p)] if p == "name" => wanted.push((i, HeaderRole::Name(ty.clone()))),
+                    [(ty, p)] => wanted.push((i, HeaderRole::Prop(ty.clone(), p.clone()))),
+                    [] => {}
+                    many => out
+                        .ambiguous
+                        .push((i, many.iter().map(|(t, p)| format!("{t}.{p}")).collect())),
+                }
+            }
+        }
+    }
+    let key = |r: &HeaderRole| match r {
+        HeaderRole::Name(t) => format!("{t}.name"),
+        HeaderRole::Prop(t, p) => format!("{t}.{p}"),
+        HeaderRole::Entity { ty, .. } => format!("@{ty}"),
+    };
+    for (i, role) in &wanted {
+        let k = key(role);
+        let clash = wanted.iter().any(|(j, r)| j != i && key(r) == k);
+        if clash && !matches!(role, HeaderRole::Entity { .. }) {
+            let what = match role {
+                HeaderRole::Name(_) => "name".to_string(),
+                HeaderRole::Prop(_, p) => p.clone(),
+                HeaderRole::Entity { ty, .. } => ty.clone(),
+            };
+            out.ambiguous.push((*i, vec![what]));
+            continue;
+        }
+        out.columns[*i] = Some(role.clone());
+        tracing::info!(header = %headers[*i], role = ?role, "header matched by its words, the dictionary or its cells");
+    }
+    out.ambiguous.sort();
+    for (i, cands) in &out.ambiguous {
+        tracing::info!(header = %headers[*i], candidates = ?cands, "header fits more than one property; left unmatched");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> OntologySchema {
+        serde_yaml::from_str(
+            r#"
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string, required: true }
+      title: { type: string }
+      email: { type: string }
+      started: { type: date }
+    keys: [name]
+  - name: Company
+    synonyms: [회사]
+    properties:
+      name: { type: string, required: true }
+relation_types:
+  - { name: EMPLOYED_BY, source: Person, target: Company }
+"#,
+        )
+        .unwrap()
+    }
+
+    fn heads(s: &str) -> Vec<String> {
+        s.split(',').map(str::to_string).collect()
+    }
+
+    fn cells(rows: &[&[&str]]) -> Vec<Vec<Option<Cell>>> {
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| {
+                        Some(Cell {
+                            value: v.to_string(),
+                            char_start: 0,
+                            char_end: v.chars().count(),
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn prop(p: &str) -> Option<HeaderRole> {
+        Some(HeaderRole::Prop("Person".into(), p.into()))
+    }
+
+    fn name() -> Option<HeaderRole> {
+        Some(HeaderRole::Name("Person".into()))
+    }
+
+    fn employer() -> Option<HeaderRole> {
+        Some(HeaderRole::Entity {
+            ty: "Company".into(),
+            rel: Some(("EMPLOYED_BY".into(), true)),
+        })
+    }
+
+    #[test]
+    fn tokens_split_case_separators_and_brackets() {
+        assert_eq!(tokens("Full Name"), vec!["full", "name"]);
+        assert_eq!(tokens("startDate (UTC)"), vec!["start", "date"]);
+        assert_eq!(tokens("E-mail"), vec!["e", "mail"]);
+        assert_eq!(tokens("job_title"), vec!["job", "title"]);
+        assert_eq!(tokens("이름"), vec!["이름"]);
+        assert_eq!(stem("started"), "start");
+        assert_eq!(canon("성명"), "name");
+        assert_eq!(canon("courriel"), "email");
+    }
+
+    #[test]
+    fn practical_headers_match_without_a_model() {
+        let s = schema();
+        let p = plan(
+            &s,
+            &heads("Full Name,Job Title,Employer,Start Date,Salary"),
+            &[],
+        );
+        assert_eq!(p.row_type.as_deref(), Some("Person"));
+        assert_eq!(
+            p.columns,
+            vec![name(), prop("title"), employer(), prop("started"), None]
+        );
+        let p = plan(&s, &heads("Employee Name,Job Title,E-mail,Company"), &[]);
+        assert_eq!(p.row_type.as_deref(), Some("Person"));
+        assert_eq!(
+            p.columns,
+            vec![
+                name(),
+                prop("title"),
+                prop("email"),
+                Some(HeaderRole::Entity {
+                    ty: "Company".into(),
+                    rel: Some(("EMPLOYED_BY".into(), true)),
+                })
+            ]
+        );
+        let p = plan(&s, &heads("이름,직함,이메일,회사"), &[]);
+        assert_eq!(
+            p.columns,
+            vec![name(), prop("title"), prop("email"), employer()]
+        );
+        let p = plan(&s, &heads("Name,Title,Email,Employer,Start Date"), &[]);
+        assert_eq!(p.columns[4], prop("started"));
+    }
+
+    #[test]
+    fn exact_headers_keep_their_old_mapping() {
+        let s = schema();
+        let p = plan(&s, &heads("name,title,company"), &[]);
+        assert_eq!(
+            p.columns,
+            vec![
+                name(),
+                prop("title"),
+                Some(HeaderRole::Entity {
+                    ty: "Company".into(),
+                    rel: Some(("EMPLOYED_BY".into(), true)),
+                })
+            ]
+        );
+        assert!(p.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn ties_stay_open_and_shape_only_breaks_them() {
+        let s: OntologySchema = serde_yaml::from_str(
+            r#"
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string }
+      title: { type: string }
+      email: { type: string }
+      started: { type: date }
+      ended: { type: date }
+"#,
+        )
+        .unwrap();
+        let h = heads("Name,Title,Date,Contact");
+        let rows = cells(&[&["Mina Park", "CTO", "2021-03-01", "mina@lumen.io"]]);
+        let p = plan(&s, &h, &rows);
+        assert_eq!(p.columns[2], None, "two date properties: no guess");
+        assert_eq!(
+            p.ambiguous,
+            vec![(2, vec!["ended".to_string(), "started".to_string()])]
+        );
+        assert_eq!(
+            p.columns[3],
+            prop("email"),
+            "`@` cells pick the email property"
+        );
+        let w = p.warnings(&h, &[2]);
+        assert_eq!(
+            w,
+            vec!["column \"Date\" matches nothing in the schema (it fits ended and started equally, so it was left out)"]
+        );
+
+        // One date property: a `Date` column of dates goes to it, one of words does not.
+        let one: OntologySchema = serde_yaml::from_str(
+            "entity_types:\n  - name: Person\n    properties:\n      name: { type: string }\n      title: { type: string }\n      started: { type: date }\n",
+        )
+        .unwrap();
+        let rows = cells(&[&["Mina", "CTO", "2021-03-01"]]);
+        let p = plan(&one, &heads("Name,Title,Date"), &rows);
+        assert_eq!(p.columns[2], prop("started"));
+        let rows = cells(&[&["Mina", "CTO", "soon"]]);
+        let p = plan(&one, &heads("Name,Title,Date"), &rows);
+        assert_eq!(p.columns[2], None);
+        // Two columns reaching the same property: neither gets it.
+        let h = heads("Full Name,Display Name,started");
+        let p = plan(&one, &h, &[]);
+        assert_eq!(p.columns[0], None);
+        assert_eq!(p.columns[1], None);
+        assert_eq!(
+            p.warnings(&h, &[1]),
+            vec!["column \"Display Name\" matches nothing in the schema (another column fits name too, so both were left out)"]
+        );
+    }
+
+    #[test]
+    fn a_header_several_types_own_stays_open_and_says_so() {
+        let s: OntologySchema = serde_yaml::from_str(
+            "entity_types:\n  - name: Agent\n    properties: { name: { type: string } }\n  - name: Robot\n    properties: { name: { type: string } }\n  - name: Team\n    properties: { name: { type: string } }\n",
+        )
+        .unwrap();
+        let h = heads("name");
+        let p = plan(&s, &h, &[]);
+        assert_eq!(p.columns, vec![None]);
+        assert_eq!(
+            p.warnings(&h, &[0]),
+            vec!["column \"name\" matches nothing in the schema (it fits Agent.name, Robot.name and Team.name equally, so it was left out)"]
+        );
+    }
+
+    #[test]
+    fn aliases_and_name_parts() {
+        let s: OntologySchema = serde_yaml::from_str(
+            r#"
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string }
+      salary: { type: number, aliases: [Gehalt, 연봉] }
+      title: { type: string }
+"#,
+        )
+        .unwrap();
+        let p = plan(&s, &heads("Name,연봉,Title"), &[]);
+        assert_eq!(p.columns[1], prop("salary"));
+        let p = plan(&s, &heads("First Name,Last Name,Title,Gehalt"), &[]);
+        assert_eq!(p.columns[0], None, "a first name is not the name");
+        assert_eq!(p.columns[1], None);
+        assert_eq!(p.columns[3], prop("salary"));
+        // Another type's name is never a modifier: `Company Name` is not Person.name.
+        let s = schema();
+        let p = plan(&s, &heads("Full Name,Company Name,Job Title"), &[]);
+        assert_eq!(p.columns[0], name());
+        assert_eq!(p.columns[1], employer());
+    }
+}

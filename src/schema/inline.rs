@@ -11,6 +11,8 @@
 //!   list is one rule over the properties together).
 //! - `properties` may be a list of `{name, type, ...}` items, and a property may be a bare
 //!   type (`price: number`).
+//! - `labels` (or one text) on a property joins its `aliases`: the other names a table
+//!   header or a JSON key may give it (`aliases: [Full Name, 성명]`).
 //!
 //! A rule already in `constraints` is not added twice; `enum` that differs from
 //! `enum_values`, or a minimum above the maximum, fails with the property's path.
@@ -38,6 +40,7 @@ pub(crate) const PROPERTY_RULE_KEYS: &[&str] = &[
     "unique",
     "less_than",
     "less_than_or_equals",
+    "labels",
 ];
 
 /// Entity type keys [`desugar_inline_rules`] compiles away.
@@ -98,6 +101,15 @@ pub fn desugar_inline_rules(v: &mut Value, lenient: bool) -> Result<usize, Strin
                         continue;
                     };
                     let path = format!("{at}.properties.{pn}");
+                    match property_aliases(def, &path) {
+                        Ok(()) => {}
+                        Err(e) if lenient => {
+                            tracing::warn!(target_path = %path, error = %e, "schema: dropped property aliases a model wrote");
+                            def.remove("aliases");
+                            def.remove("labels");
+                        }
+                        Err(e) => fail(e),
+                    }
                     let mut work = def.clone();
                     match property_rules(&name, pn, &mut work, &path) {
                         Ok((n, rules)) => {
@@ -210,6 +222,40 @@ fn normalize_properties(props: Value, at: &str) -> Result<Value, (Value, String)
         )),
         other => Ok(other),
     }
+}
+
+/// `aliases` and `labels` of one property as one list of texts under `aliases`, in the
+/// order written, without blanks or repeats (one text is a list of one).
+fn property_aliases(def: &mut Map<String, Value>, path: &str) -> Result<(), String> {
+    let mut out: Vec<Value> = Vec::new();
+    for key in ["aliases", "labels"] {
+        let Some(v) = def.remove(key) else {
+            continue;
+        };
+        let items = match v {
+            Value::Null => Vec::new(),
+            Value::String(s) => vec![Value::String(s)],
+            Value::Array(items) => items,
+            other => {
+                return Err(format!(
+                    "{path}: '{key}' must be a list of names, not {other}"
+                ))
+            }
+        };
+        for it in items {
+            let Value::String(s) = it else {
+                return Err(format!("{path}: '{key}' must be a list of names, not {it}"));
+            };
+            let s = s.trim();
+            if !s.is_empty() && !out.iter().any(|x| x.as_str() == Some(s)) {
+                out.push(Value::String(s.to_string()));
+            }
+        }
+    }
+    if !out.is_empty() {
+        def.insert("aliases".into(), Value::Array(out));
+    }
+    Ok(())
 }
 
 fn constraint(kind: &str, target: String, params: Value) -> Value {

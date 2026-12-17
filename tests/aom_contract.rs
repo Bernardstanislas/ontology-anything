@@ -1956,6 +1956,7 @@ fn trilogy_audit_rules_pattern() {
             description: Some("Contact email".to_string()),
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     props.insert(
@@ -1966,6 +1967,7 @@ fn trilogy_audit_rules_pattern() {
             description: None,
             enum_values: Some(vec!["active".to_string(), "closed".to_string()]),
             unit: None,
+            aliases: Vec::new(),
         },
     );
 
@@ -2259,6 +2261,7 @@ fn rust_unicode_pattern_constraints_serialize_and_roundtrip() {
                 description: None,
                 enum_values: None,
                 unit: None,
+                aliases: Vec::new(),
             },
         );
         constraints.push(SchemaConstraint {
@@ -2488,6 +2491,7 @@ fn blank_glossary_and_empty_relation_targets_are_filtered_to_pass_contract() {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     let schema = OntologySchema {
@@ -2639,6 +2643,7 @@ fn wildcard_target_relation_roundtrips_and_wildcard_source_warns() {
                 description: None,
                 enum_values: None,
                 unit: None,
+                aliases: Vec::new(),
             },
         );
         props
@@ -2782,6 +2787,7 @@ fn empty_passages_source_fallback_uri_only_and_concept_bodies_pass_contract() {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     let schema = OntologySchema {
@@ -2912,6 +2918,7 @@ fn on_conflict_policies_and_create_missing_refs_pass_aom_schemas() {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     let schema = OntologySchema {

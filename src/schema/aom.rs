@@ -405,6 +405,7 @@ fn entity_from_columns(
                         })
                     }),
                 unit: opt_str(c.get("unit")),
+                aliases: Vec::new(),
             },
         );
     }

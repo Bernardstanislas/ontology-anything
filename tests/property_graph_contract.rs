@@ -296,7 +296,12 @@ fn owl_rules_the_schema_cannot_hold_are_reported() {
         restriction.contains("Manager (manages someValuesFrom Product)"),
         "{restriction}"
     );
-    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    // The two OWL rules, and the two columns the schema has no property for.
+    assert_eq!(warnings.len(), 4, "{warnings:#?}");
+    for col in ["title", "language"] {
+        let w = format!("column \"{col}\" matches nothing in the schema");
+        assert!(warnings.contains(&w.as_str()), "{warnings:#?}");
+    }
     // `owl:disjointWith` and `owl:equivalentClass` to a named class are kept, not reported.
     let et = |name: &str| {
         out["schema"]["entity_types"]
@@ -579,7 +584,8 @@ fn mol_closed_world_fixtures() {
         "{:?}",
         schema.constraints
     );
-    // The same through the CLI: no warning in meta.
+    // The same through the CLI: no schema warning in meta, only the team table's
+    // columns, which this order schema has no property for.
     let out = extract(&[
         &format!("{cw}/../team.csv"),
         "--schema",
@@ -589,7 +595,12 @@ fn mol_closed_world_fixtures() {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert!(ws.is_empty(), "{ws:?}");
+    assert!(
+        ws.iter().all(|w| w
+            .as_str()
+            .is_some_and(|w| w.starts_with("column \"") && w.contains("matches nothing"))),
+        "{ws:?}"
+    );
 
     let example = shape_of(&example());
     for (file, broken) in [

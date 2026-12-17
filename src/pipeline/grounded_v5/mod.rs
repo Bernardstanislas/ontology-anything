@@ -724,9 +724,9 @@ impl GroundedV5Strategy {
             .iter()
             .map(|t| {
                 if self.cfg.v12_structured_headers {
-                    structured::deterministic_mapping_v12(&t.headers, schema)
+                    structured::deterministic_mapping_v12_table(t, schema)
                 } else {
-                    structured::deterministic_mapping(&t.headers, schema)
+                    structured::deterministic_mapping_table(t, schema)
                 }
             })
             .collect();

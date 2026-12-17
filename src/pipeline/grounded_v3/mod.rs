@@ -622,6 +622,8 @@ struct Ledger {
     cache_hits: u64,
     cache_misses: u64,
     model_used: Option<String>,
+    /// `meta.warnings`: what was left out of the input and why.
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1079,9 +1081,9 @@ impl GroundedV3Strategy {
             .iter()
             .map(|t| {
                 if self.cfg.v12_structured_headers {
-                    structured::deterministic_mapping_v12(&t.headers, schema)
+                    structured::deterministic_mapping_v12_table(t, schema)
                 } else {
-                    structured::deterministic_mapping(&t.headers, schema)
+                    structured::deterministic_mapping_table(t, schema)
                 }
             })
             .collect();
@@ -1138,6 +1140,17 @@ impl GroundedV3Strategy {
                 }
             };
             structured::apply_mapping_answer(&mut mappings, schema, &answer);
+        }
+        // Columns the rules and the model left open, and types no column names.
+        {
+            let mut led = ledger.lock().unwrap();
+            for (t, m) in parsed.tables.iter().zip(&mappings) {
+                for w in structured::mapping_warnings(t, m, schema) {
+                    if !led.warnings.contains(&w) {
+                        led.warnings.push(w);
+                    }
+                }
+            }
         }
 
         let mut slot: Vec<usize> = Vec::new();
@@ -3118,7 +3131,7 @@ impl GroundedV3Strategy {
             source_tags: Default::default(),
             verifier: Default::default(),
             partial: false,
-            warnings: Vec::new(),
+            warnings: led.warnings.clone(),
             input_modality: input.modality,
             schema_mode: mode,
             extraction_strategy: self.name().to_string(),
