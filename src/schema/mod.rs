@@ -12,6 +12,7 @@ pub mod jsonld;
 pub mod jsonschema;
 pub mod load;
 pub mod owl;
+pub mod prose;
 pub mod rdfxml;
 pub mod shacl;
 pub mod sql;

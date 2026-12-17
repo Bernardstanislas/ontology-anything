@@ -477,7 +477,8 @@ pub async fn download(url: &str, max_bytes: usize) -> Result<Download> {
 
 /// Reads a schema file in any format [`crate::schema::load`] reads: this engine's schema
 /// (JSON or YAML), an auto-ontology-mcp export, Turtle, N-Triples, RDF/XML, JSON-LD,
-/// OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, SQL DDL or JSON Schema, told
+/// OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, SQL DDL, JSON Schema or plain
+/// English sentences ([`crate::schema::prose`]), told
 /// apart by content. Unknown keys fail with the closest known key named, and subtypes
 /// inherit their parent's properties.
 pub fn load_schema(path: &Path) -> Result<OntologySchema> {

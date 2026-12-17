@@ -25,6 +25,8 @@ ontology-anything extract notes.md --schema schema.json           # hybrid: your
 ontology-anything extract notes.md --schema schema.json -m strict # only your schema
 ontology-anything extract table.csv --offline                     # no model, no network: schema from the columns
 ontology-anything extract table.csv --schema schema.json --offline  # no model, no network
+ontology-anything extract table.csv --schema shop.txt --offline   # schema written as plain English sentences
+ontology-anything schema shop.txt                                 # print the schema it reads; exit 1 lists every problem by line
 ontology-anything extract meeting.mp4 -f auto_ontology_mcp --title "Weekly sync" -o sync.json
 ontology-anything extract report.pdf                              # also DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, EPUB, EML
 ontology-anything extract inbox/ -o inbox.jsonl                   # every supported file in a folder
@@ -61,7 +63,12 @@ ontology-anything extract https://example.com/q4.xlsx --offline   # download, th
 - `--pin-models`: keep the benchmark backbone (`google/gemini-3-flash-preview` + `typesafe/jev-1.14`) for reproducible runs; ignores `--model`.
 - `--strategy`: extraction strategy, `grounded_v17` by default (see below). Also takes the path to your own algorithm script (`--strategy ./my_algo.py`); `ontology-anything strategies` lists every name.
 
-A schema file is JSON or YAML:
+A schema file is JSON or YAML, or plain English sentences in a `.txt` file, read with no model
+(`A Customer has a name and an email (key).`, `An Order is placed by one Customer.`, `A VIP is a kind
+of Customer.`; Capitalized words are types, lowercase words properties, a `(…)` note gives the type,
+`key`, `required`, `unique`, `in kg` or `one of a, b or c`). An unreadable sentence or two lines that
+disagree fail with every problem and its line; run `ontology-anything schema shop.txt` to check one.
+The JSON form:
 
 ```json
 {
