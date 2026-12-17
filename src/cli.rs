@@ -329,6 +329,45 @@ fn bytes_read_without_model(
         || is_table_input(data, ct, name)
 }
 
+/// Types a file of flat tables may have (CSV, TSV, spreadsheets, JSON arrays, JSON
+/// Lines, YAML lists, Parquet), compressed or not: the ones worth reading to find out.
+#[cfg(feature = "documents")]
+const TABLE_MIMES: &[&str] = &[
+    "text/csv",
+    "text/tab-separated-values",
+    "application/json",
+    "application/x-ndjson",
+    "application/yaml",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.ms-excel",
+    "application/vnd.apache.parquet",
+];
+
+/// True when the file's name says it may hold flat tables (see [`table_file`]); cheap,
+/// nothing is read.
+#[cfg(feature = "documents")]
+pub fn may_be_table_file(path: &Path) -> bool {
+    inner_content_type(path)
+        .or_else(|| content_type_for(path))
+        .is_some_and(|m| TABLE_MIMES.contains(&m))
+}
+
+/// True when the file holds flat tables and nothing else (pictures aside): no prose, no
+/// nested document, no facts read some other way. Such files of a folder are read
+/// together, so their foreign keys link across files.
+#[cfg(feature = "documents")]
+pub fn table_file(data: &[u8], ct: Option<&str>, name: Option<&str>) -> bool {
+    use crate::schema::table_induce::{is_table_part, table_only};
+    let cfg = crate::config::PreprocessingConfig::default();
+    crate::preprocess::preprocess_parts_named(data, ct, name, &cfg).is_ok_and(|parts| {
+        table_only(&parts)
+            && parts
+                .iter()
+                .all(|p| p.input.modality == crate::ir::Modality::Image || is_table_part(p))
+    })
+}
+
 /// True when the file holds only tables or nested documents, whose schema is induced
 /// without a model.
 #[cfg(feature = "documents")]

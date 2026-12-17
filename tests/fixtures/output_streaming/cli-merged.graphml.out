@@ -54,7 +54,7 @@
     <data key="g_provider">offline</data>
     <data key="g_route">deterministic</data>
     <data key="g_schema_mode">auto</data>
-    <data key="g_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+    <data key="g_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
     <data key="g_tokens_in">0</data>
     <data key="g_tokens_out">0</data>
     <data key="g_verifier">exact</data>
@@ -66,7 +66,7 @@
       <data key="n_locator">orders.jsonl, line 1</data>
       <data key="n_locators">[&quot;orders.jsonl, line 1&quot;]</data>
       <data key="n_evidences">[&quot;Cust 1 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -84,7 +84,7 @@
       <data key="n_locator">orders.jsonl, line 1</data>
       <data key="n_locators">[&quot;orders.jsonl, line 1&quot;]</data>
       <data key="n_evidences">[&quot;City 1&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -98,7 +98,7 @@
       <data key="n_locator">orders.jsonl, line 2</data>
       <data key="n_locators">[&quot;orders.jsonl, line 2&quot;]</data>
       <data key="n_evidences">[&quot;Cust 2 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -116,7 +116,7 @@
       <data key="n_locator">orders.jsonl, line 2</data>
       <data key="n_locators">[&quot;orders.jsonl, line 2&quot;]</data>
       <data key="n_evidences">[&quot;City 2&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -130,7 +130,7 @@
       <data key="n_locator">orders.jsonl, line 3</data>
       <data key="n_locators">[&quot;orders.jsonl, line 3&quot;]</data>
       <data key="n_evidences">[&quot;Cust 3 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -148,7 +148,7 @@
       <data key="n_locator">orders.jsonl, line 3</data>
       <data key="n_locators">[&quot;orders.jsonl, line 3&quot;]</data>
       <data key="n_evidences">[&quot;City 3&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -162,7 +162,7 @@
       <data key="n_locator">orders.jsonl, line 4</data>
       <data key="n_locators">[&quot;orders.jsonl, line 4&quot;]</data>
       <data key="n_evidences">[&quot;Cust 4 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -180,7 +180,7 @@
       <data key="n_locator">orders.jsonl, line 4</data>
       <data key="n_locators">[&quot;orders.jsonl, line 4&quot;]</data>
       <data key="n_evidences">[&quot;City 4&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -194,7 +194,7 @@
       <data key="n_locator">orders.jsonl, line 5</data>
       <data key="n_locators">[&quot;orders.jsonl, line 5&quot;]</data>
       <data key="n_evidences">[&quot;Cust 5 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -212,7 +212,7 @@
       <data key="n_locator">orders.jsonl, line 5</data>
       <data key="n_locators">[&quot;orders.jsonl, line 5&quot;]</data>
       <data key="n_evidences">[&quot;City 0&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -226,7 +226,7 @@
       <data key="n_locator">orders.jsonl, line 6</data>
       <data key="n_locators">[&quot;orders.jsonl, line 6&quot;]</data>
       <data key="n_evidences">[&quot;Cust 6 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -244,7 +244,7 @@
       <data key="n_locator">orders.jsonl, line 7</data>
       <data key="n_locators">[&quot;orders.jsonl, line 7&quot;]</data>
       <data key="n_evidences">[&quot;Cust 7 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -262,7 +262,7 @@
       <data key="n_locator">orders.jsonl, line 8</data>
       <data key="n_locators">[&quot;orders.jsonl, line 8&quot;]</data>
       <data key="n_evidences">[&quot;Cust 8 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -280,7 +280,7 @@
       <data key="n_locator">orders.jsonl, line 9</data>
       <data key="n_locators">[&quot;orders.jsonl, line 9&quot;]</data>
       <data key="n_evidences">[&quot;Cust 9 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -298,7 +298,7 @@
       <data key="n_locator">orders.jsonl, line 10</data>
       <data key="n_locators">[&quot;orders.jsonl, line 10&quot;]</data>
       <data key="n_evidences">[&quot;Cust 10 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -316,7 +316,7 @@
       <data key="n_locator">orders.jsonl, line 11</data>
       <data key="n_locators">[&quot;orders.jsonl, line 11&quot;]</data>
       <data key="n_evidences">[&quot;Cust 11 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -334,7 +334,7 @@
       <data key="n_locator">orders.jsonl, line 12</data>
       <data key="n_locators">[&quot;orders.jsonl, line 12&quot;]</data>
       <data key="n_evidences">[&quot;Cust 12 \\\&quot;q\\\&quot; &lt;&amp;&gt;&quot;]</data>
-      <data key="n_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -352,7 +352,7 @@
       <data key="n_locator">people.csv, line 2</data>
       <data key="n_locators">[&quot;people.csv, line 2&quot;]</data>
       <data key="n_evidences">[&quot;Alice&quot;]</data>
-      <data key="n_source_blake3">9553f47bdcc56fe4a9fd80081c5fcd0344bb9f2082d5b14dac88eecaa052ea43</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -368,7 +368,7 @@
       <data key="n_locator">people.csv, line 3</data>
       <data key="n_locators">[&quot;people.csv, line 3&quot;]</data>
       <data key="n_evidences">[&quot;Bob&quot;]</data>
-      <data key="n_source_blake3">9553f47bdcc56fe4a9fd80081c5fcd0344bb9f2082d5b14dac88eecaa052ea43</data>
+      <data key="n_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="n_strategy">grounded_v17</data>
       <data key="n_models">deterministic</data>
       <data key="n_accepted_by">symbolic_parser</data>
@@ -417,7 +417,7 @@
       <data key="e_locator">orders.jsonl, line 1</data>
       <data key="e_locators">[&quot;orders.jsonl, line 1&quot;]</data>
       <data key="e_evidences">[&quot;Cust 1 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 1&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -429,7 +429,7 @@
       <data key="e_locator">orders.jsonl, line 2</data>
       <data key="e_locators">[&quot;orders.jsonl, line 2&quot;]</data>
       <data key="e_evidences">[&quot;Cust 2 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 2&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -441,7 +441,7 @@
       <data key="e_locator">orders.jsonl, line 3</data>
       <data key="e_locators">[&quot;orders.jsonl, line 3&quot;]</data>
       <data key="e_evidences">[&quot;Cust 3 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 3&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -453,7 +453,7 @@
       <data key="e_locator">orders.jsonl, line 4</data>
       <data key="e_locators">[&quot;orders.jsonl, line 4&quot;]</data>
       <data key="e_evidences">[&quot;Cust 4 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 4&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -465,7 +465,7 @@
       <data key="e_locator">orders.jsonl, line 5</data>
       <data key="e_locators">[&quot;orders.jsonl, line 5&quot;]</data>
       <data key="e_evidences">[&quot;Cust 5 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 0&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -477,7 +477,7 @@
       <data key="e_locator">orders.jsonl, line 6</data>
       <data key="e_locators">[&quot;orders.jsonl, line 6&quot;]</data>
       <data key="e_evidences">[&quot;Cust 6 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 1&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -489,7 +489,7 @@
       <data key="e_locator">orders.jsonl, line 7</data>
       <data key="e_locators">[&quot;orders.jsonl, line 7&quot;]</data>
       <data key="e_evidences">[&quot;Cust 7 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 2&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -501,7 +501,7 @@
       <data key="e_locator">orders.jsonl, line 8</data>
       <data key="e_locators">[&quot;orders.jsonl, line 8&quot;]</data>
       <data key="e_evidences">[&quot;Cust 8 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 3&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -513,7 +513,7 @@
       <data key="e_locator">orders.jsonl, line 9</data>
       <data key="e_locators">[&quot;orders.jsonl, line 9&quot;]</data>
       <data key="e_evidences">[&quot;Cust 9 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 4&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -525,7 +525,7 @@
       <data key="e_locator">orders.jsonl, line 10</data>
       <data key="e_locators">[&quot;orders.jsonl, line 10&quot;]</data>
       <data key="e_evidences">[&quot;Cust 10 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 0&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -537,7 +537,7 @@
       <data key="e_locator">orders.jsonl, line 11</data>
       <data key="e_locators">[&quot;orders.jsonl, line 11&quot;]</data>
       <data key="e_evidences">[&quot;Cust 11 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 1&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>
@@ -549,7 +549,7 @@
       <data key="e_locator">orders.jsonl, line 12</data>
       <data key="e_locators">[&quot;orders.jsonl, line 12&quot;]</data>
       <data key="e_evidences">[&quot;Cust 12 \\\&quot;q\\\&quot; &lt;&amp;&gt;\&quot;,\&quot;city\&quot;:\&quot;City 2&quot;]</data>
-      <data key="e_source_blake3">5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0</data>
+      <data key="e_source_blake3">4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db</data>
       <data key="e_strategy">grounded_v17</data>
       <data key="e_models">deterministic</data>
       <data key="e_accepted_by">symbolic_parser</data>

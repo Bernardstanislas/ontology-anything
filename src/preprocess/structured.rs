@@ -140,17 +140,44 @@ pub fn preprocess_archive(
         }
     }
     .map_err(|e| EngineError::InvalidMedia(format!("cannot read {label}: {e}")))?;
-    let mut warnings = unpacked.skipped;
+    let entries = unpacked.entries.into_iter().map(|e| (e.path, e.data));
+    parts_of_entries(entries, unpacked.skipped, label, file, cfg, walk)
+}
+
+/// Files read as one input, the way an archive's entries are: each file through the
+/// normal input path with its relative `path` as the `file` of its facts, so tables
+/// from different files are read together and joined by their foreign keys. A folder
+/// passed with `--merge` reads its table files this way (no archive limits apply: the
+/// caller caps how much it bundles).
+pub fn preprocess_files<B: AsRef<[u8]>>(
+    files: Vec<(String, B)>,
+    cfg: &PreprocessingConfig,
+) -> Result<Vec<LocatedInput>> {
+    let mut walk = Walk::new();
+    parts_of_entries(files, Vec::new(), "folder", None, cfg, &mut walk)
+}
+
+/// Reads the entries of an archive (or a bundle of files) one by one; see
+/// [`preprocess_archive`]. `skipped` holds notes on entries that were not read.
+fn parts_of_entries<B: AsRef<[u8]>>(
+    entries: impl IntoIterator<Item = (String, B)>,
+    skipped: Vec<String>,
+    label: &str,
+    file: Option<&str>,
+    cfg: &PreprocessingConfig,
+    walk: &mut Walk,
+) -> Result<Vec<LocatedInput>> {
+    let mut warnings = skipped;
     let mut parts: Vec<LocatedInput> = Vec::new();
     walk.depth += 1;
-    for entry in unpacked.entries {
+    for (entry_path, data) in entries {
         // Inside a nested archive, paths start with the archive's own path.
         let path = match file.filter(|_| walk.depth > 1) {
-            Some(outer) => format!("{outer}/{}", entry.path),
-            None => entry.path.clone(),
+            Some(outer) => format!("{outer}/{entry_path}"),
+            None => entry_path.clone(),
         };
-        let ct = crate::cli::content_type_for(std::path::Path::new(&entry.path));
-        match super::parts_at(&entry.data, ct, Some(&path), cfg, walk) {
+        let ct = crate::cli::content_type_for(std::path::Path::new(&entry_path));
+        match super::parts_at(data.as_ref(), ct, Some(&path), cfg, walk) {
             Ok(inner) => {
                 for mut p in inner {
                     if p.file.is_none() {

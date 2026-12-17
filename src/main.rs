@@ -987,10 +987,20 @@ async fn extract_one(
                 .await?
         }
     };
+    let res = extracted(bytes, sink)?;
+    info!(file = %filename, entities = res.summary.entities, relations = res.summary.relations, bytes = res.bytes.len(), streamed = res.streamed, "extract finished");
+    Ok(res)
+}
+
+/// What the engine handed back, or wrote into `sink`: a failed write is reported as the
+/// I/O error it is.
+fn extracted(bytes: bytes::Bytes, sink: Option<&SharedSink>) -> AnyResult<Extracted> {
+    if let Some(e) = sink.and_then(|s| s.lock().ok()?.take_error()) {
+        return Err(e.into());
+    }
     let written = sink.and_then(|s| s.lock().ok()?.take_written());
     let streamed = written.is_some();
     let summary = written.unwrap_or_else(|| json_bytes::summarize(&bytes));
-    info!(file = %filename, entities = summary.entities, relations = summary.relations, bytes = bytes.len(), streamed, "extract finished");
     Ok(Extracted {
         bytes,
         summary,
@@ -1196,14 +1206,172 @@ fn stamp_relative_file(ir: &mut ontology_engine::ir::OntologyIR, rel: &str) {
     }
 }
 
+/// At most this many table files of a folder are read together (see [`table_bundle`]).
+#[cfg(feature = "documents")]
+const MAX_JOINED_TABLE_FILES: usize = 256;
+/// At most this many bytes of table files are read together; past either limit each file
+/// is read on its own, so memory stays bounded by the largest file, not the folder.
+#[cfg(feature = "documents")]
+const MAX_JOINED_TABLE_BYTES: u64 = 64 << 20;
+
+/// The table files of a folder to read together, as relative path, path and bytes.
+#[cfg(feature = "documents")]
+type TableBundle = Vec<(String, PathBuf, bytes::Bytes)>;
+
+/// Takes the folder's table files (CSV, TSV, spreadsheets, JSON arrays and the like: see
+/// [`cli::table_file`]) out of `files`, so they are read as one input and foreign keys
+/// link tables across files the way they do inside one ZIP archive. Needs two or more of
+/// them. Past [`MAX_JOINED_TABLE_FILES`] or [`MAX_JOINED_TABLE_BYTES`], or with a forced
+/// `--content-type`, none is taken; the returned note then says why the files were not
+/// joined. Files that turn out not to be flat tables stay in `files`.
+#[cfg(feature = "documents")]
+fn table_bundle(
+    root: &Path,
+    files: &mut Vec<(PathBuf, Option<&'static str>)>,
+    forced_type: bool,
+) -> (TableBundle, Option<String>) {
+    let rel_of = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let candidates: Vec<(usize, u64)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (p, ct))| ct.is_some() && cli::may_be_table_file(p))
+        .map(|(i, (p, _))| (i, std::fs::metadata(p).map_or(0, |m| m.len())))
+        .collect();
+    if candidates.len() < 2 || forced_type {
+        return (Vec::new(), None);
+    }
+    let total: u64 = candidates.iter().map(|(_, n)| n).sum();
+    if candidates.len() > MAX_JOINED_TABLE_FILES || total > MAX_JOINED_TABLE_BYTES {
+        warn!(
+            files = candidates.len(),
+            bytes = total,
+            max_files = MAX_JOINED_TABLE_FILES,
+            max_bytes = MAX_JOINED_TABLE_BYTES,
+            "table files over the join limit; each read on its own"
+        );
+        let note = format!(
+            "{} table files ({} MB) are over the limit of {MAX_JOINED_TABLE_FILES} files or {} MB read together, so each was read on its own and foreign keys between files were not linked",
+            candidates.len(),
+            total.div_ceil(1 << 20),
+            MAX_JOINED_TABLE_BYTES >> 20
+        );
+        return (Vec::new(), Some(note));
+    }
+    let mut bundle: TableBundle = Vec::new();
+    for &(i, _) in &candidates {
+        let (path, ct) = &files[i];
+        let rel = rel_of(path);
+        // A file that cannot be read is left to the per-file loop, which reports it.
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        if cli::table_file(&data, *ct, Some(&rel)) {
+            bundle.push((rel, path.clone(), bytes::Bytes::from(data)));
+        } else {
+            info!(file = %rel, "not flat tables; read on its own");
+        }
+    }
+    if bundle.len() < 2 {
+        return (Vec::new(), None);
+    }
+    let taken: std::collections::HashSet<&Path> =
+        bundle.iter().map(|(_, p, _)| p.as_path()).collect();
+    files.retain(|(p, _)| !taken.contains(p.as_path()));
+    info!(
+        files = bundle.len(),
+        bytes = bundle.iter().map(|(_, _, b)| b.len()).sum::<usize>(),
+        "table files of the folder read together to link foreign keys across files"
+    );
+    (bundle, None)
+}
+
+/// The bundled files as the folder walk lists them, to read them one by one instead.
+#[cfg(feature = "documents")]
+fn bundle_paths(bundle: &TableBundle) -> Vec<(PathBuf, Option<&'static str>)> {
+    bundle
+        .iter()
+        .map(|(_, p, _)| (p.clone(), cli::content_type_for(p)))
+        .collect()
+}
+
+/// The note for table files that could not be read together.
+#[cfg(feature = "documents")]
+fn not_joined(n: usize, e: &str) -> String {
+    format!(
+        "the {n} table files could not be read together ({e}), so each was read on its own and foreign keys between files were not linked"
+    )
+}
+
 /// Folder input with `--merge`: extracts every supported file, links shared entities
 /// across files (by name, alias, email, DOI, UID or schema keys), and serializes one
-/// unified ontology in the requested `-f` output format.
+/// unified ontology in the requested `-f` output format. Table files are read together
+/// first ([`table_bundle`]), so foreign keys link tables across files as in a ZIP.
 async fn extract_dir_merged(
     engine: &Arc<OntologyEngine>,
     args: &ExtractArgs,
     mut options: ExtractionOptions,
 ) -> AnyResult<ExitCode> {
+    #[allow(unused_mut)]
+    let mut files = cli::walk_inputs(&args.file)?;
+    // Notes that leave the result whole (it is not partial for them).
+    let mut notes: Vec<String> = Vec::new();
+    let dir_name = args
+        .file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    #[cfg(feature = "documents")]
+    let mut bundle = {
+        let (bundle, note) = table_bundle(&args.file, &mut files, args.content_type.is_some());
+        notes.extend(note);
+        bundle
+    };
+    // A folder of tables only is one input, read and written like a ZIP of it: streamed
+    // into the output, never parsed back from JSON nor merged, so it takes no more memory.
+    #[cfg(feature = "documents")]
+    if !bundle.is_empty() && files.iter().all(|(_, ct)| ct.is_none()) {
+        let n = bundle.len();
+        let paths = bundle_paths(&bundle);
+        let mut direct = options.clone();
+        if direct.source_title.is_none() && !dir_name.is_empty() {
+            direct.source_title = Some(dir_name.clone());
+        }
+        let sink = stream_sink(args);
+        let joined = std::mem::take(&mut bundle)
+            .into_iter()
+            .map(|(rel, _, b)| (rel, b))
+            .collect();
+        match engine
+            .extract_files_json(joined, dir_name.clone(), direct, sink.clone())
+            .await
+        {
+            Ok(bytes) => {
+                let mut res = extracted(bytes, sink.as_ref())?;
+                for (path, _) in &files {
+                    warn!(file = %path.display(), "skipped: unsupported file type");
+                }
+                info!(folder = %args.file.display(), files = n, entities = res.summary.entities, relations = res.summary.relations, streamed = res.streamed, "folder of tables read as one input");
+                print_loss_report(&mut res, None);
+                write_result(args, &res, sink.as_ref())?;
+                return Ok(exit_for(&[res.summary]));
+            }
+            Err(e) => {
+                // A failed write is not retried: it is reported as the I/O error it is.
+                if let Some(io) = sink.as_ref().and_then(|s| s.lock().ok()?.take_error()) {
+                    return Err(io.into());
+                }
+                // Read one by one instead: each file still gets its facts.
+                warn!(files = n, error = %e, "table files could not be read together; each read on its own");
+                notes.push(not_joined(n, &e.to_string()));
+                files.splice(0..0, paths);
+            }
+        }
+    }
     let target_format = options.output_format;
     let base_iri = options.base_iri.clone();
     let aom_options = ontology_engine::serializer::auto_ontology_mcp::AomSerializeOptions {
@@ -1236,13 +1404,76 @@ async fn extract_dir_merged(
     // The report is for the merged graph in the `-f` format, not for each file.
     options.loss_report = false;
 
-    let files = cli::walk_inputs(&args.file)?;
     let (mut ok, mut failed, mut skipped) = (0usize, 0usize, 0usize);
     let mut warnings: Vec<String> = Vec::new();
     let mut irs: Vec<ontology_engine::ir::OntologyIR> = Vec::new();
     let mut source_texts: Vec<String> = Vec::new();
     let mut reuse_schema =
         options.schema_mode == SchemaMode::Auto && options.ontology_schema.is_none();
+
+    #[cfg(feature = "documents")]
+    {
+        if !bundle.is_empty() {
+            let n = bundle.len();
+            if verification_level.is_some() {
+                for (_, _, data) in &bundle {
+                    if let Ok(text) = std::str::from_utf8(data) {
+                        source_texts.push(text.to_string());
+                    }
+                }
+            }
+            let paths = bundle_paths(&bundle);
+            let joined: Vec<(String, bytes::Bytes)> =
+                bundle.into_iter().map(|(rel, _, b)| (rel, b)).collect();
+            let res = engine
+                .extract_files_json(joined, dir_name.clone(), options.clone(), None)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    let summary = json_bytes::summarize(&bytes);
+                    let ir = serde_json::from_slice::<ontology_engine::ir::OntologyIR>(&bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok((
+                        Extracted {
+                            bytes,
+                            summary,
+                            streamed: false,
+                        },
+                        ir,
+                    ))
+                });
+            match res {
+                Ok((res, ir)) => {
+                    info!(
+                        files = n,
+                        entities = ir.entities.len(),
+                        relations = ir.relations.len(),
+                        "table files of the folder read together"
+                    );
+                    if reuse_schema {
+                        if let Some(s) = schema_of(&res) {
+                            info!(
+                                entity_types = s.entity_types.len(),
+                                relation_types = s.relation_types.len(),
+                                "schema of the folder's tables reused for the rest of the folder"
+                            );
+                            options.ontology_schema = Some(s);
+                            reuse_schema = false;
+                        }
+                    }
+                    // Every fact already names its file by its path in the folder.
+                    ok += n;
+                    irs.push(ir);
+                }
+                Err(e) => {
+                    // Read one by one instead: each file still gets its facts.
+                    warn!(files = n, error = %e, "table files could not be read together; each read on its own");
+                    notes.push(not_joined(n, &e));
+                    files.splice(0..0, paths);
+                }
+            }
+        }
+    }
 
     for (path, ct) in files {
         let rel = path
@@ -1255,6 +1486,20 @@ async fn extract_dir_merged(
             skipped += 1;
             continue;
         };
+        // Offline without a schema, prose has nothing to read it: skipped with the note a
+        // ZIP of the same files gives, not counted as a failure.
+        if args.offline
+            && options.ontology_schema.is_none()
+            && options.schema_mode == SchemaMode::Auto
+            && !cli::reads_without_model(&path)
+        {
+            warn!(file = %rel, "offline: prose skipped; no model to read it");
+            skipped += 1;
+            warnings.push(format!(
+                "{rel}: prose not read (offline mode has no model; pass --schema to read it)"
+            ));
+            continue;
+        }
         let content_type = args.content_type.clone().unwrap_or_else(|| ct.to_string());
         let res = match std::fs::read(&path) {
             Err(e) => Err(format!("cannot read {rel}: {e}")),
@@ -1333,19 +1578,12 @@ async fn extract_dir_merged(
         merged.meta.partial = true;
         merged.meta.warnings.extend(warnings);
     }
+    merged.meta.warnings.extend(notes);
     // One line for every file that carried a GPS position, not one per file.
     #[cfg(feature = "documents")]
     ontology_engine::preprocess::media::collapse_location_warnings(&mut merged.meta.warnings);
-    if args.title.is_none() {
-        if let Some(dir_name) = args
-            .file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        {
-            if !dir_name.is_empty() {
-                merged.source.title = dir_name;
-            }
-        }
+    if args.title.is_none() && !dir_name.is_empty() {
+        merged.source.title = dir_name;
     }
     if !known_entities.is_empty() {
         ontology_engine::ir::known::apply_known_entities(&mut merged, &known_entities);

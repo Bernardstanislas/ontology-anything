@@ -89,6 +89,43 @@ fn fifty_thousand_rows_offline_use_little_memory_and_report_real_time() {
         "meta.elapsed_ms {elapsed_ms} is under half of the {wall_ms} ms the run took"
     );
 
+    // The same orders beside a table of their cities, as a folder: the two files are read
+    // together (`orders.city` links to `cities`) and stay under the same bound. The peak
+    // below is the largest of both runs.
+    let folder = dir.path().join("export");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::rename(&csv, folder.join("orders.csv")).unwrap();
+    let mut cities = String::from("city,region\n");
+    for c in 0..50 {
+        let _ = writeln!(cities, "City {c},Region {}", c % 5);
+    }
+    std::fs::write(folder.join("cities.csv"), &cities).unwrap();
+    let run = bin()
+        .args([
+            "extract",
+            "export",
+            "--offline",
+            "--merge",
+            "-o",
+            "joined.json",
+        ])
+        .output()
+        .expect("binary runs");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let joined: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("joined.json")).unwrap()).unwrap();
+    let in_city = joined["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["type"] == "HAS_CITY")
+        .count();
+    assert_eq!(in_city, 50_000, "every order links to its city row");
+
     #[cfg(unix)]
     {
         let peak = children_peak_rss();
