@@ -114,6 +114,106 @@ fn rel_label(entities: &[Entity], r: &Relation) -> String {
     format!("{} -> {}", name(&r.source_id), name(&r.target_id))
 }
 
+/// Reads the values of properties that declare a `unit` (see
+/// [`crate::schema::units::check`]): a value written in another unit of the same dimension
+/// is converted to the declared one (`3 lb` -> 1.36077711 kg), and one in a unit of
+/// another dimension or currency, or in a unit not known, leaves the entity and is held as
+/// `schema_violation` with rule `unit`. Returns one `meta.warnings` line per type,
+/// property and unit; cell values are never quoted.
+fn apply_declared_units(
+    schema: &OntologySchema,
+    entities: &mut [Entity],
+    held: &mut Vec<HeldFact>,
+) -> Vec<String> {
+    use crate::pipeline::schema_driven::declared_unit;
+    use crate::schema::units::{check, Check};
+    let mut counts = crate::schema::units::Counts::new();
+    for e in entities.iter_mut() {
+        let Some(def) = schema_entity(schema, &e.entity_type)
+            .and_then(|t| schema.entity_types.iter().find(|d| d.name == t))
+        else {
+            continue;
+        };
+        for (prop, pdef) in &def.properties {
+            let Some(unit) = declared_unit(pdef) else {
+                continue;
+            };
+            let Some(v) = e.properties.get(prop) else {
+                continue;
+            };
+            match check(v, None, unit) {
+                Check::Pass => {}
+                Check::Value { value, from } => {
+                    if from != unit.symbol {
+                        *counts
+                            .entry((
+                                e.entity_type.clone(),
+                                prop.clone(),
+                                from.to_string(),
+                                unit.symbol,
+                                false,
+                            ))
+                            .or_default() += 1;
+                    }
+                    if let Some(n) = serde_json::Number::from_f64(value) {
+                        let int =
+                            matches!(pdef.prop_type.to_lowercase().as_str(), "integer" | "int");
+                        let n = match (int, value.fract() == 0.0 && value.abs() < 9.0e15) {
+                            (true, true) => serde_json::Number::from(value as i64),
+                            _ => n,
+                        };
+                        e.properties
+                            .insert(prop.clone(), serde_json::Value::Number(n));
+                    }
+                }
+                Check::Mismatch {
+                    written,
+                    unit: wrote,
+                } => {
+                    *counts
+                        .entry((
+                            e.entity_type.clone(),
+                            prop.clone(),
+                            wrote.clone(),
+                            unit.symbol,
+                            true,
+                        ))
+                        .or_default() += 1;
+                    let value = e.properties.remove(prop).unwrap_or_default();
+                    let prov = e
+                        .provenance
+                        .iter()
+                        .find(|p| {
+                            p.evidence
+                                .as_deref()
+                                .is_some_and(|ev| ev.contains(written.as_str()))
+                        })
+                        .or(e.provenance.first())
+                        .cloned();
+                    held.push(HeldFact {
+                        kind: "property".to_string(),
+                        fact_type: e.entity_type.clone(),
+                        name: e.display_name().unwrap_or_else(|| e.id.clone()),
+                        reason: HeldReason::SchemaViolation,
+                        confidence: e.confidence,
+                        provenance: prov,
+                        detail: Some(json!({
+                            "property": prop,
+                            "value": value,
+                            "expected": unit.symbol,
+                            "rule": "unit",
+                            "written": written,
+                            "unit": wrote,
+                        })),
+                        ends: HeldEnds::default(),
+                    });
+                }
+            }
+        }
+    }
+    crate::schema::units::count_lines(counts)
+}
+
 fn held_entity(e: &Entity, reason: HeldReason, detail: Option<serde_json::Value>) -> HeldFact {
     HeldFact {
         kind: "entity".to_string(),
@@ -186,7 +286,7 @@ pub fn prebuilt_ir(
 ) -> OntologyIR {
     let started = std::time::Instant::now();
     let (mut entities, mut relations) = (p.entities, p.relations);
-    let (induced, notes) = (p.schema, p.notes);
+    let (induced, mut notes) = (p.schema, p.notes);
     let (passages, source_kind, original) = (p.passages, p.source_kind, p.original);
     let (before_e, before_r) = (entities.len(), relations.len());
     let mut ext = ProposedExtensions::default();
@@ -341,6 +441,10 @@ pub fn prebuilt_ir(
             schema
         }
     };
+
+    if user_schema.is_some() {
+        notes.extend(apply_declared_units(&schema, &mut entities, &mut held));
+    }
 
     // Enforce schema constraints via `validate_graph` in Strict and Hybrid modes when a
     // user schema is supplied. Hybrid's `proposed_extensions` facts are not flagged by

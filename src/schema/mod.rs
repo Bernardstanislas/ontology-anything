@@ -19,6 +19,7 @@ pub mod table_induce;
 pub mod table_rows;
 pub mod tree_induce;
 pub mod turtle;
+pub mod units;
 pub mod vocab;
 pub(crate) mod xml;
 
@@ -611,6 +612,7 @@ impl ExtractionOptions {
         if let Some(s) = parsed.ontology_schema.as_mut() {
             s.expand_inheritance();
             parsed.schema_warnings.extend(s.relation_rule_warnings());
+            parsed.schema_warnings.extend(s.unit_warnings());
             // Say what the schema (an export, an OWL file, SQL DDL...) held that it did not read.
             let raw: Option<Value> = serde_json::from_str(t)
                 .ok()
@@ -1409,6 +1411,38 @@ impl OntologySchema {
             if !out.contains(&other) {
                 out.push(other);
             }
+        }
+        out
+    }
+
+    /// One line per property whose `unit` names no unit this engine knows (see
+    /// [`units::lookup`]: symbols, names, Korean names, UCUM codes and QUDT IRIs all
+    /// resolve to one unit), for `meta.warnings`: its values are not converted.
+    pub fn unit_warnings(&self) -> Vec<String> {
+        let entity = self
+            .entity_types
+            .iter()
+            .map(|t| (t.name.as_str(), &t.properties));
+        let relation = self
+            .relation_types
+            .iter()
+            .map(|t| (t.name.as_str(), &t.properties));
+        let out: Vec<String> = entity
+            .chain(relation)
+            .flat_map(|(ty, props)| {
+                props.iter().filter_map(move |(p, def)| {
+                    let unit = def.unit.as_deref()?;
+                    units::lookup(unit).is_none().then(|| {
+                        format!("{ty}.{p}: unit \"{unit}\" is not a known unit; its values are not converted")
+                    })
+                })
+            })
+            .collect();
+        if !out.is_empty() {
+            tracing::info!(
+                count = out.len(),
+                "schema units not known; values in them are not converted"
+            );
         }
         out
     }

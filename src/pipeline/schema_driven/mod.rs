@@ -65,6 +65,7 @@ use crate::preprocess::{MultimodalChunk, PreprocessedInput};
 use crate::provider::{
     CompletionRequest, CompletionResponse, StructuredDecisionQuestion, StructuredDecisionRequest,
 };
+use crate::schema::units;
 use crate::schema::{
     ConstraintKind, EntityTypeDef, ExtractionOptions, OntologySchema, PropertyDef, RelationTypeDef,
     SchemaMode,
@@ -431,9 +432,16 @@ struct SchemaIndex<'a> {
     /// Values not read as a date or date-time, per type, property, kind and reason: one
     /// `meta.warnings` line each.
     temporal_rejects: std::sync::Mutex<TemporalRejects>,
+    /// Values read against a declared `unit`, per type, property, written unit, declared
+    /// unit and whether they were held: one `meta.warnings` line each.
+    unit_counts: std::sync::Mutex<units::Counts>,
 }
 
 type TemporalRejects = BTreeMap<(String, String, &'static str, Rejection), usize>;
+
+/// The unit a header or a table title gives each property's values when a value writes
+/// none of its own (`Weight (g)`, `(단위: g)`), by declared property name.
+pub(super) type ContextUnits = HashMap<String, String>;
 
 impl<'a> SchemaIndex<'a> {
     fn new(schema: &'a OntologySchema) -> Self {
@@ -457,7 +465,24 @@ impl<'a> SchemaIndex<'a> {
             entity_by_fold,
             relation_by_fold,
             temporal_rejects: Default::default(),
+            unit_counts: Default::default(),
         }
+    }
+
+    fn count_unit(&self, ty: &str, prop: &str, from: &str, to: &'static str, held: bool) {
+        if let Ok(mut m) = self.unit_counts.lock() {
+            *m.entry((ty.to_string(), prop.to_string(), from.to_string(), to, held))
+                .or_default() += 1;
+        }
+    }
+
+    /// `<Type>.<property>: N value(s) converted from lb to kg` and `... N value(s) in m
+    /// held (declared unit kg)` lines, drained. Cell values are never quoted.
+    fn unit_warnings(&self) -> Vec<String> {
+        let Ok(mut m) = self.unit_counts.lock() else {
+            return Vec::new();
+        };
+        units::count_lines(std::mem::take(&mut *m))
     }
 
     /// Counts a value of `ty.prop` that was not read as a `kind` (`date`/`datetime`).
@@ -771,7 +796,8 @@ pub(super) struct ValueReject {
     pub value: Value,
     /// The declared type (`constraint` for a key the schema does not declare).
     pub expected: String,
-    /// `type`, `enum`, `range` or `pattern`.
+    /// `type`, `enum`, `range`, `pattern` or `unit` (a unit of another dimension or
+    /// currency than the declared one, or one not known).
     pub rule: &'static str,
     /// What the rule allows: `{"allowed": [..]}`, `{"params": {..}}`, or `{"why": ..}`
     /// for a value not read as a date.
@@ -818,6 +844,33 @@ fn normalize_properties(
     raw: Map<String, Value>,
     mode: SchemaMode,
 ) -> (BTreeMap<String, Value>, Vec<ValueReject>) {
+    normalize_properties_in(idx, type_name, defs, raw, mode, &ContextUnits::new())
+}
+
+/// The declared unit of a number property, when the schema names one this engine knows.
+pub(crate) fn declared_unit(def: &PropertyDef) -> Option<&'static units::Unit> {
+    let numeric = matches!(
+        def.prop_type.to_lowercase().as_str(),
+        "number" | "float" | "integer" | "int"
+    );
+    def.unit
+        .as_deref()
+        .filter(|_| numeric)
+        .and_then(units::lookup)
+}
+
+/// [`normalize_properties`] with the units a header or title gives the values (see
+/// [`ContextUnits`]). A value of a property that declares a unit is converted to it when
+/// written in another unit of the same dimension (`3 lb` -> 1.36077711 kg); a unit of
+/// another dimension or currency, or one not known, is returned with rule `unit`.
+fn normalize_properties_in(
+    idx: &SchemaIndex,
+    type_name: &str,
+    defs: Option<&BTreeMap<String, PropertyDef>>,
+    raw: Map<String, Value>,
+    mode: SchemaMode,
+    context: &ContextUnits,
+) -> (BTreeMap<String, Value>, Vec<ValueReject>) {
     let mut out = BTreeMap::new();
     let mut rejects = Vec::new();
     let by_fold: HashMap<String, (&String, &PropertyDef)> = defs
@@ -846,7 +899,28 @@ fn normalize_properties(
                 if is_missing_mark(&v, is_textual(&def.prop_type)) {
                     continue;
                 }
-                match coerce_checked(v.clone(), def) {
+                let mut read = v.clone();
+                if let Some(unit) = declared_unit(def) {
+                    match units::check(&v, context.get(*name).map(String::as_str), unit) {
+                        units::Check::Pass => {}
+                        units::Check::Value { value, from } => {
+                            if from != unit.symbol {
+                                idx.count_unit(type_name, name, from, unit.symbol, false);
+                            }
+                            read = json!(value);
+                        }
+                        units::Check::Mismatch {
+                            written,
+                            unit: wrote,
+                        } => {
+                            idx.count_unit(type_name, name, &wrote, unit.symbol, true);
+                            let extra = json!({ "written": written, "unit": wrote, "expected": unit.symbol });
+                            reject(name, &v, &def.prop_type, "unit", Some(extra));
+                            continue;
+                        }
+                    }
+                }
+                match coerce_checked(read, def) {
                     Ok(cv) => {
                         let cv = idx.snap_constraint_enum(type_name, name, cv);
                         match idx.value_check(type_name, name, &cv) {
@@ -3964,6 +4038,7 @@ pub async fn extract(
         ProposedExtensions::default()
     };
     warnings.extend(run.idx.temporal_warnings());
+    warnings.extend(run.idx.unit_warnings());
     let values_held = run.held.iter().filter(|h| h.kind == "property").count();
     if values_held > 0 {
         info!(file = %ctx.filename, values_held, "property values the schema did not let in were held as schema_violation");

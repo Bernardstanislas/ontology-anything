@@ -893,8 +893,28 @@ fn number_columns(
     let mut units = Vec::with_capacity(raw.columns.len());
     for (i, header) in raw.columns.iter().enumerate() {
         let col = &mut prof.columns[i];
+        let values = raw.values[i].iter().flatten().map(String::as_str);
+        let plain_number = matches!(col.datatype, Datatype::Integer | Datatype::Decimal);
+        // Quantities with a physical unit (`1.5 t`, `Weight (g)`): one unit for the column.
+        let title = (!col.is_year && !is_key_like(header))
+            .then_some(stated.as_deref())
+            .flatten();
+        let measured = (!is_key_like(header) && (plain_number || col.datatype == Datatype::String))
+            .then(|| table_rows::measure_format(header, values.clone(), title))
+            .flatten();
+        if let Some((f, unit)) = measured {
+            col.datatype = if f.integer {
+                Datatype::Integer
+            } else {
+                Datatype::Decimal
+            };
+            info!(table = %src.name, column = %header, unit, "column of quantities read in one unit");
+            nums.push(Some(f));
+            units.push(Some(unit.to_string()));
+            continue;
+        }
         let fmt = (col.datatype == Datatype::String)
-            .then(|| table_rows::number_format(raw.values[i].iter().flatten().map(String::as_str)))
+            .then(|| table_rows::number_format(values))
             .flatten();
         if let Some(f) = fmt {
             col.datatype = if f.integer {
@@ -930,6 +950,7 @@ fn pick_name(raw: &RawTable, prof: &TableProfile, wide: &[(usize, usize)]) -> Na
             && c.distinct == c.non_null
             && c.non_null * 10 >= rows * 9
             && wide[i].0 <= MAX_NAME_CHARS
+            && !table_rows::quantities(raw.values[i].iter().flatten().map(String::as_str))
     };
     for wanted in oa_convert::sqlite::ROW_NAME_COLUMNS
         .iter()

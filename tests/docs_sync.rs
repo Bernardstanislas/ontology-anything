@@ -488,6 +488,9 @@ fn docs_describe_schema_driven_extraction_and_model_choice() {
         }
         assert!(doc.contains("schema_violation"));
         assert!(doc.contains("--pin-models"));
+        // A declared `unit` converts values or holds them with rule `unit`.
+        assert!(doc.contains("rule `unit`") || doc.contains("rule: unit"));
+        assert!(doc.contains("`Weight (g)`") && doc.contains("`(단위: g)`"));
     }
     assert!(readme.contains("### Your schema, your model"));
     assert!(readme.contains("**schema-driven path**"));
