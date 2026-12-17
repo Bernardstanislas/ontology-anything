@@ -8,7 +8,9 @@
 //! * A header that names another entity type (`company`), or the object of a relation from
 //!   the row type (`supplier` for `WITH_SUPPLIER`), becomes an entity of that type and a
 //!   relation from the row entity.
-//! * `Total`, `Subtotal`, `Sum` and `합계` rows are not entities.
+//! * Total rows (`Total`, `Subtotal`, `Average`, `합계`, ...) and footnote rows (`※ ...`,
+//!   `Note: ...`) are not entities ([`crate::schema::table_rows`]); a warning says which
+//!   rows were left out.
 //! * A pivot table (row labels down, periods across) is unpivoted when one entity type has
 //!   a property for the row label, one for the column header and a number for the cell;
 //!   otherwise it is left out with a warning.
@@ -27,6 +29,7 @@ use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{Entity, Modality, Provenance, Relation};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
+use crate::schema::table_rows::{is_total_label, LeftOut, LeftOutRows, RowScan};
 use crate::schema::{EntityTypeDef, OntologySchema, SchemaMode};
 
 /// What the record tables of one text yield.
@@ -317,14 +320,13 @@ fn snake(h: &str) -> String {
     out.trim_end_matches('_').to_string()
 }
 
-/// `Total`, `Grand total`, `Subtotal`, `Sum`, `합계`, `소계`, `총계`.
-pub fn is_total_label(v: &str) -> bool {
-    let f = fold(v);
-    matches!(
-        f.as_str(),
-        "total" | "grandtotal" | "subtotal" | "sum" | "totals" | "합계" | "소계" | "총계" | "계"
-    ) || (f.starts_with("total") && f.len() <= 12)
-        || f.starts_with("subtotal")
+/// The 1-based line of char `at` of the text.
+fn line_of(chars: &[char], at: usize) -> usize {
+    chars[..at.min(chars.len())]
+        .iter()
+        .filter(|c| **c == '\n')
+        .count()
+        + 1
 }
 
 fn cell_prov(c: &Cell) -> Provenance {
@@ -495,9 +497,28 @@ impl Builder<'_> {
                 }
             })
             .collect();
-        for row in &t.rows {
+        let left_out = RowScan::over(&t.rows);
+        let mut left = LeftOutRows::default();
+        for (k, row) in t.rows.iter().enumerate() {
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
-            let label = row.iter().flatten().next();
+            if let Some(why) = left_out.get(&k) {
+                let cells: Vec<&Cell> = row.iter().flatten().collect();
+                let place = cells
+                    .first()
+                    .map(|c| format!("line {}", line_of(chars, c.char_start)))
+                    .unwrap_or_default();
+                match why {
+                    LeftOut::Total => {
+                        totals += 1;
+                        left.totals.push(place);
+                    }
+                    LeftOut::Footnote(_) => {
+                        let text = row_prov(chars, &cells).evidence.unwrap_or_default();
+                        left.footnotes.push((place, text));
+                    }
+                }
+                continue;
+            }
             let name_cell = cols.iter().position(|c| *c == Col::Name).and_then(cell);
             let key_cells: Vec<&Cell> = cols
                 .iter()
@@ -505,14 +526,6 @@ impl Builder<'_> {
                 .filter(|(_, c)| matches!(c, Col::Prop(p) if keys.contains(p)))
                 .filter_map(|(i, _)| cell(i))
                 .collect();
-            let is_total = label.is_some_and(|l| is_total_label(&l.value))
-                && (name_cell.is_none_or(|c| is_total_label(&c.value))
-                    && key_cells.iter().all(|c| is_total_label(&c.value)));
-            if is_total {
-                totals += 1;
-                debug!(row = %label.map(|c| c.value.as_str()).unwrap_or(""), "total row is not an entity");
-                continue;
-            }
             let mut raw = Map::new();
             let mut used: Vec<&Cell> = Vec::new();
             for (i, col) in cols.iter().enumerate() {
@@ -627,10 +640,14 @@ impl Builder<'_> {
                 }
             }
         }
+        if let Some(w) = left.warning(row_ty) {
+            self.out.warnings.push(w);
+        }
         info!(
             row_type = row_ty,
             rows,
             total_rows_skipped = totals,
+            footnote_rows_skipped = left.footnotes.len(),
             columns = ?cols,
             "record table extracted deterministically"
         );

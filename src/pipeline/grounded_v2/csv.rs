@@ -315,6 +315,8 @@ fn name_headers(cells: &[Option<Cell>], notes: &mut TableNotes) -> Vec<String> {
 pub struct CsvRows<'a> {
     pub headers: Vec<String>,
     pub notes: TableNotes,
+    /// The title rows skipped above the header, as written (`(단위: 천원)` names a unit).
+    pub titles: Vec<String>,
     reader: Reader<'a>,
     rows: usize,
 }
@@ -350,6 +352,7 @@ impl<'a> CsvRows<'a> {
             sample.push((std::mem::take(&mut row), probe.clone()));
         }
         let mut at = 0usize;
+        let mut titles = Vec::new();
         if let Some(h) = sample
             .iter()
             .take(TITLE_ROWS + 1)
@@ -359,7 +362,13 @@ impl<'a> CsvRows<'a> {
             let tabular = below.iter().filter(|(r, _)| filled(r) >= 2).count();
             let width = sample[h].0.iter().rposition(Option::is_some).unwrap_or(0) + 1;
             if width >= MIN_TITLED_WIDTH && tabular > 0 && tabular * 2 >= below.len() {
-                notes.title_rows = sample[..h].iter().filter(|(r, _)| filled(r) == 1).count();
+                titles = sample[..h]
+                    .iter()
+                    .filter(|(r, _)| filled(r) == 1)
+                    .filter_map(|(r, _)| r.iter().flatten().next())
+                    .map(|c| c.value.clone())
+                    .collect();
+                notes.title_rows = titles.len();
                 at = h;
             }
         }
@@ -389,6 +398,7 @@ impl<'a> CsvRows<'a> {
         Some(Self {
             headers,
             notes,
+            titles,
             reader,
             rows: 0,
         })

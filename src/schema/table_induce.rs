@@ -30,6 +30,7 @@ use crate::pipeline::grounded_v2::csv::{self as csvp, CsvRows};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
 use crate::preprocess::{LocatedInput, LocatorMap, Prebuilt};
+use crate::schema::table_rows::{self, LeftOut, LeftOutRows, NumberFormat, RowScan};
 use crate::schema::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef};
 
 /// Most entity types one induction makes; further repeated-value columns stay properties.
@@ -74,15 +75,21 @@ struct Source<'a> {
     locator: Option<&'a LocatorMap>,
     headers: Vec<String>,
     body: Body,
+    /// The unit a title row states (`(단위: 천원)`), for the table's number columns.
+    unit: Option<String>,
 }
+
+/// One table read from a part: headers, rows and the unit its title states.
+type ReadTable = (Vec<String>, Body, Option<String>);
 
 /// What reading a part's tables gives: its headers and rows, or `None` when the part
 /// is not table-only (prose, prose beside a table, or a nested document the table
 /// parsers would read only in part, which [`super::tree_induce`] reads whole).
-fn read_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
+fn read_tables(text: &str, mime: &str) -> Option<Vec<ReadTable>> {
     if csvp::is_declared(mime) {
         let rows = CsvRows::open(text)?;
-        return Some(vec![(rows.headers, Body::Csv)]);
+        let unit = rows.titles.iter().find_map(|t| table_rows::stated_unit(t));
+        return Some(vec![(rows.headers, Body::Csv, unit)]);
     }
     let tables = read_parsed_tables(text, mime);
     if super::tree_induce::tree_given(text, mime, || tables.is_some()) {
@@ -91,7 +98,7 @@ fn read_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
     tables
 }
 
-fn read_parsed_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>> {
+fn read_parsed_tables(text: &str, mime: &str) -> Option<Vec<ReadTable>> {
     let parsed = structured_ext::detect_and_parse_extended(text, mime)?;
     let prose = parsed.prose.iter().any(|&(s, e)| {
         text.chars()
@@ -102,11 +109,11 @@ fn read_parsed_tables(text: &str, mime: &str) -> Option<Vec<(Vec<String>, Body)>
     if prose {
         return None;
     }
-    let tables: Vec<(Vec<String>, Body)> = parsed
+    let tables: Vec<ReadTable> = parsed
         .tables
         .into_iter()
         .filter(|t| !t.headers.is_empty())
-        .map(|t| (t.headers.clone(), Body::Parsed(t)))
+        .map(|t| (t.headers.clone(), Body::Parsed(t), None))
         .collect();
     (!tables.is_empty()).then_some(tables)
 }
@@ -225,7 +232,7 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
             // Tables borrow the part's text; text joined from overlapping chunks is
             // copied for all but the last table, which takes it.
             let mut text = Some(text);
-            for (k, (headers, body)) in tables.into_iter().enumerate() {
+            for (k, (headers, body, unit)) in tables.into_iter().enumerate() {
                 let text = match text.as_ref() {
                     Some(Cow::Borrowed(s)) => Cow::Borrowed(*s),
                     Some(Cow::Owned(_)) if k + 1 == n_tables => text.take().unwrap_or_default(),
@@ -243,6 +250,7 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
                     locator: p.locator.as_ref(),
                     headers,
                     body,
+                    unit,
                 });
             }
         }
@@ -460,6 +468,12 @@ struct Plan {
     name_col: NameCol,
     /// Property key and type per column; `None` for the name column.
     props: Vec<Option<(String, Datatype)>>,
+    /// Per column: how formatted numbers (`$1,234.56`, `12.5%`, `(20)`) are read.
+    nums: Vec<Option<NumberFormat>>,
+    /// Per column: the unit of a number column (`USD`, `%`, `천원`).
+    units: Vec<Option<String>>,
+    /// Total and footnote rows, by row number, that are no records.
+    left_out: BTreeMap<usize, LeftOut>,
     /// Column, entity type, relation type.
     dims: Vec<(usize, String, String)>,
     /// Column, target table, target column, relation type, cardinality.
@@ -529,16 +543,20 @@ fn widths(raw: &RawTable) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The profile sample of a table: at most [`PROFILE_ROWS`] rows, column-major.
-fn sample(src: &Source<'_>) -> RawTable {
+/// The profile sample of a table: at most [`PROFILE_ROWS`] rows, column-major, without its
+/// total and footnote rows, which are returned by row number. The rows past the sample are
+/// read only to find those rows.
+fn sample(src: &Source<'_>) -> (RawTable, BTreeMap<usize, LeftOut>) {
     let n = src.headers.len();
     let mut values: Vec<Vec<Option<String>>> = vec![Vec::new(); n];
     let mut rows = 0usize;
     let mut truncated = false;
+    let mut scan = RowScan::default();
     src.each_row(|row| {
+        scan.push(row);
         if rows >= PROFILE_ROWS {
             truncated = true;
-            return false;
+            return true;
         }
         for (i, col) in values.iter_mut().enumerate() {
             col.push(
@@ -551,7 +569,15 @@ fn sample(src: &Source<'_>) -> RawTable {
         rows += 1;
         true
     });
-    RawTable {
+    let left_out = scan.finish();
+    let sampled = rows;
+    for &k in left_out.keys().rev().filter(|&&k| k < sampled) {
+        for col in values.iter_mut() {
+            col.remove(k);
+        }
+        rows -= 1;
+    }
+    let raw = RawTable {
         rel_path: src.name.clone(),
         source_kind: "csv",
         columns: src.headers.clone(),
@@ -560,7 +586,55 @@ fn sample(src: &Source<'_>) -> RawTable {
         parse: Default::default(),
         rows,
         truncated,
+    };
+    (raw, left_out)
+}
+
+/// Reads columns of formatted numbers as numbers (the shared profile, which OntologyBench
+/// scores, keeps them as text) and finds each number column's unit: the one its values
+/// carry, else the one its header names (`Price (USD)`), else the one the table's title or
+/// a footnote states.
+fn number_columns(
+    src: &Source<'_>,
+    raw: &RawTable,
+    prof: &mut TableProfile,
+    left_out: &BTreeMap<usize, LeftOut>,
+) -> (Vec<Option<NumberFormat>>, Vec<Option<String>>) {
+    let stated = src.unit.clone().or_else(|| {
+        left_out.values().find_map(|l| match l {
+            LeftOut::Footnote(t) => table_rows::stated_unit(t),
+            LeftOut::Total => None,
+        })
+    });
+    let mut nums = Vec::with_capacity(raw.columns.len());
+    let mut units = Vec::with_capacity(raw.columns.len());
+    for (i, header) in raw.columns.iter().enumerate() {
+        let col = &mut prof.columns[i];
+        let fmt = (col.datatype == Datatype::String)
+            .then(|| table_rows::number_format(raw.values[i].iter().flatten().map(String::as_str)))
+            .flatten();
+        if let Some(f) = fmt {
+            col.datatype = if f.integer {
+                Datatype::Integer
+            } else {
+                Datatype::Decimal
+            };
+            debug!(table = %src.name, column = %header, unit = ?f.unit, decimal_comma = f.decimal_comma, "formatted numbers read as numbers");
+        }
+        let number = matches!(col.datatype, Datatype::Integer | Datatype::Decimal);
+        let unit = fmt
+            .and_then(|f| f.unit)
+            .or_else(|| number.then(|| table_rows::header_unit(header)).flatten())
+            .map(str::to_string)
+            .or_else(|| {
+                (number && !col.is_year && !is_key_like(header))
+                    .then(|| stated.clone())
+                    .flatten()
+            });
+        nums.push(fmt);
+        units.push(unit);
     }
+    (nums, units)
 }
 
 fn pick_name(raw: &RawTable, prof: &TableProfile, wide: &[(usize, usize)]) -> NameCol {
@@ -610,8 +684,15 @@ fn pick_name(raw: &RawTable, prof: &TableProfile, wide: &[(usize, usize)]) -> Na
 }
 
 fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
-    let raws: Vec<RawTable> = sources.iter().map(sample).collect();
-    let profiles: Vec<TableProfile> = raws.iter().map(profile::profile_table).collect();
+    let (raws, mut left_outs): (Vec<RawTable>, Vec<_>) = sources.iter().map(sample).unzip();
+    let mut profiles: Vec<TableProfile> = raws.iter().map(profile::profile_table).collect();
+    let mut numbers: Vec<_> = sources
+        .iter()
+        .zip(&raws)
+        .zip(profiles.iter_mut())
+        .zip(&left_outs)
+        .map(|(((src, raw), prof), left)| number_columns(src, raw, prof, left))
+        .collect();
     let mut plans: Vec<Plan> = Vec::with_capacity(sources.len());
     let mut types: Vec<String> = Vec::new();
     for (t, (raw, prof)) in raws.iter().zip(&profiles).enumerate() {
@@ -658,10 +739,14 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
                 None => "name".to_string(),
             })
             .collect();
+        let (nums, units) = std::mem::take(&mut numbers[t]);
         plans.push(Plan {
             row_type,
             name_col,
             props,
+            nums,
+            units,
+            left_out: std::mem::take(&mut left_outs[t]),
             dims: Vec::new(),
             fks: Vec::new(),
             targeted: Vec::new(),
@@ -883,6 +968,40 @@ fn link_provenance(
     }
 }
 
+/// Records where a left-out row was (`line 8`, `cell A8`) and, for a footnote, its text
+/// as written.
+fn note_left_out(
+    src: &Source<'_>,
+    idx: &TextIndex<'_>,
+    row: &[Option<Cell>],
+    why: &LeftOut,
+    out: &mut LeftOutRows,
+) {
+    let mut cells = row
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, c.as_ref()?)));
+    let Some((col, first)) = cells.next() else {
+        return;
+    };
+    let end = cells
+        .next_back()
+        .map_or(first.char_end, |(_, c)| c.char_end);
+    let line = idx.locate(first.char_start).1;
+    let doc = src.doc_at(idx, first.char_start, line, col);
+    let place = match (&doc.cell_range, doc.line) {
+        (Some(cell), _) if doc.sheet.is_some() => format!("cell {cell}"),
+        (_, Some(l)) => format!("line {l}"),
+        _ => format!("line {}", line + 1),
+    };
+    match why {
+        LeftOut::Total => out.totals.push(place),
+        LeftOut::Footnote(_) => out
+            .footnotes
+            .push((place, idx.slice(first.char_start, end).to_string())),
+    }
+}
+
 struct PendingFk {
     source: String,
     table: usize,
@@ -920,7 +1039,15 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
     for (t, (src, plan)) in sources.iter().zip(&plans).enumerate() {
         let idx = TextIndex::new(&src.text);
         let mut row_no = 0usize;
+        let mut at = 0usize;
+        let mut left = LeftOutRows::default();
         let repair = src.each_row(|row| {
+            let k = at;
+            at += 1;
+            if let Some(why) = plan.left_out.get(&k) {
+                note_left_out(src, &idx, row, why, &mut left);
+                return true;
+            }
             let Some((first_col, first)) = row
                 .iter()
                 .enumerate()
@@ -949,7 +1076,11 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 let (Some((key, dt)), Some(c)) = (p, cell(i)) else {
                     continue;
                 };
-                if let Some(v) = typed(c.value.trim(), *dt) {
+                let v = match &plan.nums[i] {
+                    Some(f) => f.value(&c.value),
+                    None => typed(c.value.trim(), *dt),
+                };
+                if let Some(v) = v {
                     properties.insert(key.clone(), v);
                 }
             }
@@ -1024,7 +1155,12 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             true
         });
         if let Some(w) = repair {
+            let w = w.strip_prefix("table: ").unwrap_or(&w);
             notes.push(format!("table {}: {w}", src.name));
+        }
+        if let Some(w) = left.warning(&src.name) {
+            info!(table = %src.name, totals = left.totals.len(), footnotes = left.footnotes.len(), "total and footnote rows left out");
+            notes.push(w);
         }
         if row_no == 0 {
             notes.push(format!(
@@ -1138,10 +1274,17 @@ fn build_schema(sources: &[Source<'_>], plans: &[Plan]) -> OntologySchema {
             format!("A row of table {}, induced without a model", src.name),
         );
         let def = &mut schema.entity_types[e];
-        for (key, dt) in plan.props.iter().flatten() {
-            def.properties
-                .entry(key.clone())
-                .or_insert_with(|| prop_def(type_str(*dt), false));
+        for ((key, dt), unit) in plan
+            .props
+            .iter()
+            .zip(&plan.units)
+            .filter_map(|(p, u)| Some((p.as_ref()?, u)))
+        {
+            def.properties.entry(key.clone()).or_insert_with(|| {
+                let mut p = prop_def(type_str(*dt), false);
+                p.unit = unit.clone();
+                p
+            });
         }
         if def.keys.is_empty() {
             def.keys = plan.keys.clone();
@@ -1196,7 +1339,7 @@ mod tests {
 
     fn csv_source(text: &str, name: &str) -> Source<'static> {
         let text: &'static str = Box::leak(text.to_string().into_boxed_str());
-        let (headers, body) = read_tables(text, "text/csv").unwrap().remove(0);
+        let (headers, body, unit) = read_tables(text, "text/csv").unwrap().remove(0);
         Source {
             text: Cow::Borrowed(text),
             name: name.to_string(),
@@ -1204,6 +1347,7 @@ mod tests {
             locator: None,
             headers,
             body,
+            unit,
         }
     }
 
