@@ -207,7 +207,8 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
-/// (SRT, WebVTT, SBV), RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML),
+/// (SRT, WebVTT, SBV), logs known by their lines (Apache/nginx access logs, syslog
+/// RFC 3164/5424, logfmt; a `.log` of prose still needs a schema), RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML),
 /// calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
 /// e-mail (`.eml`, `.msg`, mbox: people, messages and replies from the headers, each
 /// attachment read like a ZIP entry, the body skipped offline),

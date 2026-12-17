@@ -5,6 +5,8 @@ pub mod ffmpeg;
 pub mod image;
 pub mod locator;
 #[cfg(feature = "documents")]
+pub mod log;
+#[cfg(feature = "documents")]
 pub mod mail;
 #[cfg(feature = "documents")]
 pub mod media;
@@ -337,6 +339,9 @@ pub struct LocatedInput {
     pub file: Option<String>,
     /// Problems met while reading the input (a skipped archive entry), for the result.
     pub warnings: Vec<String>,
+    /// Notes for `meta.warnings` that lose nothing, so the result is not partial (secret
+    /// values of a log replaced).
+    pub notes: Vec<String>,
     /// Prose whose words a prebuilt part of the same file already keeps (a transcript's
     /// cue text, also in each `Utterance.text`). Offline without a schema there is
     /// nothing to read it with and nothing is lost, so it is skipped without a warning.
@@ -371,6 +376,7 @@ impl LocatedInput {
             prebuilt: None,
             file: None,
             warnings: Vec::new(),
+            notes: Vec::new(),
             restates_prebuilt: false,
             attachments: Vec::new(),
             carved: None,
@@ -383,6 +389,7 @@ impl LocatedInput {
             && self.prebuilt.is_none()
             && self.file.is_none()
             && self.warnings.is_empty()
+            && self.notes.is_empty()
             && self.attachments.is_empty()
     }
 }
@@ -488,6 +495,31 @@ pub(crate) fn parts_at(
     }
     if oa_convert::Kind::from_mime(&detected_mime) == Some(oa_convert::Kind::Mbox) {
         return mail::preprocess_mail(data, mail::MailKind::Mbox, file, cfg, walk);
+    }
+    // A log (access, syslog, logfmt): its lines are read without a model; one whose
+    // lines follow no log grammar after all is plain text.
+    if oa_convert::Kind::from_mime(&detected_mime) == Some(oa_convert::Kind::Log) {
+        let decoded = text::decode_text(data, claimed_content_type)
+            .ok_or_else(|| EngineError::InvalidMedia("input is not readable text".to_string()))?;
+        match log::preprocess_log(&decoded, file, cfg) {
+            Ok(Some(parts)) => return Ok(parts),
+            Ok(None) => {
+                tracing::info!(
+                    file = file.unwrap_or(""),
+                    "log without entries read as plain text"
+                )
+            }
+            Err(e) => {
+                tracing::info!(file = file.unwrap_or(""), error = %e, "log not read; read as plain text")
+            }
+        }
+        return plain_parts(
+            data,
+            claimed_content_type,
+            modality,
+            "text/plain".to_string(),
+            cfg,
+        );
     }
     if let Some(kind) = oa_convert::Kind::from_mime(&detected_mime) {
         let decoded = text::decode_text(data, claimed_content_type)

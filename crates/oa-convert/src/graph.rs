@@ -44,6 +44,9 @@ pub struct Graph {
     /// Things the reader skipped (a malformed line, an unknown record).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Things worth knowing that lose nothing (a secret hidden, a time kept as written).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(skip)]
     index: HashMap<String, usize>,
     #[serde(skip)]
@@ -171,6 +174,13 @@ impl Graph {
         tracing::warn!("{msg}");
         if self.warnings.len() < 50 {
             self.warnings.push(msg);
+        }
+    }
+
+    pub fn note(&mut self, msg: String) {
+        tracing::info!("{msg}");
+        if self.notes.len() < 50 {
+            self.notes.push(msg);
         }
     }
 

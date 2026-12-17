@@ -27,7 +27,8 @@ opt-level = 3
 default = ["documents"]
 # PDF, DOCX, PPTX, XLSX, HWP, HWPX, EPUB, EML, MBOX, ODT, ODS, ODP, RTF, ZIP/TAR/TAR.GZ,
 # SQLite, SQL, source code, notebooks, chat exports, calendars, contacts, feeds, BibTeX,
-# GeoJSON, GPX, KML and subtitles (SRT, WebVTT, SBV) input through the `oa-convert` crate.
+# GeoJSON, GPX, KML, subtitles (SRT, WebVTT, SBV) and logs (access, syslog, logfmt) input
+# through the `oa-convert` crate.
 documents = ["dep:oa-convert"]
 
 [lib]

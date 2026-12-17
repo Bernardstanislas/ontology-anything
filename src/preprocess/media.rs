@@ -312,7 +312,7 @@ fn graph_of(m: &MediaMeta, modality: Modality, name: &str, file: Option<&str>) -
     g
 }
 
-fn prop(t: &str) -> PropertyDef {
+pub(crate) fn prop(t: &str) -> PropertyDef {
     PropertyDef {
         prop_type: t.to_string(),
         required: false,
@@ -323,7 +323,12 @@ fn prop(t: &str) -> PropertyDef {
     }
 }
 
-fn entity(name: &str, description: &str, props: &[(&str, &str)], keys: &[&str]) -> EntityTypeDef {
+pub(crate) fn entity(
+    name: &str,
+    description: &str,
+    props: &[(&str, &str)],
+    keys: &[&str],
+) -> EntityTypeDef {
     EntityTypeDef {
         name: name.to_string(),
         description: Some(description.to_string()),
@@ -346,7 +351,12 @@ fn entity(name: &str, description: &str, props: &[(&str, &str)], keys: &[&str]) 
     }
 }
 
-fn relation(name: &str, source: &str, target: &str, description: &str) -> RelationTypeDef {
+pub(crate) fn relation(
+    name: &str,
+    source: &str,
+    target: &str,
+    description: &str,
+) -> RelationTypeDef {
     RelationTypeDef {
         name: name.to_string(),
         description: Some(description.to_string()),

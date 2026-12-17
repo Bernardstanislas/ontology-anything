@@ -23,6 +23,7 @@ pub enum ExtendedKind {
     Xml,
     Html,
     Toml,
+    Logfmt,
 }
 
 impl ExtendedKind {
@@ -36,6 +37,7 @@ impl ExtendedKind {
             ExtendedKind::Xml => "xml",
             ExtendedKind::Html => "html",
             ExtendedKind::Toml => "toml",
+            ExtendedKind::Logfmt => "logfmt",
         }
     }
 }
@@ -53,6 +55,16 @@ pub struct ParsedExtended {
 pub fn detect_and_parse_extended(text: &str, mime: &str) -> Option<ParsedExtended> {
     let mime_l = mime.to_ascii_lowercase();
     let trimmed = text.trim_start();
+
+    // 0. logfmt lines (a text sniffed as a log): each line is a row.
+    #[cfg(feature = "documents")]
+    if mime_l == crate::preprocess::log::LOGFMT_MIME {
+        return parse_logfmt_table(text).map(|t| ParsedExtended {
+            kind: ExtendedKind::Logfmt,
+            tables: vec![t],
+            prose: vec![],
+        });
+    }
 
     // 1. HTML tables
     if mime_l.contains("html")
@@ -121,6 +133,67 @@ pub fn detect_and_parse_extended(text: &str, mime: &str) -> Option<ParsedExtende
         });
     }
     None
+}
+
+/// The `key=value` lines of a logfmt text as one table: a column per key, in the order
+/// keys first appear; lines that are not logfmt are skipped (the reader counted them).
+/// Cells keep the char offsets of their values, so facts cite the line they come from.
+#[cfg(feature = "documents")]
+fn parse_logfmt_table(text: &str) -> Option<Table> {
+    use oa_convert::log::{logfmt_pairs, unescape};
+    let mut headers: Vec<String> = Vec::new();
+    let mut col: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut rows: Vec<Vec<Option<Cell>>> = Vec::new();
+    let mut ch = 0usize;
+    for line in text.split('\n') {
+        let ascii = line.is_ascii();
+        let l = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(pairs) = logfmt_pairs(l) {
+            let at = |b: usize| {
+                if ascii {
+                    ch + b
+                } else {
+                    ch + l[..b].chars().count()
+                }
+            };
+            let mut row: Vec<Option<Cell>> = vec![None; headers.len()];
+            for p in pairs {
+                let key = &l[p.key.0..p.key.1];
+                let i = match col.get(key) {
+                    Some(&i) => i,
+                    None => {
+                        headers.push(key.to_string());
+                        col.insert(key.to_string(), headers.len() - 1);
+                        headers.len() - 1
+                    }
+                };
+                if row.len() <= i {
+                    row.resize(i + 1, None);
+                }
+                let raw = &l[p.value.0..p.value.1];
+                let value = if p.quoted {
+                    unescape(raw).into_owned()
+                } else {
+                    raw.to_string()
+                };
+                row[i] = Some(Cell {
+                    value,
+                    char_start: at(p.value.0),
+                    char_end: at(p.value.1),
+                });
+            }
+            rows.push(row);
+        }
+        ch += if ascii {
+            line.len()
+        } else {
+            line.chars().count()
+        } + 1;
+    }
+    for r in &mut rows {
+        r.resize(headers.len(), None);
+    }
+    (!rows.is_empty()).then_some(Table { headers, rows })
 }
 
 // ---------------------------------------------------------------------------

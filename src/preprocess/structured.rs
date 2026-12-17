@@ -339,6 +339,7 @@ pub fn preprocess_structured(
         );
         part.prebuilt = Some(prebuilt);
         part.warnings = out.graph.warnings.clone();
+        part.notes = out.graph.notes.clone();
         parts.push(part);
     }
     if !out.prose.is_empty() {

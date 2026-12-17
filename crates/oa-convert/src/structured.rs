@@ -1,6 +1,6 @@
 //! Structured text inputs whose facts are read without a model: source code, Jupyter
 //! notebooks, chat exports (Slack, Discord, KakaoTalk, WhatsApp), iCalendar, vCard,
-//! GeoJSON, GPX and subtitles (SRT, WebVTT, SBV). [`sniff_text`] tells them apart by content (code by its MIME type
+//! GeoJSON, GPX, subtitles (SRT, WebVTT, SBV) and logs (access, syslog, logfmt). [`sniff_text`] tells them apart by content (code by its MIME type
 //! or extension), and [`extract`] reads one into a [`Graph`].
 
 use tracing::{debug, info};
@@ -82,7 +82,13 @@ pub enum Kind {
     BibTex,
     /// SubRip, WebVTT or YouTube SBV subtitles and meeting transcripts.
     Subtitle,
+    /// Apache/nginx access logs, syslog (RFC 3164, RFC 5424) and logfmt, known by content.
+    Log,
 }
+
+/// The MIME type of a text found to be a log file. `.log` itself is plain text: only a
+/// file whose lines follow a log grammar is read as a log.
+pub const LOG_MIME: &str = "text/x-log";
 
 /// File extensions of each kind, with the MIME type the engine uses for it.
 pub const EXTENSIONS: &[(&str, &str)] = &[
@@ -158,6 +164,7 @@ impl Kind {
             Kind::Feed => "application/rss+xml",
             Kind::BibTex => "application/x-bibtex",
             Kind::Subtitle => "text/vtt",
+            Kind::Log => LOG_MIME,
         }
     }
 
@@ -180,6 +187,7 @@ impl Kind {
             Kind::Feed => "feed",
             Kind::BibTex => "bibtex",
             Kind::Subtitle => "subtitle",
+            Kind::Log => "log",
         }
     }
 
@@ -229,6 +237,7 @@ impl Kind {
             | "application/x-srt"
             | "text/srt"
             | "text/x-sbv" => Kind::Subtitle,
+            LOG_MIME => Kind::Log,
             _ => return None,
         })
     }
@@ -293,6 +302,9 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
             Some(Kind::Kml)
         } else if crate::feed::sniff_feed(head) {
             Some(Kind::Feed)
+        } else if plain && crate::log::sniff(head) {
+            // `<34>1 2003-10-11T22:14:15Z host app ...` (RFC 5424) or `<13>Oct 10 ...`.
+            Some(Kind::Log)
         } else {
             None
         }
@@ -302,7 +314,7 @@ pub fn sniff_text(text: &str, claimed: Option<&str>) -> Option<Kind> {
         } else if crate::bibtex::sniff_bibtex(head) {
             Some(Kind::BibTex)
         } else {
-            crate::chat::sniff_text(head)
+            crate::chat::sniff_text(head).or_else(|| crate::log::sniff(head).then_some(Kind::Log))
         }
     } else {
         None
@@ -359,6 +371,7 @@ pub fn extract(text: &str, kind: Kind, file: Option<&str>) -> crate::Result<Extr
         Kind::Feed => crate::feed::convert(text, file)?,
         Kind::BibTex => crate::bibtex::convert(text)?,
         Kind::Subtitle => crate::subtitle::convert(text, file)?,
+        Kind::Log => crate::log::convert(text, file)?,
     };
     if let Some(f) = file.filter(|f| !f.is_empty()) {
         out.graph.set_file(f);

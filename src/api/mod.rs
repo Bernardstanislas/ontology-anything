@@ -974,6 +974,7 @@ impl OntologyEngine {
                 ir.meta.partial = true;
                 ir.meta.warnings.append(&mut part.warnings);
             }
+            ir.meta.warnings.append(&mut part.notes);
             // Later parts reuse the schema the first one used or induced.
             if options.ontology_schema.is_none() && i + 1 < n_parts && !deterministic {
                 options.ontology_schema = Some(ir.schema.clone());
