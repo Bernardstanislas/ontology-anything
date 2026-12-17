@@ -28,6 +28,44 @@ use crate::schema::ExtractionOptions;
 use crate::serializer::json_bytes::{self, MetaEdit};
 use crate::serializer::serialize_ir_bytes_consuming_with_options;
 
+/// What one extraction reads: one upload, or several files read as one input.
+enum Payload {
+    One(Bytes),
+    /// Relative path and bytes of each file.
+    #[cfg(feature = "documents")]
+    Files(Vec<(String, Bytes)>),
+}
+
+impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Payload::One(b) => b.len(),
+            #[cfg(feature = "documents")]
+            Payload::Files(f) => f.iter().map(|(_, b)| b.len()).sum(),
+        }
+    }
+
+    /// BLAKE3 of the upload; for files, of each path and its bytes, length-prefixed so
+    /// no two different sets of files hash alike, nor files like a single upload.
+    fn hash(&self) -> String {
+        match self {
+            Payload::One(b) => ContentCache::hash_bytes(b),
+            #[cfg(feature = "documents")]
+            Payload::Files(files) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"ontology-anything/files\0");
+                for (path, data) in files {
+                    h.update(&(path.len() as u64).to_le_bytes());
+                    h.update(path.as_bytes());
+                    h.update(&(data.len() as u64).to_le_bytes());
+                    h.update(data);
+                }
+                h.finalize().to_hex().to_string()
+            }
+        }
+    }
+}
+
 pub struct OntologyEngine {
     pub config: EngineConfig,
     pub providers: std::sync::RwLock<ProviderRegistry>,
@@ -195,7 +233,7 @@ impl OntologyEngine {
         content_type: Option<String>,
         options: ExtractionOptions,
     ) -> Result<Bytes> {
-        self.extract_sync_maybe_into(data, filename, content_type, options, None)
+        self.extract_sync_maybe_into(Payload::One(data), filename, content_type, options, None)
             .await
     }
 
@@ -216,13 +254,36 @@ impl OntologyEngine {
         options: ExtractionOptions,
         sink: SharedSink,
     ) -> Result<Bytes> {
-        self.extract_sync_maybe_into(data, filename, content_type, options, Some(sink))
+        self.extract_sync_maybe_into(
+            Payload::One(data),
+            filename,
+            content_type,
+            options,
+            Some(sink),
+        )
+        .await
+    }
+
+    /// Reads several files as one input, the way the entries of a ZIP archive are read:
+    /// tables from different files are joined by their foreign keys, and every fact's
+    /// `file` is the relative path it was given with (`sales/orders.csv`). `name` names
+    /// the input (a folder's name). With `sink`, the result is written there as
+    /// [`Self::extract_sync_json_into`] does.
+    #[cfg(feature = "documents")]
+    pub async fn extract_files_json(
+        self: &Arc<Self>,
+        files: Vec<(String, Bytes)>,
+        name: String,
+        options: ExtractionOptions,
+        sink: Option<SharedSink>,
+    ) -> Result<Bytes> {
+        self.extract_sync_maybe_into(Payload::Files(files), name, None, options, sink)
             .await
     }
 
     async fn extract_sync_maybe_into(
         self: &Arc<Self>,
-        data: Bytes,
+        data: Payload,
         filename: String,
         content_type: Option<String>,
         options: ExtractionOptions,
@@ -262,7 +323,7 @@ impl OntologyEngine {
     /// never takes a request, a job or a folder run down with it.
     async fn extract_internal(
         self: &Arc<Self>,
-        data: Bytes,
+        data: Payload,
         filename: String,
         content_type: Option<String>,
         options: ExtractionOptions,
@@ -271,7 +332,7 @@ impl OntologyEngine {
     ) -> Result<Bytes> {
         let len = data.len();
         let kind = input_kind(&filename, content_type.as_deref());
-        let content_hash = ContentCache::hash_bytes(&data);
+        let content_hash = data.hash();
         let run = self.extract_unguarded(
             data,
             filename,
@@ -309,7 +370,7 @@ impl OntologyEngine {
     #[allow(clippy::too_many_arguments)]
     async fn extract_unguarded(
         self: &Arc<Self>,
-        data: Bytes,
+        data: Payload,
         filename: String,
         content_type: Option<String>,
         options: ExtractionOptions,
@@ -335,8 +396,17 @@ impl OntologyEngine {
 
         // Fast magic-byte modality detection before heavy CPU/ffmpeg preprocessing
         // so BLAKE3 cache hits skip image resizing and video decoding entirely.
-        let (detected_modality, detected_mime) =
-            crate::preprocess::detect_modality(&data, content_type.as_deref())?;
+        let (detected_modality, detected_mime) = match &data {
+            Payload::One(data) => {
+                crate::preprocess::detect_modality(data, content_type.as_deref())?
+            }
+            // Files read together name their files in every fact, as an archive does.
+            #[cfg(feature = "documents")]
+            Payload::Files(_) => (
+                crate::ir::Modality::Text,
+                crate::preprocess::structured::ZIP_MIME.to_string(),
+            ),
+        };
 
         // BLAKE3 cache key (the content hash comes from `extract_internal`).
         let schema_hash = options
@@ -483,15 +553,22 @@ impl OntologyEngine {
         cfg_pre.no_location = options.no_location;
         let ct_owned = content_type.clone();
         let name_owned = filename.clone();
-        let parts = tokio::task::spawn_blocking(move || {
-            let res = preprocess_parts_named(
-                &data,
-                ct_owned.as_deref(),
-                Some(name_owned.as_str()).filter(|n| !n.is_empty()),
-                &cfg_pre,
-            );
-            drop(data);
-            res
+        let parts = tokio::task::spawn_blocking(move || match data {
+            Payload::One(data) => {
+                let res = preprocess_parts_named(
+                    &data,
+                    ct_owned.as_deref(),
+                    Some(name_owned.as_str()).filter(|n| !n.is_empty()),
+                    &cfg_pre,
+                );
+                drop(data);
+                res
+            }
+            // Each file's bytes are dropped once it is read.
+            #[cfg(feature = "documents")]
+            Payload::Files(files) => {
+                crate::preprocess::structured::preprocess_files(files, &cfg_pre)
+            }
         })
         .await
         .unwrap_or_else(|e| match e.try_into_panic() {
@@ -1097,7 +1174,14 @@ impl OntologyEngine {
                 )
                 .await;
 
-            let work = engine.extract_internal(data, filename, content_type, options, false, None);
+            let work = engine.extract_internal(
+                Payload::One(data),
+                filename,
+                content_type,
+                options,
+                false,
+                None,
+            );
             let outcome = tokio::select! {
                 _ = &mut cancel_rx => {
                     engine.metrics.jobs_cancelled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

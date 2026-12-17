@@ -11,6 +11,6 @@
   "tokens_out": 0,
   "ai_calls": 0,
   "route": "deterministic",
-  "source_blake3": "5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0",
+  "source_blake3": "4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db",
   "verifier": "exact"
 }

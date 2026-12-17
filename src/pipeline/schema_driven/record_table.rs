@@ -460,6 +460,16 @@ impl Builder<'_> {
                         }
                     }
                 }
+                // The referenced entity is made from the cell even when no row of its own
+                // table holds that key (`C9` in orders, not in customers). This is kept on
+                // purpose: the user's schema declares the relation, so the cell is itself
+                // the evidence that the entity exists (its provenance is that cell, nothing
+                // is made up), identity resolution merges it into the full row when one is
+                // read, and it matches `create_missing_refs` (default true), under which the
+                // store creates a referenced row that is missing. The schema-less table path
+                // differs because it infers the join itself: there an unmatched value only
+                // shows the guess may be wrong, so it links nothing and says so in
+                // `meta.warnings` (`table_induce`).
                 let other = if extra_props.is_empty() {
                     self.named(ty, c)
                 } else {

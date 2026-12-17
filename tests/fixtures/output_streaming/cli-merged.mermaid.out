@@ -8,75 +8,75 @@
 %% meta.provider: offline
 %% meta.route: deterministic
 %% meta.schema_mode: auto
-%% meta.source_blake3: 5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% meta.source_blake3: 4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% meta.tokens_in: 0
 %% meta.tokens_out: 0
 %% meta.verifier: exact
-%% lineage.n_customer_df951918990f: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_df951918990f: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_df951918990f: orders.jsonl, line 1
-%% lineage.n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_city_5652c7686ba9: orders.jsonl, line 1
-%% lineage.n_customer_2cdf19d483b3: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_2cdf19d483b3: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_2cdf19d483b3: orders.jsonl, line 2
-%% lineage.n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_city_20d1420d5eb9: orders.jsonl, line 2
-%% lineage.n_customer_91b931b20791: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_91b931b20791: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_91b931b20791: orders.jsonl, line 3
-%% lineage.n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_city_3688e40dc3af: orders.jsonl, line 3
-%% lineage.n_customer_18affe59cb77: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_18affe59cb77: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_18affe59cb77: orders.jsonl, line 4
-%% lineage.n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_city_a6eb6230102b: orders.jsonl, line 4
-%% lineage.n_customer_ae3eaeac1d86: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_ae3eaeac1d86: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_ae3eaeac1d86: orders.jsonl, line 5
-%% lineage.n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_city_1ed52c41ff2e: orders.jsonl, line 5
-%% lineage.n_customer_e7f4c61f0a1f: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_e7f4c61f0a1f: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_e7f4c61f0a1f: orders.jsonl, line 6
-%% lineage.n_customer_ef53ce0f8827: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_ef53ce0f8827: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_ef53ce0f8827: orders.jsonl, line 7
-%% lineage.n_customer_6995ca9f3fb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_6995ca9f3fb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_6995ca9f3fb9: orders.jsonl, line 8
-%% lineage.n_customer_4cc72387568a: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_4cc72387568a: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_4cc72387568a: orders.jsonl, line 9
-%% lineage.n_customer_00a0314e58b1: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_00a0314e58b1: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_00a0314e58b1: orders.jsonl, line 10
-%% lineage.n_customer_3465265d320d: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_3465265d320d: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_3465265d320d: orders.jsonl, line 11
-%% lineage.n_customer_c35e6c15c2c2: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_c35e6c15c2c2: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_c35e6c15c2c2: orders.jsonl, line 12
-%% lineage.n_person_48a493f5e086: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=9553f47bdcc56fe4a9fd80081c5fcd0344bb9f2082d5b14dac88eecaa052ea43
+%% lineage.n_person_48a493f5e086: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_person_48a493f5e086: people.csv, line 2
-%% lineage.n_person_fcf21daeff89: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=9553f47bdcc56fe4a9fd80081c5fcd0344bb9f2082d5b14dac88eecaa052ea43
+%% lineage.n_person_fcf21daeff89: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_person_fcf21daeff89: people.csv, line 3
 %% lineage.n_team_1a88329f9972: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=d1283f8f9063c0187a2600e33224c49d395d06422c9c6a01ab8e9a5c0641c9c4
 %% provenance.n_team_1a88329f9972: teams.json, line 1, /teams/0; teams.json, line 1, /teams/0/team; teams.json, line 1, /teams/0/lead; teams.json, line 1, /teams/0/size
 %% lineage.n_team_c7e437f07ff3: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=d1283f8f9063c0187a2600e33224c49d395d06422c9c6a01ab8e9a5c0641c9c4
 %% provenance.n_team_c7e437f07ff3: teams.json, line 1, /teams/1; teams.json, line 1, /teams/1/team; teams.json, line 1, /teams/1/lead; teams.json, line 1, /teams/1/size
-%% lineage.n_customer_df951918990f-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_df951918990f-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_df951918990f-HAS_CITY->n_city_5652c7686ba9: orders.jsonl, line 1
-%% lineage.n_customer_2cdf19d483b3-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_2cdf19d483b3-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_2cdf19d483b3-HAS_CITY->n_city_20d1420d5eb9: orders.jsonl, line 2
-%% lineage.n_customer_91b931b20791-HAS_CITY->n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_91b931b20791-HAS_CITY->n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_91b931b20791-HAS_CITY->n_city_3688e40dc3af: orders.jsonl, line 3
-%% lineage.n_customer_18affe59cb77-HAS_CITY->n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_18affe59cb77-HAS_CITY->n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_18affe59cb77-HAS_CITY->n_city_a6eb6230102b: orders.jsonl, line 4
-%% lineage.n_customer_ae3eaeac1d86-HAS_CITY->n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_ae3eaeac1d86-HAS_CITY->n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_ae3eaeac1d86-HAS_CITY->n_city_1ed52c41ff2e: orders.jsonl, line 5
-%% lineage.n_customer_e7f4c61f0a1f-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_e7f4c61f0a1f-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_e7f4c61f0a1f-HAS_CITY->n_city_5652c7686ba9: orders.jsonl, line 6
-%% lineage.n_customer_ef53ce0f8827-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_ef53ce0f8827-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_ef53ce0f8827-HAS_CITY->n_city_20d1420d5eb9: orders.jsonl, line 7
-%% lineage.n_customer_6995ca9f3fb9-HAS_CITY->n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_6995ca9f3fb9-HAS_CITY->n_city_3688e40dc3af: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_6995ca9f3fb9-HAS_CITY->n_city_3688e40dc3af: orders.jsonl, line 8
-%% lineage.n_customer_4cc72387568a-HAS_CITY->n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_4cc72387568a-HAS_CITY->n_city_a6eb6230102b: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_4cc72387568a-HAS_CITY->n_city_a6eb6230102b: orders.jsonl, line 9
-%% lineage.n_customer_00a0314e58b1-HAS_CITY->n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_00a0314e58b1-HAS_CITY->n_city_1ed52c41ff2e: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_00a0314e58b1-HAS_CITY->n_city_1ed52c41ff2e: orders.jsonl, line 10
-%% lineage.n_customer_3465265d320d-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_3465265d320d-HAS_CITY->n_city_5652c7686ba9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_3465265d320d-HAS_CITY->n_city_5652c7686ba9: orders.jsonl, line 11
-%% lineage.n_customer_c35e6c15c2c2-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=5cc5a3a4dea8df40260aa08fc14bffaebcf0a1289948e75040a7aa3353c105f0
+%% lineage.n_customer_c35e6c15c2c2-HAS_CITY->n_city_20d1420d5eb9: accepted_by=symbolic_parser; strategy=grounded_v17; models=deterministic; source_blake3=4de28c7f8e5edbd265c57d467d4877b59b74a053181ef4762ab6d470b35c83db
 %% provenance.n_customer_c35e6c15c2c2-HAS_CITY->n_city_20d1420d5eb9: orders.jsonl, line 12
 graph LR
   n_customer_df951918990f["Cust 1 #quot;q#quot; #lt;&#gt;<br/><i>Customer</i>"]

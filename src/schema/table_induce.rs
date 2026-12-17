@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::ir::{
     stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance, Relation,
@@ -1002,12 +1002,58 @@ fn note_left_out(
     }
 }
 
+/// At most this many values a foreign-key warning quotes.
+const MAX_UNMATCHED_EXAMPLES: usize = 3;
+
+/// The foreign-key values of one column that no row of the target table holds.
+#[derive(Default)]
+struct Unmatched {
+    /// Rows whose value matched nothing: links left out.
+    refs: usize,
+    /// Distinct values, as keys are compared.
+    distinct: HashSet<String>,
+    /// Where the first [`MAX_UNMATCHED_EXAMPLES`] distinct values are (chars).
+    examples: Vec<(usize, usize)>,
+}
+
+impl Unmatched {
+    /// One more row whose value (`key` as compared, at `at` in its text) matched nothing.
+    fn add(&mut self, key: String, at: (usize, usize)) {
+        self.refs += 1;
+        if self.distinct.insert(key) && self.examples.len() < MAX_UNMATCHED_EXAMPLES {
+            self.examples.push(at);
+        }
+    }
+
+    /// `orders.customer_id: 1 value without a matching row in customers (C9)`; a value
+    /// on several rows counts once per row, as each is a link left out.
+    fn warning(&self, table: &str, column: &str, target: &str, examples: &[&str]) -> String {
+        let n = self.refs;
+        let more = if self.distinct.len() > examples.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        format!(
+            "{table}.{column}: {n} value{} without a matching row in {target} ({}{more})",
+            if n == 1 { "" } else { "s" },
+            examples.join(", ")
+        )
+    }
+}
+
 struct PendingFk {
     source: String,
+    /// The table and column the value is in, for the warning when no row matches it.
+    from: (usize, usize),
+    /// Where the value is in its table's text (chars), to quote it in that warning: kept
+    /// as offsets, not a copy, since nearly every value finds its row.
+    at: (usize, usize),
     table: usize,
     col: usize,
     key: String,
-    rel: String,
+    /// Which of the source table's foreign keys: its relation type is named there.
+    fk: usize,
     prov: Provenance,
 }
 
@@ -1035,6 +1081,9 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
     let mut key_maps: Vec<HashMap<(usize, String), String>> =
         (0..sources.len()).map(|_| HashMap::new()).collect();
     let mut pending: Vec<PendingFk> = Vec::new();
+    // Foreign-key values met, and those no row of the target table holds.
+    let mut refs = 0usize;
+    let mut unresolved: BTreeMap<(usize, usize, usize), Unmatched> = BTreeMap::new();
 
     for (t, (src, plan)) in sources.iter().zip(&plans).enumerate() {
         let idx = TextIndex::new(&src.text);
@@ -1141,14 +1190,33 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 let prov = link_provenance(src, &idx, name_cell, c, line, *i);
                 facts.add_relation(rel, &row_id, &dim_id, prov);
             }
-            for (i, to, k, rel, _) in &plan.fks {
+            for (n, (i, to, k, rel, _)) in plan.fks.iter().enumerate() {
                 let Some(c) = cell(*i) else { continue };
+                refs += 1;
+                // A table read before this one has all its keys: the link is made now,
+                // not held with its provenance until every table is read.
+                if *to < t {
+                    let key = (*k, profile::norm_key(&c.value));
+                    match key_maps[*to].get(&key) {
+                        Some(target) => {
+                            let prov = link_provenance(src, &idx, name_cell, c, line, *i);
+                            facts.add_relation(rel, &row_id, target, prov);
+                        }
+                        None => unresolved
+                            .entry((t, *i, *to))
+                            .or_default()
+                            .add(key.1, (c.char_start, c.char_end)),
+                    }
+                    continue;
+                }
                 pending.push(PendingFk {
                     source: row_id.clone(),
+                    from: (t, *i),
+                    at: (c.char_start, c.char_end),
                     table: *to,
                     col: *k,
                     key: profile::norm_key(&c.value),
-                    rel: rel.clone(),
+                    fk: n,
                     prov: link_provenance(src, &idx, name_cell, c, line, *i),
                 });
             }
@@ -1171,17 +1239,39 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
         debug!(table = %src.name, rows = row_no, sampled = plan.rows_sampled, "table read without a model");
     }
 
-    let mut unresolved = 0usize;
+    // A value no row of the target table holds links nothing: no row is made up for it
+    // (no fact without its source), and the warning says what was left unlinked.
     for fk in pending {
-        match key_maps[fk.table].get(&(fk.col, fk.key)) {
-            Some(target) => facts.add_relation(&fk.rel, &fk.source, target, fk.prov),
-            None => unresolved += 1,
+        let key = (fk.col, fk.key);
+        match key_maps[fk.table].get(&key) {
+            Some(target) => {
+                let rel = &plans[fk.from.0].fks[fk.fk].3;
+                facts.add_relation(rel, &fk.source, target, fk.prov)
+            }
+            None => unresolved
+                .entry((fk.from.0, fk.from.1, fk.table))
+                .or_default()
+                .add(key.1, fk.at),
         }
     }
-    if unresolved > 0 {
-        debug!(
-            unresolved,
-            "foreign key values without a matching row skipped"
+    let unmatched: usize = unresolved.values().map(|u| u.refs).sum();
+    for ((t, col, to), u) in &unresolved {
+        let column = sources[*t].headers.get(*col).map_or("", |h| h.trim());
+        warn!(table = %sources[*t].name, column, target = %sources[*to].name, refs = u.refs, values = u.distinct.len(), "foreign key values without a matching row left unlinked");
+        let idx = TextIndex::new(&sources[*t].text);
+        let examples: Vec<&str> = u
+            .examples
+            .iter()
+            .map(|&(s, e)| idx.slice(s, e).trim().trim_matches('"').trim())
+            .collect();
+        notes.push(u.warning(&sources[*t].name, column, &sources[*to].name, &examples));
+    }
+    if refs > 0 {
+        info!(
+            foreign_keys = plans.iter().map(|p| p.fks.len()).sum::<usize>(),
+            links = refs - unmatched,
+            unmatched,
+            "foreign keys between tables resolved"
         );
     }
 
