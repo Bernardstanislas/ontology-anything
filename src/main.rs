@@ -210,6 +210,12 @@ struct ExtractArgs {
     /// Source URI or URL (used by auto_ontology_mcp for revision deduplication)
     #[arg(long, value_name = "URI")]
     source_uri: Option<String>,
+    /// Your Obsidian vault. A note inside it is written with its path in the vault as
+    /// auto_ontology_mcp `source.original` (kind `note`), so auto-ontology-mcp's
+    /// `index_vault` does not index it a second time, and its links resolve against the
+    /// vault's notes. Without it, `AUTO_ONTOLOGY_VAULT` is used when it holds the input
+    #[arg(long, value_name = "DIR")]
+    vault_root: Option<PathBuf>,
     /// Conflict policy for auto_ontology_mcp `records[]` batches (`update`, `skip`, `error`, `flag`)
     #[arg(long, value_enum, ignore_case = true)]
     on_conflict: Option<CliOnConflict>,
@@ -559,13 +565,33 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         )
         .into());
     }
-    if args.offline && schema.is_none() && !cli::reads_without_model(&args.file) {
+    let vault_root = if cli::is_url(&args.file.to_string_lossy()) {
+        None
+    } else {
+        cli::vault_root_for(args.vault_root.as_deref(), &args.file)?
+    };
+    // A Markdown file in the vault is a note, links or not.
+    let note_in_vault = vault_root.as_deref().and_then(|r| {
+        (args.file.is_file() && cli::is_note_file(&args.file))
+            .then(|| cli::path_in(r, &args.file))
+            .flatten()
+    });
+    if let (Some(r), None) = (vault_root.as_deref(), note_in_vault.as_deref()) {
+        if args.file.is_file() {
+            info!(vault = %r.display(), file = %args.file.display(), "input is not a note inside the vault; no source.original");
+        }
+    }
+    if args.offline
+        && schema.is_none()
+        && note_in_vault.is_none()
+        && !cli::reads_without_model(&args.file)
+    {
         return Err(
             "--offline needs --schema for prose: offline mode has no model to read it \
              with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, and tables inside \
              HTML, DOCX, PDF and other documents), nested JSON, YAML, \
              TOML and XML documents, RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, \
-             RDF/XML), databases, code, subtitles, logs (Apache/nginx access, syslog, logfmt), e-mail (.eml, .msg, mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
+             RDF/XML), databases, code, subtitles, logs (Apache/nginx access, syslog, logfmt), Obsidian notes (frontmatter or [[wikilinks]]), e-mail (.eml, .msg, mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),
         );
     }
@@ -615,6 +641,14 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         loss_report: args.loss_report,
         current_only: args.current_only,
         no_location: args.no_location,
+        vault: match (vault_root.as_deref(), note_in_vault) {
+            (Some(r), Some(path)) => Some(Arc::new(ontology_engine::config::VaultContext {
+                notes: Some(cli::vault_notes(r)),
+                path: Some(path),
+                original: true,
+            })),
+            _ => None,
+        },
         ..Default::default()
     };
 
@@ -683,7 +717,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         if args.merge {
             return extract_dir_merged(&engine, &args, options).await;
         }
-        return extract_dir(&engine, &args, options).await;
+        return extract_dir(&engine, &args, options, vault_root.as_deref()).await;
     }
 
     let stdin = args.file == Path::new("-");
@@ -1134,8 +1168,10 @@ async fn extract_dir(
     engine: &Arc<OntologyEngine>,
     args: &ExtractArgs,
     mut options: ExtractionOptions,
+    vault_root: Option<&Path>,
 ) -> AnyResult<ExitCode> {
     let files = cli::walk_inputs(&args.file)?;
+    let notes = NoteFolder::of(&args.file, &files, vault_root);
     let mut out: Box<dyn Write> = match &args.output {
         Some(path) => Box::new(std::io::BufWriter::new(
             std::fs::File::create(path)
@@ -1160,6 +1196,8 @@ async fn extract_dir(
             continue;
         };
         let content_type = args.content_type.clone().unwrap_or_else(|| ct.to_string());
+        let mut file_options = options.clone();
+        file_options.vault = notes.as_ref().and_then(|n| n.context(&path));
         let line = match std::fs::read(&path) {
             Err(e) => Err(format!("cannot read {rel}: {e}")),
             Ok(data) => {
@@ -1172,7 +1210,7 @@ async fn extract_dir(
                     bytes::Bytes::from(data),
                     name,
                     Some(content_type),
-                    options.clone(),
+                    file_options,
                     args,
                     None,
                 )
@@ -1223,6 +1261,86 @@ async fn extract_dir(
         return Ok(ExitCode::from(EXIT_PARTIAL));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The notes of a folder read one file at a time (JSON Lines): each note's links resolve
+/// against every note of the folder, or of the vault that holds it, the way they do when
+/// the folder is read together.
+struct NoteFolder {
+    /// The folder links resolve in: the vault when it holds the folder, else the folder.
+    base: PathBuf,
+    /// Every note under `base`, POSIX paths relative to it.
+    notes: Vec<String>,
+    /// `base` is the user's Obsidian vault, so a note's path in it is its original.
+    in_vault: bool,
+}
+
+impl NoteFolder {
+    /// `None` when no Markdown file of the folder is an Obsidian note and no vault
+    /// holds the folder: its Markdown files are prose as before.
+    fn of(
+        dir: &Path,
+        files: &[(PathBuf, Option<&'static str>)],
+        vault_root: Option<&Path>,
+    ) -> Option<Self> {
+        let dir = std::fs::canonicalize(dir).ok()?;
+        let vault = vault_root.filter(|v| dir.starts_with(v));
+        if vault.is_none() && !files.iter().any(|(p, _)| cli::is_obsidian_note(p)) {
+            return None;
+        }
+        let base = vault.map_or(dir, Path::to_path_buf);
+        let notes = cli::vault_notes(&base);
+        info!(base = %base.display(), notes = notes.len(), in_vault = vault.is_some(), "folder of notes: links resolve across its notes");
+        Some(NoteFolder {
+            base,
+            notes,
+            in_vault: vault.is_some(),
+        })
+    }
+
+    fn context(&self, path: &Path) -> Option<Arc<ontology_engine::config::VaultContext>> {
+        if !cli::is_note_file(path) {
+            return None;
+        }
+        let rel = cli::path_in(&self.base, path)?;
+        Some(Arc::new(ontology_engine::config::VaultContext {
+            notes: Some(self.notes.clone()),
+            path: Some(rel),
+            original: self.in_vault,
+        }))
+    }
+}
+
+/// Takes the Markdown files of a merged folder out of `files` when one of them is an
+/// Obsidian note, so they are read together and their links resolve across notes.
+fn note_bundle(
+    root: &Path,
+    files: &mut Vec<(PathBuf, Option<&'static str>)>,
+) -> Vec<(String, bytes::Bytes)> {
+    if !files.iter().any(|(p, _)| cli::is_obsidian_note(p)) {
+        return Vec::new();
+    }
+    let mut bundle = Vec::new();
+    files.retain(|(p, _)| {
+        if !cli::is_note_file(p) {
+            return true;
+        }
+        match std::fs::read(p) {
+            Ok(data) => {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                bundle.push((rel, bytes::Bytes::from(data)));
+                false
+            }
+            // Left to the per-file loop, which reports it.
+            Err(_) => true,
+        }
+    });
+    info!(notes = bundle.len(), "notes of the folder read together");
+    bundle
 }
 
 /// Stamps `file` on every locator in `ir` when unset, or replaces a bare filename with
@@ -1518,6 +1636,35 @@ async fn extract_dir_merged(
         }
     }
 
+    let note_files = note_bundle(&args.file, &mut files);
+    if !note_files.is_empty() {
+        let n = note_files.len();
+        let res = engine
+            .extract_files_json(note_files, dir_name.clone(), options.clone(), None)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<ontology_engine::ir::OntologyIR>(&bytes)
+                    .map_err(|e| e.to_string())
+            });
+        match res {
+            Ok(ir) => {
+                info!(
+                    notes = n,
+                    entities = ir.entities.len(),
+                    relations = ir.relations.len(),
+                    "notes of the folder read together"
+                );
+                ok += n;
+                irs.push(ir);
+            }
+            Err(e) => {
+                failed += n;
+                warn!(notes = n, error = %e, "notes of the folder could not be read");
+                warnings.push(format!("{n} notes not extracted ({e})"));
+            }
+        }
+    }
     for (path, ct) in files {
         let rel = path
             .strip_prefix(&args.file)

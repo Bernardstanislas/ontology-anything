@@ -203,12 +203,93 @@ pub fn walk_inputs(dir: &Path) -> Result<Vec<(PathBuf, Option<&'static str>)>> {
     Ok(out)
 }
 
+/// The environment variable auto-ontology-mcp reads the Obsidian vault folder from.
+pub const VAULT_ENV: &str = "AUTO_ONTOLOGY_VAULT";
+
+/// The Obsidian vault `input` is in: `explicit` (`--vault-root`), else
+/// [`VAULT_ENV`] when that folder holds `input`. Both come back canonical. An explicit
+/// vault that is not a folder is an error; one that does not hold `input` is kept, so
+/// the caller can say why no `source.original` was written.
+pub fn vault_root_for(explicit: Option<&Path>, input: &Path) -> Result<Option<PathBuf>> {
+    if let Some(v) = explicit {
+        let root = std::fs::canonicalize(v)
+            .ok()
+            .filter(|r| r.is_dir())
+            .ok_or_else(|| {
+                EngineError::BadRequest(format!("--vault-root {} is not a folder", v.display()))
+            })?;
+        return Ok(Some(root));
+    }
+    let Some(env) = std::env::var_os(VAULT_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let root = std::fs::canonicalize(PathBuf::from(env)).ok();
+    let input = std::fs::canonicalize(input).ok();
+    match (root, input) {
+        (Some(r), Some(i)) if i.starts_with(&r) && r.is_dir() => {
+            info!(vault = %r.display(), "{VAULT_ENV} holds the input; used as the vault");
+            Ok(Some(r))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `path` relative to `root` as a POSIX path, when `root` holds it.
+pub fn path_in(root: &Path, path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let rel = path.strip_prefix(root).ok()?;
+    let s = rel.to_string_lossy().replace('\\', "/");
+    (!s.is_empty()).then_some(s)
+}
+
+/// The Markdown notes under `root` (hidden folders such as `.obsidian/` and `.trash/`
+/// skipped), as POSIX paths relative to it, sorted: what links in the vault resolve to.
+pub fn vault_notes(root: &Path) -> Vec<String> {
+    let notes: Vec<String> = walk_inputs(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(p, _)| is_note_file(p))
+        .filter_map(|(p, _)| {
+            p.strip_prefix(root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    info!(vault = %root.display(), notes = notes.len(), "vault notes listed");
+    notes
+}
+
+/// True for a `.md` or `.markdown` file name.
+pub fn is_note_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// True when the file at `path` is a Markdown note Obsidian would show with links or
+/// frontmatter (see [`crate::preprocess::obsidian::looks_like_note`]).
+pub fn is_obsidian_note(path: &Path) -> bool {
+    #[cfg(feature = "documents")]
+    {
+        is_note_file(path)
+            && std::fs::read(path).is_ok_and(|d| {
+                std::str::from_utf8(&d).is_ok_and(crate::preprocess::obsidian::looks_like_note)
+            })
+    }
+    #[cfg(not(feature = "documents"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// True when the file at `path` is read without a model, so `--offline` needs no
 /// schema: tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, YAML, Parquet; their schema
 /// is induced from the columns), nested JSON, YAML, TOML and XML documents (read as a
 /// tree), source code, notebooks, chat exports, subtitles and meeting transcripts
 /// (SRT, WebVTT, SBV), logs known by their lines (Apache/nginx access logs, syslog
-/// RFC 3164/5424, logfmt; a `.log` of prose still needs a schema), RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML),
+/// RFC 3164/5424, logfmt; a `.log` of prose still needs a schema), Obsidian notes
+/// (Markdown with frontmatter or `[[wikilinks]]`), RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML),
 /// calendars, contacts, GeoJSON, GPX, ZIP archives (whose prose files are skipped offline),
 /// e-mail (`.eml`, `.msg`, mbox: people, messages and replies from the headers, each
 /// attachment read like a ZIP entry, the body skipped offline),
@@ -314,6 +395,13 @@ fn bytes_read_without_model(
         .is_some()
     {
         debug!("offline input check: declared JSON that does not read; the engine says why");
+        return true;
+    }
+    // An Obsidian note: notes, links and sections are read without a model.
+    if crate::preprocess::obsidian::is_markdown(&mime, name)
+        && std::str::from_utf8(data).is_ok_and(crate::preprocess::obsidian::looks_like_note)
+    {
+        debug!("offline input check: obsidian note");
         return true;
     }
     if let Some(syntax) = crate::preprocess::rdf::sniff_bytes(data, ct, &mime) {

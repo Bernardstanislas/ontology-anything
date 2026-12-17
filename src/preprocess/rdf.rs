@@ -1088,6 +1088,9 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
         schema, &entities, &relations, &types, &ids, triples, &rel_names,
     );
     Prebuilt {
+        passages: Vec::new(),
+        source_kind: None,
+        original: None,
         entities,
         relations,
         schema: Some(schema),

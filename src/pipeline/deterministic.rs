@@ -287,6 +287,7 @@ pub fn prebuilt_ir(
     let started = std::time::Instant::now();
     let (mut entities, mut relations) = (p.entities, p.relations);
     let (induced, mut notes) = (p.schema, p.notes);
+    let (passages, source_kind, original) = (p.passages, p.source_kind, p.original);
     let (before_e, before_r) = (entities.len(), relations.len());
     let mut ext = ProposedExtensions::default();
     let mut held: Vec<HeldFact> = Vec::new();
@@ -563,10 +564,11 @@ pub fn prebuilt_ir(
                 .source_title
                 .clone()
                 .unwrap_or_else(|| file.to_string()),
-            kind: "structured".to_string(),
+            kind: source_kind.unwrap_or_else(|| "structured".to_string()),
+            original,
             ..SourceMetadata::default()
         },
-        passages: Vec::new(),
+        passages,
         glossary: Vec::new(),
         held,
     };

@@ -320,6 +320,7 @@ impl GroundedV15Strategy {
                 route: Some(Route::Small.as_str().to_string()),
             },
             source: SourceMetadata {
+                original: None,
                 blake3: Default::default(),
                 tags: Default::default(),
                 title: options
@@ -2117,6 +2118,7 @@ impl GroundedV15Strategy {
                                 route: Some(Route::Small.as_str().to_string()),
                             },
                             source: SourceMetadata {
+                                original: None,
                                 blake3: Default::default(),
                                 tags: Default::default(),
                                 title: options
