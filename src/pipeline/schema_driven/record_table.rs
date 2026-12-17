@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 use super::{
-    decimal_comma_column, fold, normalize_properties, parse_number, read_number, temporal_kind,
-    SchemaIndex,
+    decimal_comma_column, declared_unit, fold, normalize_properties_in, parse_number, read_number,
+    temporal_kind, ContextUnits, SchemaIndex,
 };
 use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{Entity, HeldFact, HeldReason, Modality, Provenance, Relation};
@@ -32,7 +32,8 @@ use crate::pipeline::grounded_v2::structured::header_match::{
 };
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
 use crate::pipeline::grounded_v3::structured_ext;
-use crate::schema::table_rows::{is_total_label, LeftOut, LeftOutRows, RowScan};
+use crate::schema::table_rows::{self, is_total_label, LeftOut, LeftOutRows, RowScan};
+use crate::schema::units;
 use crate::schema::{EntityTypeDef, OntologySchema, SchemaMode};
 
 /// What the record tables of one text yield.
@@ -271,6 +272,12 @@ enum CellRead {
 /// text and the declared type decides (a date the calendar lacks is left out).
 fn cell_value(c: &Cell, read: CellRead) -> Value {
     match read {
+        // A unit beside the digits (`3,5 kg`) stays for the declared unit to read.
+        CellRead::DecimalComma
+            if units::read_measure(&c.value, true).is_some_and(|m| m.unit.is_some()) =>
+        {
+            Value::String(c.value.clone())
+        }
         CellRead::DecimalComma => match read_number(&c.value, true) {
             Some((n, _)) => serde_json::json!(n),
             None => Value::String(c.value.clone()),
@@ -300,9 +307,26 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn entity(&mut self, ty: &str, raw: Map<String, Value>, prov: Provenance) -> String {
+        self.entity_in(ty, raw, prov, &ContextUnits::new())
+    }
+
+    /// [`Self::entity`] with the units the columns' headers or the table's title give.
+    fn entity_in(
+        &mut self,
+        ty: &str,
+        raw: Map<String, Value>,
+        prov: Provenance,
+        context: &ContextUnits,
+    ) -> String {
         let def = self.idx.entity_type(ty);
-        let (props, rejects) =
-            normalize_properties(self.idx, ty, def.map(|d| &d.properties), raw, self.mode);
+        let (props, rejects) = normalize_properties_in(
+            self.idx,
+            ty,
+            def.map(|d| &d.properties),
+            raw,
+            self.mode,
+            context,
+        );
         let name = props
             .get("name")
             .and_then(Value::as_str)
@@ -365,7 +389,14 @@ impl Builder<'_> {
         });
     }
 
-    fn record_table(&mut self, t: &Table, row_ty: &str, cols: &[Col], chars: &[char]) {
+    fn record_table(
+        &mut self,
+        t: &Table,
+        row_ty: &str,
+        cols: &[Col],
+        chars: &[char],
+        title_unit: Option<&str>,
+    ) {
         let def = self.idx.entity_type(row_ty);
         let keys: Vec<String> = def.map(|d| d.keys.clone()).unwrap_or_default();
         let (mut rows, mut totals) = (0usize, 0usize);
@@ -405,6 +436,47 @@ impl Builder<'_> {
             })
             .collect();
         let left_out = RowScan::over(&t.rows);
+        let footnote_unit = left_out.values().find_map(|l| match l {
+            LeftOut::Footnote(text) => table_rows::stated_unit(text),
+            LeftOut::Total => None,
+        });
+        let stated = title_unit.map(str::to_string).or(footnote_unit);
+        // Per column: the unit its header names (`Weight (g)`), else the one the title or
+        // a footnote states when it measures what the property declares.
+        let col_units: Vec<Option<(&str, String)>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let (owner, prop) = match col {
+                    Col::Prop(p) => (def, p),
+                    Col::EntityProp { owner_col, prop } => match &cols[*owner_col] {
+                        Col::Entity { ty, .. } => (self.idx.entity_type(ty), prop),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let declared = owner
+                    .and_then(|d| d.properties.get(prop))
+                    .and_then(declared_unit)?;
+                let header = t.headers.get(i).map(String::as_str).unwrap_or("");
+                let unit = units::header_unit(header)
+                    .map(|u| u.symbol.to_string())
+                    .or_else(|| {
+                        let s = stated.as_deref()?;
+                        units::lookup(s)
+                            .filter(|u| u.dim == declared.dim)
+                            .map(|_| s.to_string())
+                    })?;
+                info!(column = %header, property = %prop, unit = %unit, declared = declared.symbol, "column unit read from its header or the table title");
+                Some((prop.as_str(), unit))
+            })
+            .collect();
+        let row_context: ContextUnits = cols
+            .iter()
+            .zip(&col_units)
+            .filter(|(c, _)| matches!(c, Col::Prop(_)))
+            .filter_map(|(_, u)| u.as_ref().map(|(p, u)| (p.to_string(), u.clone())))
+            .collect();
         let mut left = LeftOutRows::default();
         for (k, row) in t.rows.iter().enumerate() {
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
@@ -463,7 +535,7 @@ impl Builder<'_> {
             let anchor = name_cell.or(key_cells.first().copied()).unwrap_or(used[0]);
             let mut prov = cell_prov(anchor);
             prov.evidence = row_prov(chars, &used).evidence;
-            let row_id = self.entity(row_ty, raw, prov);
+            let row_id = self.entity_in(row_ty, raw, prov, &row_context);
             rows += 1;
             let mut ref_entities: Vec<(usize, &str, String, &Cell)> = Vec::new();
             for (i, col) in cols.iter().enumerate() {
@@ -472,11 +544,15 @@ impl Builder<'_> {
                 };
                 // Collect wide-row properties owned by this referenced entity column.
                 let mut extra_props: Vec<(&str, &Cell, CellRead)> = Vec::new();
+                let mut ref_context = ContextUnits::new();
                 for (j, other_col) in cols.iter().enumerate() {
                     if let Col::EntityProp { owner_col, prop } = other_col {
                         if *owner_col == i {
                             if let Some(pc) = cell(j) {
                                 extra_props.push((prop.as_str(), pc, reads[j]));
+                            }
+                            if let Some((p, u)) = &col_units[j] {
+                                ref_context.insert(p.to_string(), u.clone());
                             }
                         }
                     }
@@ -508,7 +584,7 @@ impl Builder<'_> {
                     }
                     let mut ref_prov = cell_prov(c);
                     ref_prov.evidence = row_prov(chars, &ref_cells).evidence;
-                    self.entity(ty, ref_raw, ref_prov)
+                    self.entity_in(ty, ref_raw, ref_prov, &ref_context)
                 };
                 if let Some((rel, row_is_source)) = rel {
                     let prov = row_prov(chars, &[anchor, c]);
@@ -915,11 +991,14 @@ pub(super) fn extract(
         out: TableFacts::default(),
         next: 0,
     };
+    let mut prev_end = 0usize;
     for (((t, spans), plan), pivot) in tables.iter().zip(&plans).zip(&pivots) {
         let span = spans.first().copied().unwrap_or_else(|| table_span(t));
+        let title_unit = stated_unit_above(&chars, prev_end, span.0);
+        prev_end = prev_end.max(spans.last().map_or(span.1, |s| s.1));
         match plan {
             Some((ty, cols, unmatched)) => {
-                b.record_table(t, ty, cols, &chars);
+                b.record_table(t, ty, cols, &chars, title_unit.as_deref());
                 b.out.tables_mapped += 1;
                 // Strict mode leaves these columns out; other modes keep them as
                 // undeclared properties.
@@ -953,6 +1032,23 @@ pub(super) fn extract(
     prose.sort();
     b.out.prose = prose;
     Some(b.out)
+}
+
+/// The unit a title or note line above a table states (`(단위: g)`, `Unit: kg`): the
+/// lines between the end of the table before it (`from`) and its first cell (`to`), the
+/// nearest six of them.
+fn stated_unit_above(chars: &[char], from: usize, to: usize) -> Option<String> {
+    let (from, to) = (from.min(chars.len()), to.min(chars.len()));
+    if from >= to {
+        return None;
+    }
+    let above: String = chars[from..to].iter().collect();
+    above
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .find_map(table_rows::stated_unit)
 }
 
 /// Char range a table's cells cover.
