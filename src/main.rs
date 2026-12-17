@@ -540,6 +540,13 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     } else {
         schema
     };
+    if cli::is_blank_file(&args.file) {
+        return Err(format!(
+            "empty file: {} holds no data to extract",
+            args.file.display()
+        )
+        .into());
+    }
     if args.offline && schema.is_none() && !cli::reads_without_model(&args.file) {
         return Err(
             "--offline needs --schema for prose: offline mode has no model to read it \

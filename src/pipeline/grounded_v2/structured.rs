@@ -62,6 +62,14 @@ pub fn detect_and_parse(text: &str, mime: &str) -> Option<ParsedStructured> {
             }
         }
     }
+    // Lines most of which are JSON objects, some broken or cut off, are JSON Lines: never
+    // cut on commas as a CSV guess would.
+    if (mime.contains("ndjson") || mime.contains("jsonl") || trimmed.starts_with('{'))
+        && jsonl_lines(text).is_some_and(|l| l.skipped > 0)
+    {
+        tracing::debug!("JSON Lines with broken lines not read as a table; no CSV guess");
+        return None;
+    }
     if mime.contains("yaml")
         || mime.contains("yml")
         || trimmed.starts_with("---\n")
@@ -165,10 +173,35 @@ pub fn parse_csv(text: &str) -> Option<Table> {
 /// that a table cell cannot hold. `None` when `text` is no such table or was read as
 /// written.
 pub fn table_warning(text: &str, mime: &str) -> Option<String> {
-    match (csv_warning(text, mime), nested_warning(text, mime)) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
+    let parts: Vec<String> = [
+        jsonl_warning(text, mime),
+        csv_warning(text, mime),
+        nested_warning(text, mime),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// JSON Lines read as a table with broken or cut-off lines skipped: how many and which
+/// (the first [`MAX_SKIPPED_NAMED`] line numbers), never their text.
+fn jsonl_warning(text: &str, mime: &str) -> Option<String> {
+    if detect_and_parse(text, mime)?.kind != StructuredKind::Jsonl {
+        return None;
     }
+    let l = jsonl_lines(text)?;
+    if l.skipped == 0 {
+        return None;
+    }
+    let s = if l.skipped == 1 { "" } else { "s" };
+    let named: Vec<String> = l.skipped_lines.iter().map(usize::to_string).collect();
+    let more = if l.skipped > named.len() { ", ..." } else { "" };
+    Some(format!(
+        "jsonl: {} broken or cut-off line{s} skipped (line{s} {}{more}); the other lines were read",
+        l.skipped,
+        named.join(", ")
+    ))
 }
 
 /// The CSV/TSV part of [`table_warning`]: rows and headers repaired, as counts.
@@ -236,8 +269,8 @@ fn nested_warning(text: &str, mime: &str) -> Option<String> {
         StructuredKind::Json => root(serde_json::from_str(text).ok()?, &mut lost),
         StructuredKind::Yaml => root(serde_yaml::from_str(text).ok()?, &mut lost),
         StructuredKind::Jsonl => {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                rows_in("", &serde_json::from_str::<Value>(line).ok()?, &mut lost);
+            for (v, _) in jsonl_lines(text)?.items {
+                rows_in("", &v, &mut lost);
             }
         }
         _ => return None,
@@ -418,20 +451,64 @@ pub fn parse_json(text: &str) -> Option<ParsedStructured> {
     })
 }
 
-/// Parses newline-delimited JSON (JSONL / NDJSON): one JSON object per non-empty line.
-pub fn parse_jsonl(text: &str) -> Option<ParsedStructured> {
+/// Line numbers of skipped JSON Lines named in a warning.
+const MAX_SKIPPED_NAMED: usize = 10;
+
+/// The objects of a JSON Lines text, each with the char offset of its line.
+struct JsonlLines {
+    items: Vec<(Value, usize)>,
+    /// Non-empty lines that are not a JSON object (broken, or cut off while written).
+    skipped: usize,
+    skipped_lines: Vec<usize>,
+}
+
+/// Reads JSON Lines, skipping lines that are not a JSON object. `None` unless most
+/// non-empty lines are objects.
+fn jsonl_lines(text: &str) -> Option<JsonlLines> {
     let mut items = Vec::new();
-    for line in text.lines() {
+    let mut skipped = 0usize;
+    let mut skipped_lines = Vec::new();
+    let mut chars_at = 0usize;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let start = chars_at;
+        chars_at += line.chars().count();
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(t).ok()?;
-        if !v.is_object() {
-            return None;
+        match serde_json::from_str::<Value>(t) {
+            Ok(v) if v.is_object() => items.push((v, start)),
+            _ => {
+                skipped += 1;
+                if skipped_lines.len() < MAX_SKIPPED_NAMED {
+                    skipped_lines.push(n + 1);
+                }
+            }
         }
-        items.push(v);
     }
+    if items.is_empty() || items.len() <= skipped {
+        return None;
+    }
+    if skipped > 0 {
+        tracing::debug!(
+            lines_read = items.len(),
+            skipped,
+            "JSON Lines table: broken or cut-off lines skipped"
+        );
+    }
+    Some(JsonlLines {
+        items,
+        skipped,
+        skipped_lines,
+    })
+}
+
+/// Parses newline-delimited JSON (JSONL / NDJSON): one JSON object per non-empty line.
+/// Broken or cut-off lines are skipped when most lines read ([`table_warning`] says so).
+pub fn parse_jsonl(text: &str) -> Option<ParsedStructured> {
+    let lines = jsonl_lines(text)?;
+    let repaired = lines.skipped > 0;
+    let (items, line_starts): (Vec<Value>, Vec<usize>) = lines.items.into_iter().unzip();
     if items.len() < 2 {
         return None;
     }
@@ -456,7 +533,11 @@ pub fn parse_jsonl(text: &str) -> Option<ParsedStructured> {
     }
     let mut cursor = 0usize;
     let mut rows = Vec::with_capacity(items.len());
-    for it in &items {
+    for (it, &line_start) in items.iter().zip(&line_starts) {
+        // A skipped line's text is never quoted for the next row's values.
+        if repaired {
+            cursor = cursor.max(line_start);
+        }
         let mut row: Vec<Option<Cell>> = vec![None; headers.len()];
         let mut row_end = cursor;
         let mut leaves = Vec::new();

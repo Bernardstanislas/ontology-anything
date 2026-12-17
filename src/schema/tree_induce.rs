@@ -166,6 +166,31 @@ pub struct Doc {
     root: Node,
     /// Why the document was read in part only (alias or depth limits), for the result.
     limits: Vec<String>,
+    /// What a lenient JSON or JSON Lines read repaired or left out (broken lines, `NaN`,
+    /// duplicate keys, a cut-off end), as counts and line numbers, never values. A repaired
+    /// document is read as a tree, so these reach the result's warnings.
+    repairs: Vec<String>,
+}
+
+impl Doc {
+    fn new(fmt: Format, root: Node, limits: Vec<String>) -> Self {
+        Doc {
+            fmt,
+            root,
+            limits,
+            repairs: Vec::new(),
+        }
+    }
+
+    fn json(fmt: Format, read: JsonRead) -> Self {
+        let repairs = read.warnings(fmt);
+        Doc {
+            fmt,
+            root: read.root,
+            limits: Vec::new(),
+            repairs,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -217,6 +242,17 @@ fn detect_format(text: &str, mime: &str) -> Option<Format> {
     if t.starts_with("---\n") || t.starts_with("---\r\n") {
         return Some(Format::Yaml);
     }
+    // JSON with comments (`// ...`, `/* ... */`), as VS Code settings and tsconfig files
+    // are written, when nothing declares another type.
+    if (t.starts_with("//") || t.starts_with("/*"))
+        && (m.is_empty() || m.starts_with("text/plain") || m.contains("octet"))
+    {
+        let mut p = JsonParser::new(t.as_bytes(), 0);
+        p.ws();
+        if matches!(p.peek(), Some(b'{' | b'[')) {
+            return Some(Format::Json);
+        }
+    }
     None
 }
 
@@ -226,24 +262,16 @@ pub fn parse_doc(text: &str, mime: &str) -> Option<Doc> {
     let started = Instant::now();
     let body = text.strip_prefix('\u{feff}').map_or(0, |_| 3);
     let doc = match fmt {
-        Format::Json => parse_json(text, body)
-            .map(|root| Doc {
-                fmt,
-                root,
-                limits: Vec::new(),
-            })
-            .or_else(|| {
-                parse_jsonl(text).map(|root| Doc {
-                    fmt: Format::Jsonl,
-                    root,
-                    limits: Vec::new(),
-                })
-            }),
-        Format::Jsonl => parse_jsonl(text).map(|root| Doc {
-            fmt,
-            root,
-            limits: Vec::new(),
-        }),
+        // A whole document first; then JSON Lines (one object per line, most lines
+        // reading); then what a document cut off before it closed holds up to the cut.
+        Format::Json => match read_json(text, body) {
+            Ok(read) => Some(Doc::json(fmt, read)),
+            Err(broken) => read_jsonl(text)
+                .ok()
+                .map(|read| Doc::json(Format::Jsonl, read))
+                .or_else(|| broken.cut.map(|read| Doc::json(fmt, *read))),
+        },
+        Format::Jsonl => read_jsonl(text).ok().map(|read| Doc::json(fmt, read)),
         Format::Yaml => parse_yaml(text),
         Format::Toml => parse_toml(text),
         Format::Xml => parse_xml(text),
@@ -251,6 +279,7 @@ pub fn parse_doc(text: &str, mime: &str) -> Option<Doc> {
     debug!(
         format = fmt.as_str(),
         parsed = doc.is_some(),
+        repairs = doc.as_ref().map_or(0, |d| d.repairs.len()),
         bytes = text.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "nested document parse"
@@ -274,7 +303,7 @@ fn leaf_only(n: &Node) -> bool {
 /// scalars (a JSON or YAML array, JSONL, TOML `[[records]]`, XML records without
 /// attributes). Anything nested is read as a tree instead.
 pub fn is_flat(doc: &Doc) -> bool {
-    if !doc.limits.is_empty() || doc.root.cut > 0 {
+    if !doc.limits.is_empty() || !doc.repairs.is_empty() || doc.root.cut > 0 {
         return false;
     }
     match doc.fmt {
@@ -359,6 +388,18 @@ pub fn is_tree_part(part: &LocatedInput) -> bool {
         )
 }
 
+/// [`json_error`] for a text part not already read: why a part declared as JSON or JSON
+/// Lines cannot be read at all.
+pub fn part_json_error(part: &LocatedInput) -> Option<String> {
+    if part.prebuilt.is_some() || part.input.modality != Modality::Text {
+        return None;
+    }
+    json_error(
+        &crate::pipeline::grounded_v5::borrow_full_text(&part.input),
+        &part.input.detected_mime,
+    )
+}
+
 /// True when the table parsers read the whole document, records wrapped in a key and
 /// a single flat record included (`members: [{...}]`, `{"name": ..., "role": ...}`):
 /// a schema can map its columns. Nested objects or arrays inside records are not.
@@ -366,7 +407,7 @@ fn table_whole(doc: &Doc) -> bool {
     if is_flat(doc) {
         return true;
     }
-    if !doc.limits.is_empty() || doc.root.cut > 0 {
+    if !doc.limits.is_empty() || !doc.repairs.is_empty() || doc.root.cut > 0 {
         return false;
     }
     match (doc.fmt, &doc.root.kind) {
@@ -441,30 +482,79 @@ enum Frame {
 /// An iterative JSON reader over bytes: no recursion, so nesting depth cannot overflow
 /// the stack; containers deeper than [`MAX_DEPTH`] and nodes past [`MAX_NODES`] are
 /// skipped and counted on their parent.
+///
+/// It reads what real exports write beside strict JSON: `//` and `/* */` comments are
+/// whitespace, `NaN`, `Infinity` and `-Infinity` are null (counted), a number past `f64`
+/// is kept as written, and a repeated key keeps its last value (counted). Strict JSON
+/// reads exactly as before.
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
     nodes: usize,
+    /// `NaN`, `Infinity` and `-Infinity` read as null.
+    nonfinite: usize,
+    /// Keys given again in the same object, whose earlier value was dropped.
+    dups: usize,
 }
 
-fn close(stack: &mut Vec<Frame>, end: usize) -> Option<Node> {
-    Some(match stack.pop()? {
+/// Drops all but the last entry of each key (`{"age":3,"age":4}` keeps 4, so only 4 is
+/// quoted); returns how many were dropped.
+fn dedup_keys(entries: &mut Vec<Entry>) -> usize {
+    let n = entries.len();
+    if n < 2 {
+        return 0;
+    }
+    let any = if n <= 12 {
+        (1..n).any(|j| entries[..j].iter().any(|e| e.key == entries[j].key))
+    } else {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(n);
+        !entries.iter().all(|e| seen.insert(e.key.as_str()))
+    };
+    if !any {
+        return 0;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(n);
+    let keep: Vec<bool> = entries
+        .iter()
+        .rev()
+        .map(|e| seen.insert(e.key.as_str()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut k = 0;
+    entries.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
+    n - entries.len()
+}
+
+fn close_frame(frame: Frame, end: usize, dups: &mut usize) -> Node {
+    match frame {
         Frame::Obj {
             start,
-            entries,
+            mut entries,
             cut,
             ..
-        } => Node {
-            kind: Kind::Map(entries),
-            span: (start, end),
-            cut,
-        },
+        } => {
+            *dups += dedup_keys(&mut entries);
+            Node {
+                kind: Kind::Map(entries),
+                span: (start, end),
+                cut,
+            }
+        }
         Frame::Arr { start, items, cut } => Node {
             kind: Kind::Seq(items),
             span: (start, end),
             cut,
         },
-    })
+    }
+}
+
+fn close(stack: &mut Vec<Frame>, end: usize, dups: &mut usize) -> Option<Node> {
+    Some(close_frame(stack.pop()?, end, dups))
 }
 
 /// Puts `node` in the open container; returns it when there is none (the root).
@@ -500,10 +590,42 @@ fn add_cut(stack: &mut [Frame], n: usize) {
     }
 }
 
-impl JsonParser<'_> {
+impl<'a> JsonParser<'a> {
+    fn new(b: &'a [u8], i: usize) -> Self {
+        JsonParser {
+            b,
+            i,
+            nodes: 0,
+            nonfinite: 0,
+            dups: 0,
+        }
+    }
+
+    /// Skips whitespace and comments (`// ...` to the line end, `/* ... */`); outside
+    /// strings only, so `"http://x"` stays as written.
     fn ws(&mut self) {
-        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
-            self.i += 1;
+        loop {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+            if self.b.get(self.i) != Some(&b'/') {
+                return;
+            }
+            match self.b.get(self.i + 1) {
+                Some(b'/') => {
+                    self.i = self.b[self.i..]
+                        .iter()
+                        .position(|&c| c == b'\n')
+                        .map_or(self.b.len(), |p| self.i + p);
+                }
+                Some(b'*') => {
+                    self.i = self.b[self.i + 2..]
+                        .windows(2)
+                        .position(|w| w == b"*/")
+                        .map_or(self.b.len(), |p| self.i + 2 + p + 2);
+                }
+                _ => return,
+            }
         }
     }
 
@@ -513,14 +635,20 @@ impl JsonParser<'_> {
 
     fn value(&mut self) -> Option<Node> {
         let mut stack: Vec<Frame> = Vec::new();
+        self.value_in(&mut stack)
+    }
+
+    /// Reads one value with `stack` as its open containers. On failure `self.i` is where
+    /// the failing token starts and `stack` holds what was open there.
+    fn value_in(&mut self, stack: &mut Vec<Frame>) -> Option<Node> {
         loop {
             self.ws();
             match stack.last_mut() {
                 Some(Frame::Obj { key: None, .. }) => match self.peek()? {
                     b'}' => {
                         self.i += 1;
-                        let n = close(&mut stack, self.i)?;
-                        if let Some(root) = attach(&mut stack, n) {
+                        let n = close(stack, self.i, &mut self.dups)?;
+                        if let Some(root) = attach(stack, n) {
                             return Some(root);
                         }
                         continue;
@@ -546,8 +674,8 @@ impl JsonParser<'_> {
                 Some(Frame::Arr { .. }) => match self.peek()? {
                     b']' => {
                         self.i += 1;
-                        let n = close(&mut stack, self.i)?;
-                        if let Some(root) = attach(&mut stack, n) {
+                        let n = close(stack, self.i, &mut self.dups)?;
+                        if let Some(root) = attach(stack, n) {
                             return Some(root);
                         }
                         continue;
@@ -566,7 +694,7 @@ impl JsonParser<'_> {
                     return None;
                 }
                 let n = self.skip_value()?;
-                add_cut(&mut stack, n);
+                add_cut(stack, n);
                 continue;
             }
             self.nodes += 1;
@@ -592,10 +720,78 @@ impl JsonParser<'_> {
                 }
                 _ => self.scalar()?,
             };
-            if let Some(root) = attach(&mut stack, node) {
+            if let Some(root) = attach(stack, node) {
                 return Some(root);
             }
         }
+    }
+
+    /// True when the read failed only because the input ended: what is left from the
+    /// failing token is nothing, an unclosed string, or the start of a literal or number.
+    fn ended_early(&self) -> bool {
+        let rest = self.b.get(self.i..).unwrap_or_default().trim_ascii();
+        let Some(&first) = rest.first() else {
+            return true;
+        };
+        if first == b'"' {
+            let mut j = 1;
+            while j < rest.len() {
+                match rest[j] {
+                    b'"' => return false,
+                    b'\\' => j += 2,
+                    _ => j += 1,
+                }
+            }
+            return true;
+        }
+        [
+            &b"true"[..],
+            b"false",
+            b"null",
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+        ]
+        .iter()
+        .any(|k| k.starts_with(rest))
+            || rest
+                .iter()
+                .all(|c| matches!(c, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+    }
+
+    /// A document cut off before it closed: the open containers closed where the text
+    /// ends, an object left unfinished inside an array (a record) dropped, and an empty
+    /// unfinished container dropped. Returns the root and how many records were dropped,
+    /// or `None` when nothing finished was read.
+    fn recover(&mut self, mut stack: Vec<Frame>) -> Option<(Node, usize)> {
+        let end = self.b.trim_ascii_end().len();
+        let mut dropped = 0usize;
+        while let Some(frame) = stack.pop() {
+            let root = stack.is_empty();
+            let record = matches!(frame, Frame::Obj { .. })
+                && matches!(stack.last(), Some(Frame::Arr { .. }));
+            let empty = match &frame {
+                Frame::Obj { entries, .. } => entries.is_empty(),
+                Frame::Arr { items, .. } => items.is_empty(),
+            };
+            if record {
+                dropped += 1;
+                continue;
+            }
+            if empty && !root {
+                continue;
+            }
+            let node = close_frame(frame, end, &mut self.dups);
+            if let Some(root) = attach(&mut stack, node) {
+                let read = match &root.kind {
+                    Kind::Map(es) => !es.is_empty(),
+                    Kind::Seq(items) => !items.is_empty(),
+                    Kind::Leaf(_) => false,
+                };
+                return read.then_some((root, dropped));
+            }
+        }
+        None
     }
 
     /// A string at `self.i` (the opening quote): its text and the span inside the quotes.
@@ -687,6 +883,20 @@ impl JsonParser<'_> {
                 self.i += 4;
                 Some(Node::leaf(Scalar::Null, (start, self.i)))
             }
+            // Python's `json.dumps` writes these; JSON has no value for them.
+            b'N' | b'I' | b'-'
+                if [&b"NaN"[..], b"Infinity", b"-Infinity"]
+                    .iter()
+                    .any(|k| self.b[self.i..].starts_with(k)) =>
+            {
+                self.i += match self.b[self.i] {
+                    b'N' => 3,
+                    b'I' => 8,
+                    _ => 9,
+                };
+                self.nonfinite += 1;
+                Some(Node::leaf(Scalar::Null, (start, self.i)))
+            }
             b'-' | b'0'..=b'9' => {
                 while self.i < self.b.len()
                     && matches!(
@@ -696,11 +906,19 @@ impl JsonParser<'_> {
                 {
                     self.i += 1;
                 }
-                let raw = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+                let raw = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("");
                 let s = if let Ok(i) = raw.parse::<i64>() {
                     Scalar::Int(i)
                 } else if raw.contains(['.', 'e', 'E']) {
-                    Scalar::Num(raw.parse::<f64>().ok().filter(|f| f.is_finite())?)
+                    match raw.parse::<f64>() {
+                        Ok(f) if f.is_finite() => Scalar::Num(f),
+                        // Past f64 (`1e400`): kept as written, as an integer past i64 is.
+                        Ok(_) => Scalar::Str(raw.to_string()),
+                        Err(_) => {
+                            self.i = start;
+                            return None;
+                        }
+                    }
                 } else if raw
                     .trim_start_matches('-')
                     .bytes()
@@ -709,6 +927,7 @@ impl JsonParser<'_> {
                     // Past i64: kept as written rather than rounded.
                     Scalar::Str(raw.to_string())
                 } else {
+                    self.i = start;
                     return None;
                 };
                 Some(Node::leaf(s, (start, self.i)))
@@ -790,25 +1009,176 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
-fn parse_json(text: &str, from: usize) -> Option<Node> {
-    let mut p = JsonParser {
-        b: text.as_bytes(),
-        i: from,
-        nodes: 0,
-    };
-    let root = p.value()?;
-    p.ws();
-    (p.i == p.b.len()).then_some(root)
+/// A JSON or JSON Lines document read leniently, with what was repaired on the way.
+struct JsonRead {
+    root: Node,
+    /// `NaN`, `Infinity` and `-Infinity` read as null.
+    nonfinite: usize,
+    /// Repeated keys whose earlier value was dropped.
+    dups: usize,
+    /// A document cut off before it closed: the line of the cut and the unfinished
+    /// records left out.
+    cut: Option<(usize, usize)>,
+    /// JSON Lines skipped as broken or cut off: how many, and the first line numbers.
+    skipped: usize,
+    skipped_lines: Vec<usize>,
 }
 
-/// JSON Lines: one object per non-empty line, as an array of those objects.
-fn parse_jsonl(text: &str) -> Option<Node> {
+/// Line numbers of skipped JSON Lines named in a warning.
+const MAX_SKIPPED_LINES_NAMED: usize = 10;
+
+impl JsonRead {
+    fn new(root: Node) -> Self {
+        JsonRead {
+            root,
+            nonfinite: 0,
+            dups: 0,
+            cut: None,
+            skipped: 0,
+            skipped_lines: Vec::new(),
+        }
+    }
+
+    /// The warnings for what was repaired, as counts and line numbers, never values.
+    fn warnings(&self, fmt: Format) -> Vec<String> {
+        let f = fmt.as_str();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut out = Vec::new();
+        if self.skipped > 0 {
+            let lines: Vec<String> = self.skipped_lines.iter().map(usize::to_string).collect();
+            let more = if self.skipped > self.skipped_lines.len() {
+                ", ..."
+            } else {
+                ""
+            };
+            out.push(format!(
+                "{f}: {} broken or cut-off line{} skipped (line{} {}{more}); the other lines were read",
+                self.skipped,
+                s(self.skipped),
+                s(self.skipped),
+                lines.join(", ")
+            ));
+        }
+        if let Some((line, dropped)) = self.cut {
+            let left = if dropped > 0 {
+                format!("; {dropped} unfinished record{} left out", s(dropped))
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{f}: the document is cut off at line {line} before it closes; only what was complete before the cut was read{left}"
+            ));
+        }
+        if self.nonfinite > 0 {
+            out.push(format!(
+                "{f}: {} NaN or Infinity value{} read as null",
+                self.nonfinite,
+                s(self.nonfinite)
+            ));
+        }
+        if self.dups > 0 {
+            out.push(format!(
+                "{f}: {} duplicate key{} overwritten; the last value of each is kept",
+                self.dups,
+                s(self.dups)
+            ));
+        }
+        if !out.is_empty() {
+            debug!(
+                format = f,
+                skipped_lines = self.skipped,
+                cut_line = self.cut.map_or(0, |c| c.0),
+                dropped_records = self.cut.map_or(0, |c| c.1),
+                nonfinite = self.nonfinite,
+                duplicate_keys = self.dups,
+                "lenient JSON read: input repaired"
+            );
+        }
+        out
+    }
+}
+
+/// Why a JSON document did not read whole: where (byte offset of the failing token) and,
+/// when it was only cut off at the end, what was complete before the cut.
+struct Broken {
+    at: usize,
+    cut: Option<Box<JsonRead>>,
+}
+
+/// 1-based line of byte offset `at`.
+fn line_of(text: &str, at: usize) -> usize {
+    let at = at.min(text.len());
+    text.as_bytes()[..at]
+        .iter()
+        .filter(|&&c| c == b'\n')
+        .count()
+        + 1
+}
+
+/// 1-based line and column (in characters) of byte offset `at`.
+fn line_col(text: &str, at: usize) -> (usize, usize) {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let line_start = text[..at].rfind('\n').map_or(0, |p| p + 1);
+    (line_of(text, at), text[line_start..at].chars().count() + 1)
+}
+
+/// Reads one JSON document from byte `from` to the end of `text`.
+fn read_json(text: &str, from: usize) -> Result<JsonRead, Broken> {
+    let mut p = JsonParser::new(text.as_bytes(), from);
+    let mut stack: Vec<Frame> = Vec::new();
+    match p.value_in(&mut stack) {
+        Some(root) => {
+            p.ws();
+            if p.i == p.b.len() {
+                let mut read = JsonRead::new(root);
+                read.nonfinite = p.nonfinite;
+                read.dups = p.dups;
+                Ok(read)
+            } else {
+                Err(Broken { at: p.i, cut: None })
+            }
+        }
+        None => {
+            let at = p.i;
+            let cut = if p.ended_early() {
+                p.recover(stack).map(|(root, dropped)| {
+                    let mut read = JsonRead::new(root);
+                    read.nonfinite = p.nonfinite;
+                    read.dups = p.dups;
+                    read.cut = Some((line_of(text, at.min(text.trim_end().len())), dropped));
+                    Box::new(read)
+                })
+            } else {
+                None
+            };
+            Err(Broken { at, cut })
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_json(text: &str, from: usize) -> Option<Node> {
+    read_json(text, from).ok().map(|r| r.root)
+}
+
+/// JSON Lines: one object per non-empty line, as an array of those objects. A line that
+/// is broken or cut off (a log still being written) is skipped and counted; the lines read
+/// count when most non-empty lines are objects. Otherwise the byte offset of the first
+/// error.
+fn read_jsonl(text: &str) -> Result<JsonRead, usize> {
     let bytes = text.as_bytes();
     let mut items = Vec::new();
     let mut nodes = 0usize;
     let mut cut = 0usize;
     let mut at = 0usize;
-    for line in text.split_inclusive('\n') {
+    let (mut nonfinite, mut dups) = (0usize, 0usize);
+    let mut skipped = 0usize;
+    let mut skipped_lines = Vec::new();
+    let mut first_err: Option<usize> = None;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
         let start = at;
         at += line.len();
         let end = start + line.trim_end().len();
@@ -819,24 +1189,92 @@ fn parse_jsonl(text: &str) -> Option<Node> {
             cut += 1;
             continue;
         }
-        let mut p = JsonParser {
-            b: &bytes[..end],
-            i: start,
-            nodes,
-        };
-        let node = p.value()?;
+        let mut p = JsonParser::new(&bytes[..end], start);
+        p.nodes = nodes;
         p.ws();
-        if p.i != end || !matches!(node.kind, Kind::Map(_)) {
-            return None;
+        // A line holding only a comment is blank.
+        if p.i >= end {
+            continue;
         }
+        let node = p.value().and_then(|node| {
+            p.ws();
+            (p.i == end && matches!(node.kind, Kind::Map(_))).then_some(node)
+        });
+        let Some(node) = node else {
+            skipped += 1;
+            if skipped_lines.len() < MAX_SKIPPED_LINES_NAMED {
+                skipped_lines.push(n + 1);
+            }
+            first_err.get_or_insert(p.i.min(end));
+            continue;
+        };
         nodes = p.nodes;
+        nonfinite += p.nonfinite;
+        dups += p.dups;
         items.push(node);
     }
-    (!items.is_empty()).then_some(Node {
+    if items.is_empty() || items.len() <= skipped {
+        return Err(first_err.unwrap_or(0));
+    }
+    if skipped > 0 {
+        debug!(
+            lines_read = items.len(),
+            skipped, "JSON Lines: broken or cut-off lines skipped"
+        );
+    }
+    let mut read = JsonRead::new(Node {
         kind: Kind::Seq(items),
         span: (0, text.len()),
         cut,
-    })
+    });
+    read.nonfinite = nonfinite;
+    read.dups = dups;
+    read.skipped = skipped;
+    read.skipped_lines = skipped_lines;
+    Ok(read)
+}
+
+/// Why `text`, declared as JSON or JSON Lines by `mime`, cannot be read at all: it is
+/// empty, or no record of it reads (with the line and column of the first error), so the
+/// caller answers with a format error instead of reading it as prose or CSV. `None` when
+/// it is not declared as JSON or reads at least in part.
+pub fn json_error(text: &str, mime: &str) -> Option<String> {
+    let m = mime.to_ascii_lowercase();
+    let lines = m.contains("ndjson") || m.contains("jsonl");
+    if !lines && !(m.contains("json") && !m.contains("ld+json")) {
+        return None;
+    }
+    let kind = if lines { "JSON Lines" } else { "JSON" };
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut p = JsonParser::new(body.as_bytes(), 0);
+    p.ws();
+    if p.i >= body.len() {
+        info!(format = kind, "empty JSON input");
+        return Some(format!("empty file: the {kind} input holds no data"));
+    }
+    // Strict JSON is checked without building anything, so a valid upload is not read
+    // twice; only text that fails it is read leniently.
+    let strict = if lines {
+        body.lines()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| serde_json::from_str::<de::IgnoredAny>(l).is_ok())
+    } else {
+        serde_json::from_str::<de::IgnoredAny>(body).is_ok()
+    };
+    if strict || parse_doc(text, mime).is_some() {
+        return None;
+    }
+    let from = text.len() - body.len();
+    let at = if lines {
+        read_jsonl(text).err().unwrap_or(0)
+    } else {
+        read_json(text, from).err().map_or(0, |b| b.at)
+    };
+    let (line, col) = line_col(text, at);
+    info!(format = kind, line, col, "JSON input unreadable");
+    Some(format!(
+        "{kind} format error at line {line}, column {col}: nothing in the file could be read as {kind}"
+    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1014,15 +1452,15 @@ fn parse_yaml(text: &str) -> Option<Doc> {
                 debug!(error = %msg, "not a YAML document");
                 return None;
             };
-            return Some(Doc {
-                fmt: Format::Yaml,
-                root: Node {
+            return Some(Doc::new(
+                Format::Yaml,
+                Node {
                     kind: Kind::Map(Vec::new()),
                     span: (0, 0),
                     cut: 0,
                 },
-                limits: vec![limit],
-            });
+                vec![limit],
+            ));
         }
     };
     let mut loc = YamlLocator {
@@ -1031,11 +1469,7 @@ fn parse_yaml(text: &str) -> Option<Doc> {
         misses: 0,
     };
     let root = loc.node(val, None);
-    Some(Doc {
-        fmt: Format::Yaml,
-        root,
-        limits: Vec::new(),
-    })
+    Some(Doc::new(Format::Yaml, root, Vec::new()))
 }
 
 /// Places YAML keys and values in the text in document order: the parser gives values,
@@ -1224,11 +1658,7 @@ fn parse_toml(text: &str) -> Option<Doc> {
     };
     let mut nodes = 0usize;
     let root = toml_table(doc.as_table(), text, 0, &mut nodes);
-    Some(Doc {
-        fmt: Format::Toml,
-        root,
-        limits: Vec::new(),
-    })
+    Some(Doc::new(Format::Toml, root, Vec::new()))
 }
 
 fn range(r: Option<std::ops::Range<usize>>) -> Option<Span> {
@@ -1733,9 +2163,9 @@ fn parse_xml(text: &str) -> Option<Doc> {
         debug!(skipped, "XML elements past the depth or node limit skipped");
     }
     let span = node.span;
-    Some(Doc {
-        fmt: Format::Xml,
-        root: Node {
+    Some(Doc::new(
+        Format::Xml,
+        Node {
             kind: Kind::Map(vec![Entry {
                 key: tag,
                 kind: EntryKind::Field,
@@ -1745,8 +2175,8 @@ fn parse_xml(text: &str) -> Option<Doc> {
             span,
             cut: 0,
         },
-        limits: Vec::new(),
-    })
+        Vec::new(),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2869,7 +3299,8 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
     }
 
     let mut cut_total = 0usize;
-    let mut warnings: Vec<String> = doc.limits.clone();
+    let mut warnings: Vec<String> = doc.repairs.clone();
+    warnings.extend(doc.limits.iter().cloned());
     for (ptr, n) in &cuts {
         cut_total += n;
         let at = if ptr.is_empty() { "/" } else { ptr.as_str() };
@@ -2937,6 +3368,34 @@ pub fn induce_text(text: &str, mime: &str, file: &str) -> Option<(Prebuilt, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lenient_json_keeps_strings_and_last_keys() {
+        // Many keys take the hash path; the last value of a repeated key wins.
+        let mut body: Vec<String> = (0..20).map(|i| format!("\"k{i}\": {i}")).collect();
+        body.push("\"k3\": \"// not a comment\"".to_string());
+        let text = format!("/* lead */ {{{}}} // tail", body.join(", "));
+        let read = read_json(&text, 0).ok().unwrap();
+        assert_eq!(read.dups, 1);
+        let Kind::Map(es) = &read.root.kind else {
+            panic!()
+        };
+        assert_eq!(es.len(), 20);
+        let k3 = es.iter().find(|e| e.key == "k3").unwrap();
+        assert!(matches!(&k3.node.kind, Kind::Leaf(Scalar::Str(s)) if s == "// not a comment"));
+        // A failure that is not at the end is no cut-off document.
+        let broken = read_json("[{\"a\": 1}, {\"a\": x}, {\"a\": 3}]", 0)
+            .err()
+            .unwrap();
+        assert!(broken.cut.is_none());
+        // Cut inside a nested record: the unfinished record goes, the finished one stays.
+        let cut = read_json("[{\"a\": 1}, {\"a\": {\"b\": 2, \"c", 0)
+            .err()
+            .unwrap();
+        let cut = cut.cut.unwrap();
+        assert_eq!(cut.cut, Some((1, 1)));
+        assert!(matches!(&cut.root.kind, Kind::Seq(items) if items.len() == 1));
+    }
 
     fn slice_ok(text: &str, p: &Provenance) {
         let s: String = text
