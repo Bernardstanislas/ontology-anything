@@ -1179,6 +1179,7 @@ async fn run_sample_bench() {
     let (ser_e, ser_r) = resolve_entities_and_relations(ser_raw_e, ser_raw_r);
     let sample_ir = OntologyIR {
         meta: ExtractionMeta {
+            schema_derived_from: None,
             source_blake3: Default::default(),
             source_tags: Default::default(),
             verifier: Default::default(),

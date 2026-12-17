@@ -301,6 +301,7 @@ impl GroundedV15Strategy {
         let mode = DiscourseMode::Snippet;
         let mut ir = OntologyIR {
             meta: ExtractionMeta {
+                schema_derived_from: None,
                 source_blake3: Default::default(),
                 source_tags: Default::default(),
                 verifier: Default::default(),
@@ -2099,6 +2100,7 @@ impl GroundedV15Strategy {
                     {
                         let mut router_ir = OntologyIR {
                             meta: ExtractionMeta {
+                                schema_derived_from: None,
                                 source_blake3: Default::default(),
                                 source_tags: Default::default(),
                                 verifier: Default::default(),
@@ -2170,6 +2172,7 @@ impl GroundedV15Strategy {
                         if mode == DiscourseMode::Coherent && self.cfg.coherent_ensemble {
                             let empty_ir = OntologyIR {
                                 meta: ExtractionMeta {
+                                    schema_derived_from: None,
                                     source_blake3: Default::default(),
                                     source_tags: Default::default(),
                                     verifier: Default::default(),

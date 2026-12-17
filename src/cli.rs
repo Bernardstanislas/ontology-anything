@@ -601,6 +601,18 @@ pub fn load_schema(path: &Path) -> Result<OntologySchema> {
 /// as `owl:inverseOf`, SQL triggers, JSON Schema `oneOf`), one plain-English line per
 /// kind with its count, for `meta.warnings`.
 pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<String>)> {
+    load_schema_with_lineage(path).map(|(s, w, _)| (s, w))
+}
+
+/// [`load_schema_with_warnings`] plus what the file says it was made from
+/// ([`crate::schema::load::schema_lineage`]), for `meta.schema_derived_from`.
+pub fn load_schema_with_lineage(
+    path: &Path,
+) -> Result<(
+    OntologySchema,
+    Vec<String>,
+    Option<crate::schema::SchemaLineage>,
+)> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         EngineError::BadRequest(format!("cannot read schema {}: {e}", path.display()))
     })?;
@@ -609,8 +621,9 @@ pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<Str
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let (mut schema, mut warnings, format) = crate::schema::load::schema_from_text(&raw, &ext)
-        .map_err(|e| EngineError::InvalidSchema(format!("{}: {e}", path.display())))?;
+    let (mut schema, mut warnings, format, lineage) =
+        crate::schema::load::schema_from_text_with_lineage(&raw, &ext)
+            .map_err(|e| EngineError::InvalidSchema(format!("{}: {e}", path.display())))?;
     schema.expand_inheritance();
     schema.validate()?;
     warnings.extend(schema.relation_rule_warnings());
@@ -623,7 +636,7 @@ pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<Str
         warnings = warnings.len(),
         "schema loaded"
     );
-    Ok((schema, warnings))
+    Ok((schema, warnings, lineage))
 }
 
 /// Loads a `--known-entities` file (JSON or YAML; see [`crate::schema::KnownEntity`]).

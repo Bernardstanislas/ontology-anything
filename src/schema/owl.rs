@@ -308,8 +308,9 @@ const ENTITY_KINDS: &[&str] = &[
     "Datatype",
 ];
 
-/// Parses an OWL/XML document into its axioms.
-pub(crate) fn parse_owl_xml(text: &str) -> Result<Vec<Node>, String> {
+/// Parses an OWL/XML document into its axioms, and one warning per XML entity left
+/// unread. Each `<Import>` is kept as `Import(<iri>)`, never fetched.
+pub(crate) fn parse_owl_xml(text: &str) -> Result<(Vec<Node>, Vec<String>), String> {
     let doc = xml::parse(text)?;
     let root = &doc.root;
     if root.local != "Ontology" {
@@ -329,11 +330,19 @@ pub(crate) fn parse_owl_xml(text: &str) -> Result<Vec<Node>, String> {
             prefixes.insert(n.to_string(), i.to_string());
         }
     }
-    root.children
+    let axioms = root
+        .children
         .iter()
-        .filter(|c| !matches!(c.local.as_str(), "Prefix" | "Import" | "Annotation"))
-        .map(|c| x_node(c, &base, &prefixes, false))
-        .collect()
+        .filter(|c| !matches!(c.local.as_str(), "Prefix" | "Annotation"))
+        .map(|c| match c.local.as_str() {
+            "Import" => Ok(Node::App(
+                "Import".into(),
+                vec![Node::Iri(resolve(&base, c.text.trim()))],
+            )),
+            _ => x_node(c, &base, &prefixes, false),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((axioms, doc.unread_warnings()))
 }
 
 fn x_node(
@@ -836,9 +845,11 @@ impl Man {
                         self.at += 1;
                     }
                 }
-                "Import:" => {
-                    self.at += 1;
-                }
+                // Kept as `Import(<iri>)` so the loader names it; never fetched.
+                "Import:" => match self.name() {
+                    Ok(iri) => self.axioms.push(Node::App("Import".into(), vec![iri])),
+                    Err(_) => self.at += 1,
+                },
                 "DisjointClasses:"
                 | "EquivalentClasses:"
                 | "DisjointProperties:"
@@ -1508,7 +1519,7 @@ Ontology(<http://ex.org/o>
     </DataOneOf>
   </DataPropertyRange>
 </Ontology>"##;
-        let ax = parse_owl_xml(owx).unwrap();
+        let (ax, _) = parse_owl_xml(owx).unwrap();
         let (triples, w1) = axioms_to_triples(&ax, "OWL/XML");
         assert!(w1.is_empty(), "{w1:?}");
         let (s, w2) = super::super::turtle::schema_from_triples(triples, "OWL/XML").unwrap();
@@ -1617,7 +1628,7 @@ Ontology(<http://ex.org/k>
 </Ontology>"##;
         for (syntax, ax) in [
             ("OWL Functional Syntax", parse_functional(ofn).unwrap()),
-            ("OWL/XML", parse_owl_xml(owx).unwrap()),
+            ("OWL/XML", parse_owl_xml(owx).unwrap().0),
         ] {
             let (t, w) = axioms_to_triples(&ax, syntax);
             assert!(w.is_empty(), "{w:?}");

@@ -36,6 +36,8 @@ struct Ctx {
     /// Per triple, 1 + the index in `paths` of the element it is written in.
     at: Vec<u32>,
     paths: Vec<String>,
+    /// External and parameter XML entities left unread, one warning each.
+    notes: Vec<String>,
 }
 
 impl Ctx {
@@ -72,9 +74,9 @@ fn lang_of<'a>(el: &'a Element, inherited: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-/// Every triple of an RDF/XML document.
-pub(crate) fn parse_terms(text: &str) -> Result<Vec<Triple>, String> {
-    read(text).map(|cx| cx.triples)
+/// Every triple of an RDF/XML document, and one warning per XML entity left unread.
+pub(crate) fn parse_terms(text: &str) -> Result<(Vec<Triple>, Vec<String>), String> {
+    read(text).map(|cx| (cx.triples, cx.notes))
 }
 
 /// The paths of `el`'s children: `{parent}/{local}[n]`, `n` counting the siblings of
@@ -109,6 +111,7 @@ fn read(text: &str) -> Result<Ctx, String> {
         blanks: 0,
         at: Vec::new(),
         paths: Vec::new(),
+        notes: doc.unread_warnings(),
     };
     let base = base_of(&doc.root, "");
     let lang = lang_of(&doc.root, None);
@@ -135,6 +138,7 @@ pub(crate) fn parse_located(text: &str) -> Result<super::turtle::LocatedTriples,
         graphs: vec![0; n],
         names: cx.paths,
         errors: Vec::new(),
+        notes: cx.notes,
     })
 }
 
@@ -282,7 +286,7 @@ mod tests {
   <owl:Class rdf:about="#C"><owl:unionOf rdf:parseType="Collection">
     <rdf:Description rdf:about="#A"/><owl:Class rdf:about="#B"/></owl:unionOf></owl:Class>
 </rdf:RDF>"##;
-        let t = parse_terms(x).unwrap();
+        let (t, _) = parse_terms(x).unwrap();
         assert!(t.contains(&(
             Term::Iri("http://ex.org/o#A".into()),
             "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
@@ -323,7 +327,7 @@ mod tests {
     <rdfs:label rdf:datatype="http://www.w3.org/2001/XMLSchema#string">1</rdfs:label>
   </rdf:Description>
 </rdf:RDF>"##;
-        let t = parse_terms(x).unwrap();
+        let (t, _) = parse_terms(x).unwrap();
         let int_lit = Term::literal(
             "1",
             Some("http://www.w3.org/2001/XMLSchema#integer".into()),

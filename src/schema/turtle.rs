@@ -728,6 +728,8 @@ pub(crate) struct LocatedTriples {
     pub names: Vec<String>,
     /// Statements skipped as unreadable: their first line and what was wrong.
     pub errors: Vec<(u32, String)>,
+    /// What the reader left unread on purpose (an external XML entity), one line each.
+    pub notes: Vec<String>,
 }
 
 /// Every triple of a Turtle or TriG document with the line its predicate starts on and
@@ -743,6 +745,7 @@ pub(crate) fn parse_located(text: &str) -> Result<LocatedTriples, String> {
         graphs: p.triple_graphs,
         names: p.graphs,
         errors: p.errors,
+        notes: Vec::new(),
     })
 }
 

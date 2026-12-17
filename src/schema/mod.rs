@@ -441,6 +441,10 @@ pub struct ExtractionOptions {
     /// skips), added to `meta.warnings` of the result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_warnings: Vec<String>,
+    /// Where the schema says it came from (its `derived_from`), copied to
+    /// `meta.schema_derived_from`. Read from the schema, never from a request key.
+    #[serde(skip)]
+    pub schema_derived_from: Option<SchemaLineage>,
     /// Strict mode only: read the input a second time with every relation type's
     /// `source` and `target` hidden (`*`), and hold each relation that read states in the
     /// direction opposite to the schema as `schema_violation`, so a schema with swapped
@@ -523,6 +527,7 @@ impl Default for ExtractionOptions {
             verifier: String::new(),
             source_tags: BTreeMap::new(),
             schema_warnings: Vec::new(),
+            schema_derived_from: None,
             check_direction: false,
             execution_mode: None,
             verification_level: None,
@@ -625,6 +630,15 @@ impl ExtractionOptions {
                 .ok()
                 .or_else(|| serde_yaml::from_str(t).ok());
             if let Some(v) = raw.as_ref().and_then(|r| r.get("ontology_schema")) {
+                parsed.schema_derived_from = match v {
+                    Value::String(t) if t.contains("\"derived_from\"") => {
+                        serde_json::from_str::<Value>(t)
+                            .ok()
+                            .and_then(|v| load::schema_lineage(&v))
+                    }
+                    Value::String(_) => None,
+                    v => load::schema_lineage(v),
+                };
                 if let Ok((_, w, _)) = load::schema_from_value(v, false) {
                     for w in w {
                         if !parsed.schema_warnings.contains(&w) {
@@ -665,6 +679,20 @@ impl ExtractionOptions {
         }
         Ok(())
     }
+}
+
+/// What a schema file says it was made from: Meta Ontology Lean writes `derived_from`
+/// at the top level of `concepts` and `export --to ontology-anything` outputs. Written
+/// to `meta.schema_derived_from` of a result, only when the schema had it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaLineage {
+    /// The tool and version that wrote the schema (`meta-ontology 0.1.0`).
+    pub tool: String,
+    /// SHA-256 of the report the schema was built from, when the tool names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_sha256: Option<String>,
+    /// How many source files the tool fingerprinted.
+    pub sources: usize,
 }
 
 /// Unknown keys are rejected (`cardinalty` would silently turn a constraint off);

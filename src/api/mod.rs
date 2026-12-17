@@ -1674,6 +1674,9 @@ fn prepare(mut ir: crate::ir::OntologyIR, options: &ExtractionOptions) -> crate:
             ir.meta.warnings.push(w.clone());
         }
     }
+    if options.schema_derived_from.is_some() {
+        ir.meta.schema_derived_from = options.schema_derived_from.clone();
+    }
     if !options.source_tags.is_empty() {
         ir.meta.source_tags = options.source_tags.clone();
         ir.source.tags = options.source_tags.clone();
