@@ -72,7 +72,7 @@ A schema file is JSON or YAML:
 }
 ```
 
-Any domain works. Properties can carry `type`, `required`, `description` and `enum_values`;
+Any domain works. Properties can carry `type`, `required`, `description`, `enum_values` and `aliases`;
 relations can carry `properties`, `cardinality` (`one_to_one`, `one_to_many`, `many_to_one`,
 `many_to_many`) and `disjoint_with`; `constraints` take `unique`, `required`, `enum`, `range`,
 `pattern`, `less_than` (`params: {other, or_equals}`), `cardinality`, `irreflexive`, `asymmetric`,
@@ -86,6 +86,13 @@ listed under `held` as `schema_violation`. A held relation names both ends: `sou
 Rules can also sit next to a property, as in JSON Schema or Pydantic, and compile into `constraints`:
 `sku: {type: string, pattern: "^[A-Z]-\\d+$", unique: true}`, `price: {type: number, minimum: 0}`,
 `category: {type: string, enum: [tools, toys]}`, `price: number`, and `key: [sku]` or `required: [name]` on a type.
+
+Table headers match properties without a model even when the spelling differs: `Full Name` and
+`이름` match `name`, `Job Title` matches `title`, `E-mail` matches `email`, `Start Date` matches
+`started`, and `Employer` finds `Company` through `EMPLOYED_BY`. Put the spellings your files use in
+a property's `aliases` (`salary: {type: number, aliases: [Gehalt, 연봉]}`; `labels` works too). A
+header two properties fit equally is left unmatched, and strict mode lists every column it leaves
+out in `meta.warnings` by its name, never its cells.
 
 ## How facts are found
 

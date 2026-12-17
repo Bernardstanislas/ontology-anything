@@ -26,8 +26,8 @@ use tracing::{debug, info, warn};
 
 use crate::error::{EngineError, Result};
 use crate::ir::{
-    is_stable_id, stable_entity_id, stable_relation_id, DocLocator, Entity, Modality,
-    Provenance, Relation,
+    is_stable_id, stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance,
+    Relation,
 };
 use crate::preprocess::{LocatedInput, Prebuilt, PreprocessedInput};
 use crate::schema::turtle::{
@@ -109,7 +109,11 @@ impl Syntax {
 }
 
 fn base_mime(m: &str) -> String {
-    m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+    m.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// The text of `data` without a byte order mark, when it is UTF-8 (RDF always is).
@@ -143,8 +147,7 @@ pub fn sniff(text: &str, claimed: Option<&str>, detected: &str) -> Option<Syntax
             || (jsonish && (head.contains("\"@context\"") || head.contains("\"@graph\""))))
         .then_some(Syntax::JsonLd)
     } else if body.starts_with("<?xml") || body.starts_with("<!") || is_rdf_xml_root(body) {
-        (declared == Some(Syntax::RdfXml) || (xmlish && is_rdf_xml(head)))
-            .then_some(Syntax::RdfXml)
+        (declared == Some(Syntax::RdfXml) || (xmlish && is_rdf_xml(head))).then_some(Syntax::RdfXml)
     } else if crate::schema::turtle::looks_like_turtle(head) {
         Some(if declared == Some(Syntax::TriG) {
             Syntax::TriG
@@ -215,8 +218,13 @@ fn first_statement(text: &str) -> Option<&str> {
 /// One N-Triples or N-Quads line: subject, predicate, object and graph. `None` for a
 /// blank or comment line.
 #[allow(clippy::type_complexity)]
-fn parse_nt_line(line: &str) -> std::result::Result<Option<(Term, String, Term, Option<Term>)>, String> {
-    let mut c = Cur { s: line.trim(), i: 0 };
+fn parse_nt_line(
+    line: &str,
+) -> std::result::Result<Option<(Term, String, Term, Option<Term>)>, String> {
+    let mut c = Cur {
+        s: line.trim(),
+        i: 0,
+    };
     if c.s.is_empty() || c.s.starts_with('#') {
         return Ok(None);
     }
@@ -328,7 +336,11 @@ impl<'a> Cur<'a> {
             return Err("an IRI cannot hold spaces".into());
         }
         self.i += end + 2;
-        Ok(if raw.contains('\\') { unescape(raw)? } else { raw.to_string() })
+        Ok(if raw.contains('\\') {
+            unescape(raw)?
+        } else {
+            raw.to_string()
+        })
     }
 
     /// A quoted string after its opening `"`, unescaped.
@@ -468,7 +480,11 @@ pub fn preprocess_rdf(
             match decoded.as_deref() {
                 Some(t) if !t.contains('\0') && sniff(t, claimed, detected).is_some() => t,
                 _ => {
-                    warn!(file = file.unwrap_or(""), syntax = syntax.name(), "rdf data is not text");
+                    warn!(
+                        file = file.unwrap_or(""),
+                        syntax = syntax.name(),
+                        "rdf data is not text"
+                    );
                     return Some(Err(EngineError::UnprocessableEntity(format!(
                         "{}: the file is not UTF-8 text",
                         syntax.name()
@@ -479,7 +495,12 @@ pub fn preprocess_rdf(
     };
     let syntax = sniff(text, claimed, detected)?;
     let started = std::time::Instant::now();
-    info!(file = file.unwrap_or(""), syntax = syntax.name(), bytes = data.len(), "rdf data detected");
+    info!(
+        file = file.unwrap_or(""),
+        syntax = syntax.name(),
+        bytes = data.len(),
+        "rdf data detected"
+    );
     let lt = match parse(text, syntax) {
         Ok(lt) => lt,
         Err(e) => {
@@ -541,15 +562,21 @@ fn is_schema_type(iri: &str) -> bool {
 /// Predicates that only a class or property has.
 fn is_schema_predicate(p: &str) -> bool {
     p.starts_with(SH)
-        || p.strip_prefix(RDFS).is_some_and(|l| {
-            matches!(l, "subClassOf" | "subPropertyOf" | "domain" | "range")
-        })
+        || p.strip_prefix(RDFS)
+            .is_some_and(|l| matches!(l, "subClassOf" | "subPropertyOf" | "domain" | "range"))
         || p.strip_prefix(OWL).is_some_and(|l| {
             matches!(
                 l,
-                "equivalentClass" | "equivalentProperty" | "inverseOf" | "disjointWith"
-                    | "onProperty" | "propertyChainAxiom" | "unionOf" | "intersectionOf"
-                    | "oneOf" | "hasKey"
+                "equivalentClass"
+                    | "equivalentProperty"
+                    | "inverseOf"
+                    | "disjointWith"
+                    | "onProperty"
+                    | "propertyChainAxiom"
+                    | "unionOf"
+                    | "intersectionOf"
+                    | "oneOf"
+                    | "hasKey"
             )
         })
 }
@@ -752,7 +779,9 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
     if let Some(s) = &schema {
         for e in &s.entity_types {
             for i in e.iri.iter().chain(e.same_as.iter()) {
-                class_names.entry(i.clone()).or_insert_with(|| e.name.clone());
+                class_names
+                    .entry(i.clone())
+                    .or_insert_with(|| e.name.clone());
             }
         }
         for r in &s.relation_types {
@@ -818,7 +847,10 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
         {
             continue;
         }
-        let ty = dt.first().map(|c| class_name(c)).unwrap_or_else(|| "Resource".into());
+        let ty = dt
+            .first()
+            .map(|c| class_name(c))
+            .unwrap_or_else(|| "Resource".into());
         let k = add_entity(&mut entities, s, ty, first_index[s]);
         ids.insert(s, k);
     }
@@ -849,7 +881,9 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
             } => {
                 if let Some(rank) = label_rank(p) {
                     // Untagged or English text names the entity before other languages.
-                    let en = lang.as_deref().is_none_or(|l| l == "en" || l.starts_with("en-"));
+                    let en = lang
+                        .as_deref()
+                        .is_none_or(|l| l == "en" || l.starts_with("en-"));
                     labels.entry(e).or_default().push(value.clone());
                     let better = names
                         .get(&e)
@@ -871,14 +905,16 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
                 // An RDF list: each item is a value or a target of the same predicate.
                 let items: Vec<&Term> = if o == &rdf_nil {
                     Vec::new()
-                } else if matches!(o, Term::Blank(_)) && idx.about(o).any(|(_, q, _)| *q == rdf_first)
+                } else if matches!(o, Term::Blank(_))
+                    && idx.about(o).any(|(_, q, _)| *q == rdf_first)
                 {
                     let mut items = Vec::new();
                     let mut cell = o;
                     let mut guard = 0;
                     while cell != &rdf_nil && guard < 100_000 {
                         guard += 1;
-                        let Some((.., item)) = idx.about(cell).find(|(_, q, _)| *q == rdf_first) else {
+                        let Some((.., item)) = idx.about(cell).find(|(_, q, _)| *q == rdf_first)
+                        else {
                             break;
                         };
                         items.push(item);
@@ -900,7 +936,9 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
                             key_of(p),
                             literal_value(value, datatype.as_deref()),
                         ),
-                        Term::Blank(_) if !ids.contains_key(item) && data_types(item).is_empty() => {
+                        Term::Blank(_)
+                            if !ids.contains_key(item) && data_types(item).is_empty() =>
+                        {
                             // A nested value with no type: its literals become properties
                             // of the subject (`address_city`).
                             let mut any = false;
@@ -929,7 +967,12 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
                                 Some(&t) => t,
                                 None => {
                                     resources += 1;
-                                    let k = add_entity(&mut entities, target, "Resource".to_string(), i);
+                                    let k = add_entity(
+                                        &mut entities,
+                                        target,
+                                        "Resource".to_string(),
+                                        i,
+                                    );
                                     ids.insert(target, k);
                                     k
                                 }
@@ -984,7 +1027,11 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
         let name = match names.remove(&k) {
             Some((.., n)) => n,
             None => {
-                let iri = e.properties.get("iri").and_then(Value::as_str).unwrap_or("");
+                let iri = e
+                    .properties
+                    .get("iri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let l = local_name(iri);
                 if l.is_empty() {
                     iri.to_string()
@@ -1037,7 +1084,9 @@ fn build(lt: LocatedTriples, syntax: Syntax, file: Option<&str>) -> Prebuilt {
             syntax.name()
         ));
     }
-    let schema = induce_schema(schema, &entities, &relations, &types, &ids, triples, &rel_names);
+    let schema = induce_schema(
+        schema, &entities, &relations, &types, &ids, triples, &rel_names,
+    );
     Prebuilt {
         entities,
         relations,
@@ -1085,6 +1134,7 @@ fn induce_schema(
                 description: None,
                 enum_values: None,
                 unit: None,
+                aliases: Vec::new(),
             });
         }
     }
@@ -1182,9 +1232,15 @@ mod tests {
         let nq = "<http://e/a> <http://e/p> \"x\" <http://e/g> .\n";
         assert_eq!(sniff(nq, None, "text/plain"), Some(Syntax::NQuads));
         let jl = r#"{"@context": {"ex": "http://e/"}, "@id": "ex:a"}"#;
-        assert_eq!(sniff(jl, Some("application/json"), "application/json"), Some(Syntax::JsonLd));
+        assert_eq!(
+            sniff(jl, Some("application/json"), "application/json"),
+            Some(Syntax::JsonLd)
+        );
         let rx = r#"<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>"#;
-        assert_eq!(sniff(rx, Some("application/xml"), "application/xml"), Some(Syntax::RdfXml));
+        assert_eq!(
+            sniff(rx, Some("application/xml"), "application/xml"),
+            Some(Syntax::RdfXml)
+        );
         // Plain JSON, XML and prose stay with their own readers.
         assert_eq!(sniff(r#"{"name": "x"}"#, None, "application/json"), None);
         assert_eq!(sniff("<team><m/></team>", None, "application/xml"), None);
@@ -1228,7 +1284,10 @@ mod tests {
         let lt = crate::schema::turtle::parse_located(text).unwrap();
         assert!(lt.errors.is_empty(), "{:?}", lt.errors);
         assert_eq!(lt.triples.len(), 3);
-        assert_eq!(lt.names, vec!["http://e/g1".to_string(), "http://e/g2".to_string()]);
+        assert_eq!(
+            lt.names,
+            vec!["http://e/g1".to_string(), "http://e/g2".to_string()]
+        );
         assert_eq!(lt.graphs, vec![1, 1, 2]);
     }
 }

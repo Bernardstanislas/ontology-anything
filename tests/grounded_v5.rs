@@ -82,6 +82,7 @@ fn open_schema() -> OntologySchema {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     OntologySchema {

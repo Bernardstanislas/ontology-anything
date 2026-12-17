@@ -815,6 +815,8 @@ pub fn parse_markdown(text: &str) -> Option<ParsedStructured> {
 // Header -> schema mapping
 // ---------------------------------------------------------------------------
 
+pub mod header_match;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnRole {
     /// The column holds the name of an entity of this type.
@@ -845,6 +847,67 @@ fn type_aliases(schema: &OntologySchema) -> Vec<(String, Vec<String>)> {
 
 /// Maps the headers the schema can map without a model. `None` = unresolved.
 pub fn deterministic_mapping(headers: &[String], schema: &OntologySchema) -> HeaderMapping {
+    deterministic_mapping_rows(headers, &[], schema)
+}
+
+/// [`deterministic_mapping`] of a whole table: its first rows' cells break ties between
+/// properties a header fits equally (a `Date` column of dates).
+pub fn deterministic_mapping_table(t: &Table, schema: &OntologySchema) -> HeaderMapping {
+    deterministic_mapping_rows(&t.headers, &t.rows, schema)
+}
+
+/// The exact rules below first, then [`header_match::plan`] (the rules the record-table
+/// reader uses) for every column they leave open.
+fn deterministic_mapping_rows(
+    headers: &[String],
+    rows: &[Vec<Option<Cell>>],
+    schema: &OntologySchema,
+) -> HeaderMapping {
+    let mut m = exact_mapping(headers, schema);
+    if m.columns.iter().all(Option::is_some) {
+        return m;
+    }
+    let plan = header_match::plan(schema, headers, rows);
+    // Types the plan gives a name column, so their properties have an entity to sit on.
+    let plan_names: Vec<String> = plan
+        .columns
+        .iter()
+        .filter_map(|c| match c {
+            Some(header_match::HeaderRole::Name(t)) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    for (i, role) in plan.columns.into_iter().enumerate() {
+        if m.columns[i].is_some() {
+            continue;
+        }
+        let role = match role {
+            Some(header_match::HeaderRole::Name(ty))
+            | Some(header_match::HeaderRole::Entity { ty, .. }) => ColumnRole::EntityName(ty),
+            Some(header_match::HeaderRole::Prop(ty, p)) => ColumnRole::Property(ty, p),
+            None => continue,
+        };
+        let named = |ty: &str| {
+            m.columns
+                .iter()
+                .any(|c| matches!(c, Some(ColumnRole::EntityName(t)) if t == ty))
+        };
+        match &role {
+            // One name column per type: a second would make a second entity of each row.
+            ColumnRole::EntityName(ty) if named(ty) => continue,
+            // A property with no column naming its entity could attach to nothing; the
+            // column stays open for the model.
+            ColumnRole::Property(ty, _) if !plan_names.contains(ty) && !named(ty) => continue,
+            _ => {}
+        }
+        tracing::debug!(header = %headers[i], role = ?role, "header matched by the shared header rules");
+        m.columns[i] = Some(role);
+    }
+    m
+}
+
+/// Headers that name a type, `<type> <prop>`, or a property one type owns, exactly.
+fn exact_mapping(headers: &[String], schema: &OntologySchema) -> HeaderMapping {
     let aliases = type_aliases(schema);
     let mut columns: Vec<Option<ColumnRole>> = Vec::with_capacity(headers.len());
     for h in headers {
@@ -901,7 +964,20 @@ pub fn deterministic_mapping(headers: &[String], schema: &OntologySchema) -> Hea
 /// (e.g. `office city`, `hq city`, `headquarters location`, `branch city`) deterministically
 /// to the matching entity type when no exact or property rule claimed the column.
 pub fn deterministic_mapping_v12(headers: &[String], schema: &OntologySchema) -> HeaderMapping {
-    let mut mapping = deterministic_mapping(headers, schema);
+    with_qualified_types(deterministic_mapping(headers, schema), headers, schema)
+}
+
+/// [`deterministic_mapping_v12`] of a whole table, with its cells breaking ties as in
+/// [`deterministic_mapping_table`].
+pub fn deterministic_mapping_v12_table(t: &Table, schema: &OntologySchema) -> HeaderMapping {
+    with_qualified_types(deterministic_mapping_table(t, schema), &t.headers, schema)
+}
+
+fn with_qualified_types(
+    mut mapping: HeaderMapping,
+    headers: &[String],
+    schema: &OntologySchema,
+) -> HeaderMapping {
     const QUALIFIERS: &[&str] = &[
         "office",
         "hq",
@@ -944,6 +1020,52 @@ fn header_prop(schema: &OntologySchema, ty: &str, norm: &str) -> String {
         .find(|e| e.name == ty)
         .and_then(|e| e.properties.keys().find(|p| normalize(p) == norm).cloned())
         .unwrap_or_else(|| norm.to_string())
+}
+
+/// What a mapping leaves out of a table, for `meta.warnings`: each column that still
+/// matches nothing (by its header only, never a cell), and each type whose property
+/// columns made no entity because no column names that type.
+pub fn mapping_warnings(t: &Table, m: &HeaderMapping, schema: &OntologySchema) -> Vec<String> {
+    let unmatched: Vec<usize> = (0..t.headers.len())
+        .filter(|&c| m.columns.get(c).is_none_or(Option::is_none))
+        .collect();
+    let plan = if unmatched.is_empty() {
+        header_match::TablePlan::default()
+    } else {
+        header_match::plan(schema, &t.headers, &t.rows)
+    };
+    let mut out = plan.warnings(&t.headers, &unmatched);
+    let mut orphans: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (c, role) in m.columns.iter().enumerate() {
+        let Some(ColumnRole::Property(ty, _)) = role else {
+            continue;
+        };
+        let named = m
+            .columns
+            .iter()
+            .any(|r| matches!(r, Some(ColumnRole::EntityName(t)) if t == ty));
+        if named {
+            continue;
+        }
+        let h = t.headers.get(c).map(String::as_str).unwrap_or("");
+        match orphans.iter_mut().find(|(t, _)| t == ty) {
+            Some((_, cols)) => cols.push(h),
+            None => orphans.push((ty.as_str(), vec![h])),
+        }
+    }
+    for (ty, cols) in orphans {
+        out.push(format!(
+            "no column names a {ty}, so no {ty} was made and its columns {} were left out",
+            cols.iter()
+                .map(|c| format!("\"{}\"", c.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for w in &out {
+        tracing::warn!(rows = t.rows.len(), "{w}");
+    }
+    out
 }
 
 /// Relation types that connect two entity types, with direction (true = a is source).

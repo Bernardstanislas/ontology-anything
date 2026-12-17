@@ -314,6 +314,7 @@ impl Reader<'_> {
                     .map(str::to_string),
                 enum_values: enum_of(d),
                 unit: None,
+                aliases: Vec::new(),
             },
         );
     }

@@ -1,0 +1,14 @@
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string, required: true }
+      title: { type: string }
+      email: { type: string }
+      started: { type: date }
+    keys: [name]
+  - name: Company
+    synonyms: [회사]
+    properties:
+      name: { type: string, required: true }
+relation_types:
+  - { name: EMPLOYED_BY, source: Person, target: Company }

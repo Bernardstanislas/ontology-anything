@@ -776,6 +776,7 @@ pub fn schema_from_graphql_with_warnings(
                     description: field.description.clone(),
                     enum_values,
                     unit: None,
+                    aliases: Vec::new(),
                 },
             );
 

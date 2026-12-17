@@ -461,6 +461,7 @@ pub(crate) fn write(
         domains: Vec<String>,
         ranges: Vec<&'static str>,
         enums: Vec<Option<&'a Vec<String>>>,
+        aliases: Vec<&'a String>,
     }
     let mut props: Vec<DatatypePropDecl<'_>> = Vec::new();
     for et in &ir.schema.entity_types {
@@ -474,12 +475,18 @@ pub(crate) fn write(
                         prop.ranges.push(range);
                     }
                     prop.enums.push(ev);
+                    for a in &pd.aliases {
+                        if !prop.aliases.contains(&a) {
+                            prop.aliases.push(a);
+                        }
+                    }
                 }
                 None => props.push(DatatypePropDecl {
                     name: pn,
                     domains: vec![own_class(&et.name)],
                     ranges: vec![range],
                     enums: vec![ev],
+                    aliases: pd.aliases.iter().collect(),
                 }),
             }
         }
@@ -489,6 +496,7 @@ pub(crate) fn write(
         domains: doms,
         ranges: prop_ranges,
         enums,
+        aliases,
     } in props
     {
         let mut pos: Vec<(String, Vec<String>)> = vec![
@@ -498,6 +506,13 @@ pub(crate) fn write(
             ),
             ("rdfs:label".into(), vec![literal(pn)]),
         ];
+        // Other names of the property (table headers, JSON keys) for a lossless reread.
+        if !aliases.is_empty() {
+            pos.push((
+                "skos:altLabel".into(),
+                aliases.iter().map(|a| literal(a)).collect(),
+            ));
+        }
         if let [one] = doms.as_slice() {
             pos.push(("rdfs:domain".into(), vec![one.clone()]));
         } else {

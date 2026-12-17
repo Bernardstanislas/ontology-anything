@@ -1373,7 +1373,7 @@ impl GroundedV2Strategy {
         let mut mappings: Vec<structured::HeaderMapping> = parsed
             .tables
             .iter()
-            .map(|t| structured::deterministic_mapping(&t.headers, schema))
+            .map(|t| structured::deterministic_mapping_table(t, schema))
             .collect();
         // One mapping call for every unresolved column / ambiguous pair in the document.
         let mut ask = String::new();

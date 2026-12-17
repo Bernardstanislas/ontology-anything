@@ -544,6 +544,7 @@ fn meta_ontology_schema_from_value(v: &Value) -> Result<(OntologySchema, Vec<Str
                         description: attr_desc,
                         enum_values,
                         unit,
+                        aliases: Vec::new(),
                     },
                 );
             }

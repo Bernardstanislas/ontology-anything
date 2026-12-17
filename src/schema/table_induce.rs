@@ -1210,6 +1210,7 @@ pub(crate) fn prop_def(ty: &str, required: bool) -> PropertyDef {
         description: None,
         enum_values: None,
         unit: None,
+        aliases: Vec::new(),
     }
 }
 

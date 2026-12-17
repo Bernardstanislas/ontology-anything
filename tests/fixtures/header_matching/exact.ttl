@@ -1,0 +1,127 @@
+# ontology-anything Turtle export
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix oboInOwl: <http://www.geneontology.org/formats/oboInOwl#> .
+@prefix oa: <urn:ontology-anything:vocab:> .
+@prefix ent: <urn:ontology-anything:entity:> .
+@prefix rel: <urn:ontology-anything:relation:> .
+
+[] a oa:ExtractionRun ;
+    oa:ai_calls "0"^^xsd:integer ;
+    oa:cost_usd "0.0"^^xsd:double ;
+    oa:extraction_strategy "grounded_v17" ;
+    oa:input_modality "text" ;
+    oa:model_used "offline/none" ;
+    oa:provider "offline" ;
+    oa:route "deterministic" ;
+    oa:schema_mode "strict" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:tokens_in "0"^^xsd:integer ;
+    oa:tokens_out "0"^^xsd:integer ;
+    oa:verifier "exact" .
+
+ent:person_528c067d7e75 a <https://schema.org/Person> ;
+    rdfs:label "Mina Park" ;
+    oa:name "Mina Park" ;
+    oa:title "CTO" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Mina Park,CTO" ;
+    oa:locator "chars 19-28" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" ;
+    <https://schema.org/worksFor> ent:company_68d5668bf3aa .
+ent:company_68d5668bf3aa a <https://schema.org/Organization> ;
+    rdfs:label "Lumen Labs" ;
+    oa:name "Lumen Labs" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Lumen Labs" ;
+    oa:locator "chars 33-43" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" .
+ent:person_c38d4ebefeca a <https://schema.org/Person> ;
+    rdfs:label "Jo Kim" ;
+    oa:name "Jo Kim" ;
+    oa:title "PM" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Jo Kim,PM" ;
+    oa:locator "chars 44-50" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" ;
+    <https://schema.org/worksFor> ent:company_b0e98ae45f1b .
+ent:company_b0e98ae45f1b a <https://schema.org/Organization> ;
+    rdfs:label "Acme Corp" ;
+    oa:name "Acme Corp" ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Acme Corp" ;
+    oa:locator "chars 54-63" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_685f7e3a060b a rdf:Statement ;
+    rdf:subject ent:person_528c067d7e75 ;
+    rdf:predicate <https://schema.org/worksFor> ;
+    rdf:object ent:company_68d5668bf3aa ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Mina Park,CTO,Lumen Labs" ;
+    oa:locator "chars 19-43" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" .
+rel:rel_b58ab6001b3e a rdf:Statement ;
+    rdf:subject ent:person_c38d4ebefeca ;
+    rdf:predicate <https://schema.org/worksFor> ;
+    rdf:object ent:company_b0e98ae45f1b ;
+    oa:confidence "1"^^xsd:decimal ;
+    oa:evidence "Jo Kim,PM,Acme Corp" ;
+    oa:locator "chars 44-63" ;
+    oa:source_blake3 "e812bfa7e51e0db8ef800c7e724f1aff9f5d7ce11bcb24cad6953740ec558344" ;
+    oa:strategy "grounded_v17" ;
+    oa:model "offline/none" ;
+    oa:accepted_by "symbolic_parser" .
+
+oa:Person a rdfs:Class , owl:Class ;
+    rdfs:label "Person" ;
+    owl:equivalentClass <https://schema.org/Person> .
+oa:Company a rdfs:Class , owl:Class ;
+    rdfs:label "Company" ;
+    oboInOwl:hasExactSynonym "회사" ;
+    owl:equivalentClass <https://schema.org/Organization> .
+oa:email a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "email" ;
+    rdfs:domain oa:Person ;
+    rdfs:range xsd:string .
+oa:name a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "name" ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( oa:Person oa:Company ) ] ;
+    rdfs:range xsd:string .
+oa:started a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "started" ;
+    rdfs:domain oa:Person ;
+    rdfs:range xsd:date .
+oa:title a rdf:Property , owl:DatatypeProperty ;
+    rdfs:label "title" ;
+    rdfs:domain oa:Person ;
+    rdfs:range xsd:string .
+oa:employed_by a rdf:Property , owl:ObjectProperty ;
+    rdfs:label "EMPLOYED_BY" ;
+    rdfs:domain oa:Person ;
+    rdfs:range oa:Company ;
+    owl:equivalentProperty <https://schema.org/worksFor> .
+oa:PersonShape a sh:NodeShape ;
+    sh:targetClass oa:Person , <https://schema.org/Person> ;
+    sh:property [ sh:path oa:name ; sh:minCount 1 ] .
+oa:CompanyShape a sh:NodeShape ;
+    sh:targetClass oa:Company , <https://schema.org/Organization> ;
+    sh:property [ sh:path oa:name ; sh:minCount 1 ] .

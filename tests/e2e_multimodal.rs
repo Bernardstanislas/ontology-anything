@@ -23,6 +23,7 @@ fn sample_schema() -> OntologySchema {
             description: Some("Full name".to_string()),
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     person_props.insert(
@@ -33,6 +34,7 @@ fn sample_schema() -> OntologySchema {
             description: Some("Role or title".to_string()),
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
 
@@ -45,6 +47,7 @@ fn sample_schema() -> OntologySchema {
             description: Some("Project name".to_string()),
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     project_props.insert(
@@ -55,6 +58,7 @@ fn sample_schema() -> OntologySchema {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
 

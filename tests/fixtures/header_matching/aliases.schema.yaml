@@ -1,0 +1,13 @@
+entity_types:
+  - name: Person
+    properties:
+      name: { type: string, required: true, aliases: [Mitarbeiter] }
+      title: { type: string, labels: Rolle }
+      salary: { type: number, aliases: [Gehalt, 연봉] }
+    keys: [name]
+  - name: Company
+    synonyms: [Arbeitgeber]
+    properties:
+      name: { type: string, required: true }
+relation_types:
+  - { name: EMPLOYED_BY, source: Person, target: Company }

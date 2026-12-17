@@ -606,6 +606,7 @@ impl Reader {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         };
         if let Some(e) = type_words.iter().find_map(|w| w.strip_prefix("__enum:")) {
             def.enum_values = Some(e.split('\u{1f}').map(str::to_string).collect());
@@ -848,6 +849,7 @@ pub fn schema_from_sql_with_warnings(text: &str) -> Result<(OntologySchema, Vec<
                         description: None,
                         enum_values: None,
                         unit: None,
+                        aliases: Vec::new(),
                     },
                 );
             }

@@ -3684,6 +3684,7 @@ pub async fn extract(
                                 description: None,
                                 enum_values: None,
                                 unit: None,
+                                aliases: Vec::new(),
                             },
                         )
                     })
@@ -3843,6 +3844,7 @@ mod tests {
             description: None,
             enum_values: enums.map(|e| e.iter().map(|s| s.to_string()).collect()),
             unit: None,
+            aliases: Vec::new(),
         }
     }
 

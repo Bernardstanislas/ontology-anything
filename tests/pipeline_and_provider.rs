@@ -103,6 +103,7 @@ fn strict_schema() -> OntologySchema {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
     person_props.insert(
@@ -113,6 +114,7 @@ fn strict_schema() -> OntologySchema {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
 
@@ -125,6 +127,7 @@ fn strict_schema() -> OntologySchema {
             description: None,
             enum_values: None,
             unit: None,
+            aliases: Vec::new(),
         },
     );
 
