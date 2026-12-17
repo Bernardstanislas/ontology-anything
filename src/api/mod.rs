@@ -882,7 +882,14 @@ impl OntologyEngine {
             if let Some(f) = &part.file {
                 name_file(&mut ir, f);
             }
-            ir.meta.warnings.extend(table_warning(&part, deterministic));
+            // Facts read without a model already carry their table's repairs, named after
+            // the table: the same repairs are not reported twice.
+            if let Some(w) = table_warning(&part, deterministic) {
+                let body = w.rsplit("table: ").next().unwrap_or(&w);
+                if !ir.meta.warnings.iter().any(|x| x.contains(body)) {
+                    ir.meta.warnings.push(w);
+                }
+            }
             if !part.warnings.is_empty() {
                 ir.meta.partial = true;
                 ir.meta.warnings.append(&mut part.warnings);

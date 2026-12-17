@@ -587,7 +587,7 @@ fn is_grouped(digits: &str, sep: char) -> bool {
 /// decimal comma (`2,5`, `1.200,50`, `1.234.567`). `decimal_comma` settles the spellings
 /// that fit both marks: `1,200` and `1.200` are 1.2 and 1200 when set, else 1200 and 1.2.
 /// `None` for what reads as a number neither way (`1,2,3`).
-fn read_number(s: &str, decimal_comma: bool) -> Option<(f64, bool)> {
+pub(crate) fn read_number(s: &str, decimal_comma: bool) -> Option<(f64, bool)> {
     let cleaned: String = s
         .trim()
         .chars()
@@ -632,7 +632,7 @@ fn parse_number(s: &str) -> Option<f64> {
 
 /// True when some value of a column proves a decimal comma, so the column's `1,200` and
 /// `1.200` are read that way too.
-fn decimal_comma_column<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn decimal_comma_column<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
     values
         .into_iter()
         .any(|v| read_number(v, false).is_some_and(|(_, proves)| proves))
