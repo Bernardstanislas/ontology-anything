@@ -4,7 +4,9 @@
 //! records, HTML and Markdown tables become a schema and its facts the way a SQLite
 //! database does: one entity type per table (named after its name column or the table),
 //! typed properties, a key, repeated short values (`organization`) as their own entities,
-//! and foreign keys between tables (`orders.customer_id` -> `customers.csv`) as relations.
+//! foreign keys between tables (`orders.customer_id` -> `customers.csv`) as relations, and
+//! a column naming another row of its own table (`parent_id`, `manager_id`) as a relation
+//! from the row type to itself.
 //! Every strategy reaches it through [`induce_parts`]; the engine calls it when there is
 //! no schema and no model (offline, or the model call failed). Nested documents (an
 //! object inside a row, a root object, XML elements inside elements) go to
@@ -570,6 +572,76 @@ fn is_key_like(header: &str) -> bool {
     profile::key_name_score(header, "") >= 4
 }
 
+/// Words a column name uses for another row of its own table: the parent of a tree, the
+/// manager in a chain of employees.
+const SELF_REF_WORDS: &[&str] = &[
+    "parent",
+    "manager",
+    "managedby",
+    "supervisor",
+    "superior",
+    "reportsto",
+    "reportingto",
+    "boss",
+    "mentor",
+    "referredby",
+    "referrer",
+    "predecessor",
+    "successor",
+    "supersededby",
+    "replacedby",
+    "상위",
+    "부모",
+    "상사",
+    "上位",
+    "上司",
+    "親",
+];
+
+/// Whether a column name reads as a link to another row of its table: it names a parent,
+/// a manager or the like, and nothing else but a key suffix or a key-like name
+/// (`parent_id`, `parent_category_id`, `reports_to`; not `manager_count`).
+fn is_self_ref_name(header: &str) -> bool {
+    let c = compact(header);
+    SELF_REF_WORDS.iter().any(|w| {
+        c.find(w).is_some_and(|at| {
+            let rest = format!("{}{}", &c[..at], &c[at + w.len()..]);
+            rest.is_empty() || is_key_like(&rest) || is_key_like(header)
+        })
+    })
+}
+
+/// Evidence that column `ci` holds keys of its own table's key column `pk` in the
+/// profile sample: at least two distinct values are keys of other rows, and they are most
+/// of its values. A row naming itself (a root marked by its own key) is no link.
+fn self_reference(raw: &RawTable, prof: &TableProfile, ci: usize, pk: usize) -> Option<String> {
+    let (c, k) = (&prof.columns[ci], &prof.columns[pk]);
+    let comparable = |d: Datatype| matches!(d, Datatype::Integer | Datatype::String);
+    if !comparable(c.datatype) || !comparable(k.datatype) || c.distinct < 2 {
+        return None;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut hit = 0usize;
+    for (v, own) in raw.values[ci].iter().zip(&raw.values[pk]) {
+        let Some(v) = v.as_deref().map(profile::norm_key) else {
+            continue;
+        };
+        if own.as_deref().map(profile::norm_key).as_ref() == Some(&v) {
+            continue;
+        }
+        if k.keys.contains(&v) && !seen.contains(&v) {
+            hit += 1;
+        }
+        seen.insert(v);
+    }
+    (hit >= 2 && hit * 2 > seen.len()).then(|| {
+        format!(
+            "{hit}/{} distinct values are keys of other rows",
+            seen.len()
+        )
+    })
+}
+
 /// Most characters and words of any sampled value of each column.
 fn widths(raw: &RawTable) -> Vec<(usize, usize)> {
     raw.values
@@ -821,6 +893,37 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
             plans[j.from].fks.push((ci, j.to, ki, rel, j.cardinality));
             if !plans[j.to].targeted.contains(&ki) {
                 plans[j.to].targeted.push(ki);
+            }
+        }
+    }
+
+    // A column naming another row of the same table (`parent_id`, `manager_id`,
+    // `reports_to`): a tree or a chain of rows, linked like a foreign key into the table.
+    for (t, (raw, prof)) in raws.iter().zip(&profiles).enumerate() {
+        let [pk] = prof.primary_key[..] else { continue };
+        for ci in 0..raw.columns.len() {
+            if ci == pk
+                || plans[t].fks.iter().any(|f| f.0 == ci)
+                || matches!(plans[t].name_col, NameCol::Value(c) if c == ci)
+                || !is_self_ref_name(&raw.columns[ci])
+            {
+                continue;
+            }
+            let Some(evidence) = self_reference(raw, prof, ci, pk) else {
+                continue;
+            };
+            let rel = oa_convert::sqlite::fk_relation_name(&raw.columns[ci], &sources[t].name);
+            debug!(
+                table = %sources[t].name,
+                column = %raw.columns[ci],
+                key = %raw.columns[pk],
+                relation = %rel,
+                evidence = %evidence,
+                "self-referencing foreign key inferred"
+            );
+            plans[t].fks.push((ci, t, pk, rel, "many_to_one"));
+            if !plans[t].targeted.contains(&pk) {
+                plans[t].targeted.push(pk);
             }
         }
     }
@@ -1283,6 +1386,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
     for fk in pending {
         let key = (fk.col, fk.key);
         match key_maps[fk.table].get(&key) {
+            // A row naming itself as its parent is a root, not a link.
+            Some(target) if *target == fk.source => {}
             Some(target) => {
                 let rel = &plans[fk.from.0].fks[fk.fk].3;
                 facts.add_relation(rel, &fk.source, target, fk.prov)
@@ -1529,6 +1634,34 @@ mod tests {
             assert_eq!(idx.slice(ch, ch + 1), want);
             let lines = chars[..ch].iter().filter(|c| **c == '\n').count();
             assert_eq!(idx.locate(ch).1, lines);
+        }
+    }
+
+    #[test]
+    fn table_induce_self_ref_names_need_a_parent_word_and_nothing_else() {
+        for h in [
+            "parent_id",
+            "Parent ID",
+            "parent_category_id",
+            "manager_id",
+            "reports_to",
+            "ReportsTo",
+            "supervisor_id",
+            "parent",
+            "상위",
+        ] {
+            assert!(is_self_ref_name(h), "{h}");
+        }
+        for h in [
+            "quantity",
+            "rank",
+            "level",
+            "customer_id",
+            "category_id",
+            "manager_count",
+            "parent_name",
+        ] {
+            assert!(!is_self_ref_name(h), "{h}");
         }
     }
 
