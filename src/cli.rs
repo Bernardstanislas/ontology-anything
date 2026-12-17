@@ -247,6 +247,26 @@ pub fn reads_without_model(path: &Path) -> bool {
     }
 }
 
+/// True when `path` is a file with nothing but whitespace in it (at most 4 KiB is read).
+pub fn is_blank_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let blank = meta.is_file()
+        && (meta.len() == 0
+            || meta.len() <= 4096
+                && std::fs::read(path).is_ok_and(|d| {
+                    d.strip_prefix(b"\xef\xbb\xbf")
+                        .unwrap_or(&d)
+                        .iter()
+                        .all(u8::is_ascii_whitespace)
+                }));
+    if blank {
+        info!(path = %path.display(), "input file is empty");
+    }
+    blank
+}
+
 /// [`reads_without_model`] for bytes. A compressed file (`t.csv.gz`, `a.jsonl.zst`)
 /// qualifies when the file inside it does; `depth` stops compression nested in itself.
 #[cfg(feature = "documents")]
@@ -284,6 +304,16 @@ fn bytes_read_without_model(
             .as_deref()
             .and_then(|n| content_type_for(Path::new(n)));
         return bytes_read_without_model(&inner.data, inner_ct, inner_name.as_deref(), depth + 1);
+    }
+    // A file declared as JSON or JSON Lines that reads nowhere gets its format error from
+    // the engine (line and column), not a request for a schema.
+    if std::str::from_utf8(data)
+        .ok()
+        .and_then(|t| crate::schema::tree_induce::json_error(t, &mime))
+        .is_some()
+    {
+        debug!("offline input check: declared JSON that does not read; the engine says why");
+        return true;
     }
     if let Some(syntax) = crate::preprocess::rdf::sniff_bytes(data, ct, &mime) {
         debug!(syntax = syntax.name(), "offline input check: rdf data");

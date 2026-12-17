@@ -512,6 +512,14 @@ impl OntologyEngine {
             }
         }
 
+        // A file declared as JSON or JSON Lines that is empty or reads nowhere is a format
+        // error, not prose for a model nor a CSV guess.
+        if let [part] = parts.as_slice() {
+            if let Some(e) = crate::schema::tree_induce::part_json_error(part) {
+                warn!(file = %filename, error = %e, "declared JSON input unreadable");
+                return Err(EngineError::UnprocessableEntity(e));
+            }
+        }
         // Tables read without a model when there is no schema and no model to induce one:
         // offline at once; online when the model call fails (no key, no network).
         let mut parts = parts;
