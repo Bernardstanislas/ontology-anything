@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::json_ld::{xsd_range, Ns};
+use super::stream::TextOut;
 use super::{fact_evidences, fact_locators, meta_pairs};
 use crate::ir::{stable_id_map, stable_relation_id, FactLineage, OntologyIR};
 use crate::pipeline::resolver::to_snake_case;
@@ -216,8 +217,21 @@ fn block(out: &mut String, subject: &str, pos: &[(String, Vec<String>)]) {
 }
 
 pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut out = TextOut::new(&mut bytes, false);
+    // Writing into a `Vec` cannot fail.
+    let _ = write(ir.clone(), base_iri, &mut out).and_then(|_| out.finish());
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Writes the Turtle document into `out` while consuming `ir`: each subject block is
+/// written and its fact dropped before the next.
+pub(crate) fn write(
+    mut ir: OntologyIR,
+    base_iri: &str,
+    out: &mut TextOut<'_>,
+) -> std::io::Result<()> {
     let ns = Ns::new(base_iri);
-    let mut out = String::with_capacity(ir.entities.len() * 256 + ir.relations.len() * 192 + 1024);
     out.push_str("# ontology-anything Turtle export\n");
     for (p, i) in [
         ("rdf", RDF),
@@ -237,10 +251,10 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
 
     // The run.
     let mut run: Vec<(String, Vec<String>)> = vec![("a".into(), vec!["oa:ExtractionRun".into()])];
-    for (k, v) in meta_pairs(ir) {
+    for (k, v) in meta_pairs(&ir) {
         run.push((term("oa", &ns.vocab, &k), objects(&v, None)));
     }
-    block(&mut out, "[]", &run);
+    block(out, "[]", &run);
     out.push('\n');
 
     let class = |name: &str| -> String {
@@ -275,19 +289,20 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         .map(|(k, d)| (k.as_str(), xsd_range(&d.prop_type)))
         .collect();
 
-    let ids = stable_id_map(ir);
+    let ids = stable_id_map(&ir);
     let node = |id: &str| -> String {
         let s = ids.get(id).map(String::as_str).unwrap_or(id);
         term("ent", &ns.entity, s)
     };
+    let relations = std::mem::take(&mut ir.relations);
     let mut outgoing: HashMap<&str, Vec<&crate::ir::Relation>> = HashMap::new();
-    for r in &ir.relations {
+    for r in &relations {
         outgoing.entry(r.source_id.as_str()).or_default().push(r);
     }
 
     // (locators, evidence quotes) written, for the log.
     let mut written = (0usize, 0usize);
-    for e in &ir.entities {
+    for e in std::mem::take(&mut ir.entities) {
         let mut pos: Vec<(String, Vec<String>)> = vec![("a".into(), vec![class(&e.entity_type)])];
         if let Some(n) = e.display_name() {
             pos.push(("rdfs:label".into(), vec![literal(&n)]));
@@ -328,12 +343,14 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             }
             pos.extend(by_verb);
         }
-        block(&mut out, &node(&e.id), &pos);
+        block(out, &node(&e.id), &pos);
+        out.spill()?;
     }
+    drop(outgoing);
 
     // Statements keep each relation's locators, evidence and properties.
     let mut statements = 0usize;
-    for r in &ir.relations {
+    for r in relations {
         if r.provenance.is_empty()
             && r.confidence.is_none()
             && r.properties.is_empty()
@@ -370,7 +387,8 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             &stable(&r.source_id),
             &stable(&r.target_id),
         );
-        block(&mut out, &term("rel", &ns.relation, &rid), &pos);
+        block(out, &term("rel", &ns.relation, &rid), &pos);
+        out.spill()?;
     }
     tracing::debug!(
         format = "turtle",
@@ -432,7 +450,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         if !eq.is_empty() {
             pos.push(("owl:equivalentClass".into(), eq));
         }
-        block(&mut out, &own_class(&et.name), &pos);
+        block(out, &own_class(&et.name), &pos);
     }
 
     // One declaration per datatype property name. Multiple domains use `owl:unionOf`,
@@ -517,7 +535,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         } else if let [one] = prop_ranges.as_slice() {
             pos.push(("rdfs:range".into(), vec![(*one).to_string()]));
         }
-        block(&mut out, &own_prop(pn), &pos);
+        block(out, &own_prop(pn), &pos);
     }
 
     for rt in &ir.schema.relation_types {
@@ -592,7 +610,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
         if !eq.is_empty() {
             pos.push(("owl:equivalentProperty".into(), eq));
         }
-        block(&mut out, &own_verb(&rt.name), &pos);
+        block(out, &own_verb(&rt.name), &pos);
     }
 
     // Each `different_from` constraint is an `owl:AllDifferent` whose members are
@@ -612,7 +630,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             let id = format!("ind-{individual}");
             let node = term("oa", &ns.vocab, &id);
             block(
-                &mut out,
+                out,
                 &node,
                 &[
                     ("a".into(), vec![own_class(&c.target)]),
@@ -622,7 +640,7 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             refs.push(node);
         }
         block(
-            &mut out,
+            out,
             &format!("_:ad{i}"),
             &[
                 ("a".into(), vec!["owl:AllDifferent".into()]),
@@ -633,8 +651,8 @@ pub fn serialize(ir: &OntologyIR, base_iri: &str) -> String {
             ],
         );
     }
-    write_shapes(&mut out, ir, &ns, &class, &verb, &own_class, &own_prop);
-    out
+    write_shapes(out, &ir, &ns, &class, &verb, &own_class, &own_prop);
+    Ok(())
 }
 
 /// A range bound or `sh:in` value as a Turtle literal of the property's XSD type.

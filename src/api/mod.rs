@@ -199,14 +199,15 @@ impl OntologyEngine {
             .await
     }
 
-    /// Like [`Self::extract_sync_json_bytes`], but a property graph this run serializes
-    /// is written into `sink` fact by fact, so the whole document is never held in
+    /// Like [`Self::extract_sync_json_bytes`], but the result this run serializes, in any
+    /// output format, is written into `sink` fact by fact as a reader opens it (a text
+    /// format's own text, not its envelope), so the whole document is never held in
     /// memory beside the facts: for a one-off run that writes the result to a file.
     ///
     /// When the result went to `sink`, [`OutputSink::written`] holds what callers read
     /// of it, the returned bytes are empty and nothing is cached. Otherwise (a cache hit,
-    /// another format, a loss report, a strategy's own JSON) nothing is written to
-    /// `sink` and the bytes are returned as [`Self::extract_sync_json_bytes`] does.
+    /// a loss report, a strategy's own JSON) nothing is written to `sink` and the bytes
+    /// are returned as [`Self::extract_sync_json_bytes`] does.
     pub async fn extract_sync_json_into(
         self: &Arc<Self>,
         data: Bytes,
@@ -1313,7 +1314,7 @@ fn attach_loss_report(v: &mut Value, report: Value) {
 
 /// When a run started and how long its stages took: `meta.elapsed_ms` is the time from
 /// the start to serialization, and every stage is logged once the result is written.
-/// The run also carries the sink a property graph is streamed into, if any.
+/// The run also carries the sink its result is streamed into, if any.
 #[derive(Clone)]
 struct Stages {
     started: Instant,
@@ -1355,10 +1356,13 @@ struct Finished {
     streamed: bool,
 }
 
-/// Where [`OntologyEngine::extract_sync_json_into`] writes a property graph while it
-/// serializes it.
+/// Where [`OntologyEngine::extract_sync_json_into`] writes a result while it serializes
+/// it, as a reader opens it ([`crate::serializer::Layout::Raw`]): the JSON document, a
+/// text format's own text, or `neo4j_csv`'s files into [`OutputSink::shared_dir`].
 pub struct OutputSink {
     writer: Box<dyn std::io::Write + Send>,
+    /// The folder `neo4j_csv` writes its files into.
+    dir: Option<std::path::PathBuf>,
     written: Option<json_bytes::Summary>,
     failed: Option<std::io::Error>,
 }
@@ -1370,6 +1374,17 @@ impl OutputSink {
     pub fn shared(writer: Box<dyn std::io::Write + Send>) -> SharedSink {
         Arc::new(std::sync::Mutex::new(Self {
             writer,
+            dir: None,
+            written: None,
+            failed: None,
+        }))
+    }
+
+    /// A sink for `neo4j_csv`, whose three files go into `dir` (created when missing).
+    pub fn shared_dir(dir: std::path::PathBuf) -> SharedSink {
+        Arc::new(std::sync::Mutex::new(Self {
+            writer: Box::new(std::io::sink()),
+            dir: Some(dir),
             written: None,
             failed: None,
         }))
@@ -1418,9 +1433,7 @@ fn finish_with_lineage(
     // The report reads the IR as it is written, so a copy is kept only when asked for.
     let snapshot = options.loss_report.then(|| ir.clone());
     let serialize_started = Instant::now();
-    let sink = stages.sink.as_ref().filter(|_| {
-        options.output_format == crate::schema::OutputFormat::PropertyGraph && snapshot.is_none()
-    });
+    let sink = stages.sink.as_ref().filter(|_| snapshot.is_none());
     if let Some(sink) = sink {
         let written = json_bytes::Summary {
             entities: ir.entities.len(),
@@ -1433,11 +1446,27 @@ fn finish_with_lineage(
         let mut guard = sink
             .lock()
             .map_err(|_| EngineError::Internal("output sink poisoned".to_string()))?;
-        let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut guard.writer);
-        let res =
-            crate::serializer::property_graph::write_consuming_with_lineage(ir, lineage, &mut out)
+        let format = options.output_format;
+        let res = match guard.dir.clone() {
+            Some(dir) if format == crate::schema::OutputFormat::Neo4jCsv => {
+                crate::serializer::write_neo4j_files(ir, &dir)
+            }
+            _ => {
+                let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut guard.writer);
+                let res = crate::serializer::write_ir(
+                    ir,
+                    format,
+                    options.base_iri.as_deref(),
+                    aom_options(options),
+                    lineage.filter(|_| format == crate::schema::OutputFormat::PropertyGraph),
+                    crate::serializer::Layout::Raw,
+                    &mut out,
+                )
                 .and_then(|_| std::io::Write::flush(&mut out));
-        drop(out);
+                drop(out);
+                res
+            }
+        };
         if let Err(e) = res {
             warn!(error = %e, "streamed result could not be written");
             let msg = format!("cannot write the result: {e}");
@@ -1574,16 +1603,22 @@ fn serialize_prepared(
             );
         }
     }
-    let aom = crate::serializer::auto_ontology_mcp::AomSerializeOptions {
-        on_conflict: options.on_conflict.unwrap_or_default(),
-        create_missing_refs: options.create_missing_refs.unwrap_or(true),
-    };
     Bytes::from(serialize_ir_bytes_consuming_with_options(
         ir,
         options.output_format,
         options.base_iri.as_deref(),
-        aom,
+        aom_options(options),
     ))
+}
+
+/// The `auto_ontology_mcp` batch options a request asks for.
+fn aom_options(
+    options: &ExtractionOptions,
+) -> crate::serializer::auto_ontology_mcp::AomSerializeOptions {
+    crate::serializer::auto_ontology_mcp::AomSerializeOptions {
+        on_conflict: options.on_conflict.unwrap_or_default(),
+        create_missing_refs: options.create_missing_refs.unwrap_or(true),
+    }
 }
 
 /// True for inputs whose facts name the uploaded file (so the file name is part of the
