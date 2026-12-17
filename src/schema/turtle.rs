@@ -186,13 +186,21 @@ enum Tok {
     },
     Word(String),
     Punct(char),
+    /// Text the tokenizer could not read (an unclosed string or IRI), kept only when
+    /// reading data with recovery: the statement holding it fails, the rest is read.
+    Bad(String),
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+/// The tokens of `src` and the 1-based line each starts on. With `recover`, an unclosed
+/// string or IRI becomes a [`Tok::Bad`] that ends at its line, instead of failing the file.
+fn tokenize(src: &str, recover: bool) -> Result<(Vec<Tok>, Vec<u32>), String> {
     let c: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
-    let mut line = 1;
+    let mut lines: Vec<u32> = Vec::new();
+    let mut line: u32 = 1;
+    // Index of the next newline at or after `from` (or the end).
+    let eol = |from: usize| (from..c.len()).find(|&k| c[k] == '\n').unwrap_or(c.len());
     while i < c.len() {
         let ch = c[i];
         if ch == '\n' {
@@ -208,31 +216,40 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             }
             continue;
         }
+        let tok_line = line;
         match ch {
             '<' => {
                 let s = i + 1;
-                while i < c.len() && c[i] != '>' {
+                while i < c.len() && c[i] != '>' && !(recover && c[i] == '\n') {
                     i += 1;
                 }
-                if i >= c.len() {
-                    return Err(format!("line {line}: unclosed IRI"));
+                if i >= c.len() || c[i] != '>' {
+                    if !recover {
+                        return Err(format!("line {line}: unclosed IRI"));
+                    }
+                    out.push(Tok::Bad(format!("line {tok_line}: unclosed IRI")));
+                    lines.push(tok_line);
+                    continue;
                 }
                 out.push(Tok::Iri(c[s..i].iter().collect()));
                 i += 1;
             }
             '"' | '\'' => {
                 let q = ch;
+                let start = i;
                 let long = i + 2 < c.len() && c[i + 1] == q && c[i + 2] == q;
                 i += if long { 3 } else { 1 };
                 let mut v = String::new();
+                let mut closed = false;
                 loop {
-                    if i >= c.len() {
-                        return Err(format!("line {line}: unclosed string"));
+                    if i >= c.len() || (recover && !long && c[i] == '\n') {
+                        break;
                     }
                     if c[i] == '\\' && i + 1 < c.len() {
                         v.push(match c[i + 1] {
                             'n' => '\n',
                             't' => '\t',
+                            'r' => '\r',
                             o => o,
                         });
                         i += 2;
@@ -241,10 +258,12 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     if long {
                         if c[i] == q && i + 2 < c.len() && c[i + 1] == q && c[i + 2] == q {
                             i += 3;
+                            closed = true;
                             break;
                         }
                     } else if c[i] == q {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     if c[i] == '\n' {
@@ -252,6 +271,16 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     }
                     v.push(c[i]);
                     i += 1;
+                }
+                if !closed {
+                    if !recover {
+                        return Err(format!("line {line}: unclosed string"));
+                    }
+                    out.push(Tok::Bad(format!("line {tok_line}: unclosed string")));
+                    lines.push(tok_line);
+                    i = eol(start);
+                    line = tok_line;
+                    continue;
                 }
                 // Language tag or datatype: preserve for RDF 1.1 literal semantics.
                 let mut lang = None;
@@ -270,11 +299,16 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     i += 2;
                     if i < c.len() && c[i] == '<' {
                         let s = i + 1;
-                        while i < c.len() && c[i] != '>' {
+                        while i < c.len() && c[i] != '>' && !(recover && c[i] == '\n') {
                             i += 1;
                         }
-                        if i >= c.len() {
-                            return Err(format!("line {line}: unclosed datatype IRI"));
+                        if i >= c.len() || c[i] != '>' {
+                            if !recover {
+                                return Err(format!("line {line}: unclosed datatype IRI"));
+                            }
+                            out.push(Tok::Bad(format!("line {tok_line}: unclosed datatype IRI")));
+                            lines.push(tok_line);
+                            continue;
                         }
                         datatype = Some(LitDatatype::Iri(c[s..i].iter().collect()));
                         i += 1;
@@ -282,7 +316,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         let s = i;
                         while i < c.len()
                             && !c[i].is_whitespace()
-                            && !matches!(c[i], ';' | ',' | ']' | ')')
+                            && !matches!(c[i], ';' | ',' | ']' | ')' | '}')
                         {
                             if c[i] == '.' && c.get(i + 1).is_none_or(|n| n.is_whitespace()) {
                                 break;
@@ -301,7 +335,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     lang,
                 });
             }
-            '.' | ';' | ',' | '[' | ']' | '(' | ')' => {
+            '.' | ';' | ',' | '[' | ']' | '(' | ')' | '{' | '}' => {
                 out.push(Tok::Punct(ch));
                 i += 1;
             }
@@ -309,7 +343,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 let s = i;
                 while i < c.len()
                     && !c[i].is_whitespace()
-                    && !matches!(c[i], ';' | ',' | '[' | ']' | '(' | ')' | '<' | '"')
+                    && !matches!(
+                        c[i],
+                        ';' | ',' | '[' | ']' | '(' | ')' | '{' | '}' | '<' | '"'
+                    )
                 {
                     // A final `.` ends the statement, not the name.
                     if c[i] == '.' && c.get(i + 1).is_none_or(|n| n.is_whitespace() || *n == '#') {
@@ -319,7 +356,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
                 let w: String = c[s..i].iter().collect();
                 if w.is_empty() {
-                    return Err(format!("line {line}: unexpected '{ch}'"));
+                    if !recover {
+                        return Err(format!("line {line}: unexpected '{ch}'"));
+                    }
+                    out.push(Tok::Bad(format!("line {tok_line}: unexpected '{ch}'")));
+                    lines.push(tok_line);
+                    i += 1;
+                    continue;
                 }
                 if let Some(b) = w.strip_prefix("_:") {
                     out.push(Tok::Blank(b.to_string()));
@@ -330,20 +373,54 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
             }
         }
+        lines.push(tok_line);
     }
-    Ok(out)
+    Ok((out, lines))
 }
 
 struct Parser {
     toks: Vec<Tok>,
+    /// The 1-based line each token starts on.
+    lines: Vec<u32>,
     at: usize,
     prefixes: HashMap<String, String>,
     base: String,
     triples: Vec<(Term, String, Term)>,
+    /// Per triple: the line its predicate starts on, and its graph (0 = default graph,
+    /// else 1 + an index into `graphs`).
+    triple_lines: Vec<u32>,
+    triple_graphs: Vec<u32>,
+    graphs: Vec<String>,
+    graph: u32,
     blanks: usize,
+    /// Skip a broken statement (noted in `errors`) instead of failing the file.
+    recover: bool,
+    errors: Vec<(u32, String)>,
+    /// The last [`Tok::Bad`] a statement ran into.
+    bad_at: Option<usize>,
 }
 
 impl Parser {
+    fn new(text: &str, recover: bool) -> Result<Self, String> {
+        let (toks, lines) = tokenize(text, recover)?;
+        Ok(Parser {
+            toks,
+            lines,
+            at: 0,
+            prefixes: HashMap::new(),
+            base: String::new(),
+            triples: Vec::new(),
+            triple_lines: Vec::new(),
+            triple_graphs: Vec::new(),
+            graphs: Vec::new(),
+            graph: 0,
+            blanks: 0,
+            recover,
+            errors: Vec::new(),
+            bad_at: None,
+        })
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.at)
     }
@@ -352,6 +429,21 @@ impl Parser {
         let t = self.toks.get(self.at).cloned();
         self.at += 1;
         t
+    }
+
+    /// The line of the next token (the last line once the tokens run out).
+    fn line(&self) -> u32 {
+        self.lines
+            .get(self.at)
+            .or(self.lines.last())
+            .copied()
+            .unwrap_or(1)
+    }
+
+    fn push(&mut self, t: Triple, line: u32) {
+        self.triples.push(t);
+        self.triple_lines.push(line);
+        self.triple_graphs.push(self.graph);
     }
 
     fn iri(&self, raw: &str) -> String {
@@ -371,6 +463,7 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Term, String> {
+        let line = self.line();
         match self.next() {
             Some(Tok::Iri(s)) => Ok(Term::Iri(self.iri(&s))),
             Some(Tok::Pname(p)) => Ok(Term::Iri(self.expand(&p)?)),
@@ -424,13 +517,15 @@ impl Parser {
                 for item in items.into_iter().rev() {
                     self.blanks += 1;
                     let cell = Term::Blank(format!("list{}", self.blanks));
-                    self.triples
-                        .push((cell.clone(), format!("{RDF}first"), item));
-                    self.triples
-                        .push((cell.clone(), format!("{RDF}rest"), rest));
+                    self.push((cell.clone(), format!("{RDF}first"), item), line);
+                    self.push((cell.clone(), format!("{RDF}rest"), rest), line);
                     rest = cell;
                 }
                 Ok(rest)
+            }
+            Some(Tok::Bad(msg)) => {
+                self.bad_at = Some(self.at - 1);
+                Err(msg)
             }
             other => Err(format!("expected a term but found {other:?}")),
         }
@@ -438,13 +533,14 @@ impl Parser {
 
     fn predicate_objects(&mut self, subject: &Term) -> Result<(), String> {
         loop {
+            let line = self.line();
             let pred = match self.term()? {
                 Term::Iri(p) => p,
                 other => return Err(format!("a predicate must be an IRI, not {other:?}")),
             };
             loop {
                 let obj = self.term()?;
-                self.triples.push((subject.clone(), pred.clone(), obj));
+                self.push((subject.clone(), pred.clone(), obj), line);
                 if self.peek() == Some(&Tok::Punct(',')) {
                     self.next();
                     continue;
@@ -457,7 +553,7 @@ impl Parser {
                 }
                 if matches!(
                     self.peek(),
-                    Some(Tok::Punct('.')) | Some(Tok::Punct(']')) | None
+                    Some(Tok::Punct('.')) | Some(Tok::Punct(']')) | Some(Tok::Punct('}')) | None
                 ) {
                     return Ok(());
                 }
@@ -468,54 +564,182 @@ impl Parser {
     }
 
     fn run(&mut self) -> Result<(), String> {
-        while let Some(t) = self.peek().cloned() {
-            match t {
-                Tok::Word(w)
-                    if w.eq_ignore_ascii_case("@prefix") || w.eq_ignore_ascii_case("prefix") =>
-                {
-                    self.next();
-                    let p = match self.next() {
-                        Some(Tok::Pname(p)) => p.trim_end_matches(':').to_string(),
-                        other => return Err(format!("expected a prefix name, found {other:?}")),
-                    };
-                    let ns = match self.next() {
-                        Some(Tok::Iri(i)) => i,
-                        other => return Err(format!("expected a namespace IRI, found {other:?}")),
-                    };
-                    self.prefixes.insert(p, ns);
-                    if w.starts_with('@') {
-                        self.next();
+        self.statements(false)
+    }
+
+    /// Statements up to the end (or, inside a TriG graph block, up to its `}`). With
+    /// `recover`, a statement that fails is noted with its first line, its triples are
+    /// dropped and reading goes on after its `.`.
+    fn statements(&mut self, in_graph: bool) -> Result<(), String> {
+        while let Some(t) = self.peek() {
+            if in_graph && *t == Tok::Punct('}') {
+                return Ok(());
+            }
+            let (start_line, start_tok, start_triples) =
+                (self.line(), self.at, self.triples.len());
+            if let Err(e) = self.statement(in_graph) {
+                if !self.recover {
+                    return Err(e);
+                }
+                let e = match e.strip_prefix("line ") {
+                    Some(_) => e,
+                    None => format!("line {start_line}: {e}"),
+                };
+                self.errors.push((start_line, e));
+                self.triples.truncate(start_triples);
+                self.triple_lines.truncate(start_triples);
+                self.triple_graphs.truncate(start_triples);
+                // An unclosed string or IRI ends its line: the statement is cut there and
+                // the next line starts the next one.
+                if let Some(k) = self.bad_at.take().filter(|&k| k >= start_tok) {
+                    let next_line = self.lines.get(k + 1).copied().unwrap_or(u32::MAX);
+                    if next_line > self.lines[k] {
+                        self.at = k + 1;
+                        continue;
                     }
                 }
-                Tok::Word(w)
-                    if w.eq_ignore_ascii_case("@base") || w.eq_ignore_ascii_case("base") =>
-                {
-                    self.next();
-                    if let Some(Tok::Iri(i)) = self.next() {
-                        self.base = i;
-                    }
-                    if w.starts_with('@') {
-                        self.next();
-                    }
+                // Else go on after the next `.` (or before a graph's closing `}`).
+                if self.at <= start_tok {
+                    self.at = start_tok + 1;
                 }
-                _ => {
-                    let s = self.term()?;
-                    if self.peek() != Some(&Tok::Punct('.')) {
-                        self.predicate_objects(&s)?;
+                while let Some(t) = self.peek() {
+                    if in_graph && *t == Tok::Punct('}') {
+                        break;
                     }
-                    match self.next() {
-                        Some(Tok::Punct('.')) => {}
-                        other => {
-                            return Err(format!(
-                                "expected '.' at the end of a statement, found {other:?}"
-                            ))
-                        }
+                    let dot = *t == Tok::Punct('.');
+                    self.at += 1;
+                    if dot {
+                        break;
                     }
                 }
             }
         }
         Ok(())
     }
+
+    fn statement(&mut self, in_graph: bool) -> Result<(), String> {
+        let Some(t) = self.peek().cloned() else {
+            return Ok(());
+        };
+        match t {
+            Tok::Word(w) if w.eq_ignore_ascii_case("@prefix") || w.eq_ignore_ascii_case("prefix") => {
+                self.next();
+                let p = match self.next() {
+                    Some(Tok::Pname(p)) => p.trim_end_matches(':').to_string(),
+                    other => return Err(format!("expected a prefix name, found {other:?}")),
+                };
+                let ns = match self.next() {
+                    Some(Tok::Iri(i)) => i,
+                    other => return Err(format!("expected a namespace IRI, found {other:?}")),
+                };
+                self.prefixes.insert(p, ns);
+                if w.starts_with('@') {
+                    self.next();
+                }
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("@base") || w.eq_ignore_ascii_case("base") => {
+                self.next();
+                if let Some(Tok::Iri(i)) = self.next() {
+                    self.base = i;
+                }
+                if w.starts_with('@') {
+                    self.next();
+                }
+            }
+            // TriG: `GRAPH <g> { ... }`, `<g> { ... }` or `{ ... }` (the default graph).
+            Tok::Word(w) if !in_graph && w.eq_ignore_ascii_case("graph") => {
+                self.next();
+                let g = self.term()?;
+                self.graph_block(Some(g))?;
+            }
+            Tok::Punct('{') if !in_graph => self.graph_block(None)?,
+            _ => {
+                let s = self.term()?;
+                if !in_graph && self.peek() == Some(&Tok::Punct('{')) {
+                    return self.graph_block(Some(s));
+                }
+                if self.peek() != Some(&Tok::Punct('.')) {
+                    self.predicate_objects(&s)?;
+                }
+                match self.peek() {
+                    Some(Tok::Punct('.')) => {
+                        self.next();
+                    }
+                    // The last statement of a TriG graph may leave out its `.`.
+                    Some(Tok::Punct('}')) if in_graph => {}
+                    other => {
+                        return Err(format!(
+                            "expected '.' at the end of a statement, found {other:?}"
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A TriG graph block: its statements carry the graph's name.
+    fn graph_block(&mut self, name: Option<Term>) -> Result<(), String> {
+        match self.next() {
+            Some(Tok::Punct('{')) => {}
+            other => return Err(format!("expected '{{' to open a graph, found {other:?}")),
+        }
+        let outer = self.graph;
+        self.graph = match name {
+            Some(Term::Iri(i)) | Some(Term::Blank(i)) => {
+                match self.graphs.iter().position(|g| *g == i) {
+                    Some(k) => k as u32 + 1,
+                    None => {
+                        self.graphs.push(i);
+                        self.graphs.len() as u32
+                    }
+                }
+            }
+            _ => 0,
+        };
+        let res = self.statements(true);
+        self.graph = outer;
+        res?;
+        match self.next() {
+            Some(Tok::Punct('}')) => {}
+            other => return Err(format!("expected '}}' to close a graph, found {other:?}")),
+        }
+        if self.peek() == Some(&Tok::Punct('.')) {
+            self.next();
+        }
+        Ok(())
+    }
+}
+
+/// Triples read from an RDF data file, each with where it is written.
+#[derive(Default)]
+pub(crate) struct LocatedTriples {
+    pub triples: Vec<Triple>,
+    /// Per triple: its 1-based line (0 when unknown), its locator (0 = none, else 1 + an
+    /// index into `names`: a JSON Pointer or an XML element path) and its named graph
+    /// (the same way).
+    pub lines: Vec<u32>,
+    pub pointers: Vec<u32>,
+    pub graphs: Vec<u32>,
+    pub names: Vec<String>,
+    /// Statements skipped as unreadable: their first line and what was wrong.
+    pub errors: Vec<(u32, String)>,
+}
+
+/// Every triple of a Turtle or TriG document with the line its predicate starts on and
+/// its graph; a broken statement is skipped and noted, the rest is read.
+pub(crate) fn parse_located(text: &str) -> Result<LocatedTriples, String> {
+    let mut p = Parser::new(text, true)?;
+    p.run()?;
+    let n = p.triples.len();
+    Ok(LocatedTriples {
+        triples: p.triples,
+        lines: p.triple_lines,
+        pointers: vec![0; n],
+        graphs: p.triple_graphs,
+        names: p.graphs,
+        errors: p.errors,
+    })
 }
 
 /// True when `text` looks like Turtle rather than JSON or YAML.
@@ -576,14 +800,7 @@ pub(crate) fn xsd_type(iri: &str) -> Option<&'static str> {
 /// blank nodes as `_:<label>`, literals as their text (language tag and datatype
 /// dropped). Fails on what this reader cannot parse (unknown prefix, missing `.`).
 pub fn parse_triples(text: &str) -> Result<Vec<(String, String, String)>, String> {
-    let mut p = Parser {
-        toks: tokenize(text)?,
-        at: 0,
-        prefixes: HashMap::new(),
-        base: String::new(),
-        triples: Vec::new(),
-        blanks: 0,
-    };
+    let mut p = Parser::new(text, false)?;
     p.run()?;
     let show = |t: Term| match t {
         Term::Iri(i) => i,
@@ -598,14 +815,7 @@ pub fn parse_triples(text: &str) -> Result<Vec<(String, String, String)>, String
 
 /// Every triple of a Turtle (or N-Triples) document as reader terms.
 pub(crate) fn parse_terms(text: &str) -> Result<Vec<Triple>, String> {
-    let mut p = Parser {
-        toks: tokenize(text)?,
-        at: 0,
-        prefixes: HashMap::new(),
-        base: String::new(),
-        triples: Vec::new(),
-        blanks: 0,
-    };
+    let mut p = Parser::new(text, false)?;
     p.run()?;
     Ok(p.triples)
 }
@@ -837,14 +1047,7 @@ fn pick_preferred_literal(terms: &[Term]) -> Option<String> {
 pub fn schema_from_turtle_with_warnings(
     text: &str,
 ) -> Result<(OntologySchema, Vec<String>), String> {
-    let mut p = Parser {
-        toks: tokenize(text)?,
-        at: 0,
-        prefixes: HashMap::new(),
-        base: String::new(),
-        triples: Vec::new(),
-        blanks: 0,
-    };
+    let mut p = Parser::new(text, false)?;
     p.run()?;
     schema_from_triples(p.triples, "Turtle")
 }
