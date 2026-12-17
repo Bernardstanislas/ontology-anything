@@ -1,0 +1,6 @@
+entity_types:
+  - name: Company
+    key: name
+    properties:
+      name: {type: string, required: true}
+      revenue: number

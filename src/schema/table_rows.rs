@@ -105,7 +105,8 @@ const MAX_TAIL: usize = 64;
 
 /// Lower-case letters and digits only: `Grand Total` -> `grandtotal`.
 fn fold(s: &str) -> String {
-    s.chars()
+    crate::ir::nfc(s)
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()

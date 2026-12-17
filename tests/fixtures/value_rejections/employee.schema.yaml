@@ -1,0 +1,13 @@
+# Typed properties and value rules: what breaks one is held, never dropped silently.
+entity_types:
+  - name: Employee
+    key: name
+    properties:
+      name: {type: string, required: true}
+      age: integer
+      score: {type: number, minimum: 0, maximum: 100}
+      level: {type: string, enum: [junior, senior]}
+      email: {type: string, pattern: "^[^@\\s]+@[^@\\s]+$"}
+      active: boolean
+      revenue: number
+      joined: date
