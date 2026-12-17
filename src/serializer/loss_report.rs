@@ -1093,7 +1093,9 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
     }
 
     // Relation rules: `disjoint_with` on relation types (`owl:propertyDisjointWith`),
-    // `property_chain` (`owl:propertyChainAxiom`) and `asymmetric` (`owl:AsymmetricProperty`).
+    // `property_chain` (`owl:propertyChainAxiom`), `asymmetric` (`owl:AsymmetricProperty`),
+    // `symmetric`, `transitive` and `inverse_of` (`owl:SymmetricProperty`,
+    // `owl:TransitiveProperty`, `owl:inverseOf`).
     let constraint_count = |kind: ConstraintKind| {
         ir.schema
             .constraints
@@ -1123,6 +1125,24 @@ pub fn compute_loss_report(ir: &OntologyIR, format: OutputFormat, output: &Value
             constraint_count(ConstraintKind::Asymmetric),
             ["AsymmetricProperty", "\"asymmetric\""],
             "owl:AsymmetricProperty axioms",
+        ),
+        (
+            "symmetric",
+            constraint_count(ConstraintKind::Symmetric),
+            ["SymmetricProperty", "\"symmetric\""],
+            "owl:SymmetricProperty axioms",
+        ),
+        (
+            "transitive",
+            constraint_count(ConstraintKind::Transitive),
+            ["TransitiveProperty", "\"transitive\""],
+            "owl:TransitiveProperty axioms",
+        ),
+        (
+            "inverse_of",
+            ir.schema.inverse_pairs().len(),
+            ["inverseOf", "\"inverse_of\""],
+            "owl:inverseOf axioms",
         ),
         // A foreign key over several columns: `key_columns` in the schema, or the
         // `foreign_key` rule `auto_ontology_mcp` keeps on the source Term.

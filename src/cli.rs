@@ -450,10 +450,11 @@ pub fn load_schema_with_warnings(path: &Path) -> Result<(OntologySchema, Vec<Str
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let (mut schema, warnings, format) = crate::schema::load::schema_from_text(&raw, &ext)
+    let (mut schema, mut warnings, format) = crate::schema::load::schema_from_text(&raw, &ext)
         .map_err(|e| EngineError::InvalidSchema(format!("{}: {e}", path.display())))?;
     schema.expand_inheritance();
     schema.validate()?;
+    warnings.extend(schema.relation_rule_warnings());
     info!(
         path = %path.display(),
         format = format.as_str(),

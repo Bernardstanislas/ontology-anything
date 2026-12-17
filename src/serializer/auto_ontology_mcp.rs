@@ -470,6 +470,32 @@ fn type_concepts(ir: &OntologyIR) -> Vec<Value> {
     out
 }
 
+/// The entity type whose `define_entity.ontology.constraints` carries relation rule `c`
+/// as given: a `symmetric`, `transitive` or `inverse_of` rule rides on its relation's
+/// source type (as a `foreign_key` does), so `--schema` reads it back. `None` for any other
+/// rule, or a relation whose source is any type (`*`).
+fn relation_rule_owner<'a>(
+    schema: &'a crate::schema::OntologySchema,
+    c: &crate::schema::SchemaConstraint,
+) -> Option<&'a str> {
+    use crate::schema::ConstraintKind;
+    if !matches!(
+        ConstraintKind::parse(&c.kind),
+        Some(ConstraintKind::Symmetric | ConstraintKind::Transitive | ConstraintKind::InverseOf)
+    ) {
+        return None;
+    }
+    let rt = schema
+        .relation_types
+        .iter()
+        .find(|r| r.name == c.target.trim())?;
+    schema
+        .entity_types
+        .iter()
+        .find(|e| e.name == rt.source)
+        .map(|e| e.name.as_str())
+}
+
 /// One warning per kind of schema rule the store cannot keep, with its count and targets.
 fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
     let schema = &ir.schema;
@@ -494,7 +520,7 @@ fn store_loss_warnings(ir: &OntologyIR) -> Vec<String> {
             .iter()
             .filter(|c| {
                 let (ty, _) = c.split_target();
-                !entity_names.contains(ty)
+                !entity_names.contains(ty) && relation_rule_owner(schema, c).is_none()
             })
             .map(|c| format!("{} {}", c.kind, c.target))
             .collect(),
@@ -977,6 +1003,22 @@ pub(crate) fn write(
         // A multi-column foreign key: the store keeps the Term's `ontology.constraints` as
         // given, so the key's pairs and auto-ontology-mcp's name for it travel there.
         let mut entity_constraints = entity_constraints;
+        // So do the symmetric, transitive and inverse_of rules of relations from this type.
+        let relation_rules: Vec<Value> = ir
+            .schema
+            .constraints
+            .iter()
+            .filter(|c| relation_rule_owner(&ir.schema, c) == Some(type_name))
+            .map(|c| constraint_json(c, true))
+            .collect();
+        if !relation_rules.is_empty() {
+            debug!(
+                entity_type = type_name,
+                rules = relation_rules.len(),
+                "relation characteristics kept in define_entity.ontology.constraints"
+            );
+        }
+        entity_constraints.extend(relation_rules);
         for rt in ir
             .schema
             .relation_types

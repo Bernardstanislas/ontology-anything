@@ -959,6 +959,9 @@ fn check_constraint(
         }
         // Checked once per relation type in `check_cardinality`.
         ConstraintKind::Cardinality => {}
+        // Each only implies facts (the reverse, the chained or the inverse edge), which are
+        // left to downstream reasoners: no stated fact can break them.
+        ConstraintKind::Symmetric | ConstraintKind::Transitive | ConstraintKind::InverseOf => {}
         ConstraintKind::Irreflexive => {
             for r in relations
                 .iter()

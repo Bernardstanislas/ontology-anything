@@ -24,7 +24,9 @@
 //! a named term (`same_as`), `owl:hasKey` (`keys`), `owl:oneOf` on a datatype range
 //! (`enum_values`), a QUDT or schema.org unit on a datatype property (`unit`),
 //! `owl:InverseFunctionalProperty` (cardinality), `owl:IrreflexiveProperty`,
-//! `owl:AsymmetricProperty` (`asymmetric`), `owl:propertyDisjointWith` and
+//! `owl:AsymmetricProperty` (`asymmetric`), `owl:SymmetricProperty` (`symmetric`),
+//! `owl:TransitiveProperty` (`transitive`), `owl:inverseOf` between two named object
+//! properties (`inverse_of`, once per pair), `owl:propertyDisjointWith` and
 //! `owl:AllDisjointProperties` between object properties (relation `disjoint_with`),
 //! `owl:propertyChainAxiom` over object properties (`property_chain`),
 //! `owl:differentFrom` and `owl:AllDifferent` (`different_from`, when the individuals
@@ -35,8 +37,9 @@
 //! relations, `required`, `enum_values`, cardinality and `range` / `pattern` /
 //! `relation_count` constraints, merged with the OWL definitions of the same file (OWL
 //! wins a clash, which is warned).
-//! Other OWL rules (`owl:inverseOf`, classes defined by an `owl:Restriction`, other
-//! property characteristics...) and SHACL rules the schema cannot hold (`sh:or`,
+//! Other OWL rules (`owl:inverseOf` on an anonymous `ObjectInverseOf` or an undeclared
+//! property, classes defined by an `owl:Restriction`, `owl:ReflexiveProperty`...) and
+//! SHACL rules the schema cannot hold (`sh:or`,
 //! `sh:xone`, `sh:and`, `sh:not`, `sh:sparql`, `sh:qualifiedValueShape`, `sh:closed`...)
 //! cannot be expressed in the schema: [`schema_from_turtle_with_warnings`] names each
 //! kind, its count and its targets, and the CLI puts them in `meta.warnings` and on
@@ -1266,6 +1269,9 @@ pub(crate) fn schema_from_triples(
         format!("{OWL}DatatypeProperty"),
         format!("{RDF}Property"),
         format!("{OWL}FunctionalProperty"),
+        // Only object properties can be symmetric or transitive (OWL 2 RDF mapping).
+        format!("{OWL}SymmetricProperty"),
+        format!("{OWL}TransitiveProperty"),
     ];
     let mut skipped = 0usize;
     let class_at: HashMap<String, usize> = {
@@ -1516,6 +1522,10 @@ pub(crate) fn schema_from_triples(
         datatype_properties_skipped = skipped,
         owl_rules_read = read.len(),
         constraints = constraints.len(),
+        relation_characteristics = constraints
+            .iter()
+            .filter(|c| matches!(c.kind.as_str(), "symmetric" | "transitive" | "inverse_of"))
+            .count(),
         owl_rules_not_read = owl_not_read,
         triples = triples.len(),
         format,
@@ -1713,7 +1723,10 @@ fn unit_of(idx: &Index, property: &str) -> Option<String> {
 /// `owl:equivalentClass` / `owl:sameAs` / `owl:equivalentProperty` to a named term ->
 /// `same_as`; `owl:hasKey` -> `keys`; `owl:InverseFunctionalProperty` -> cardinality;
 /// `owl:IrreflexiveProperty` -> an `irreflexive` constraint; `owl:AsymmetricProperty` ->
-/// an `asymmetric` constraint; `owl:propertyDisjointWith` and `owl:AllDisjointProperties`
+/// an `asymmetric` constraint; `owl:SymmetricProperty` / `owl:TransitiveProperty` ->
+/// `symmetric` / `transitive`; `owl:inverseOf` between two known object properties -> one
+/// `inverse_of` constraint per pair (`q owl:inverseOf p` after `p owl:inverseOf q` is the
+/// same rule); `owl:propertyDisjointWith` and `owl:AllDisjointProperties`
 /// between object properties -> relation `disjoint_with`; `owl:propertyChainAxiom` over
 /// object properties -> a `property_chain` constraint; `owl:differentFrom` and
 /// `owl:AllDifferent` (`owl:distinctMembers` or `owl:members`) -> a `different_from`
@@ -1810,6 +1823,32 @@ fn read_owl_rules(
                 }
                 read.insert(t.clone());
             }
+        } else if *p == owl("inverseOf") {
+            // Both ends named object properties; `ObjectInverseOf(p)` (a blank subject or
+            // object) and an undeclared property stay unread and reach `meta.warnings`.
+            if let (Some(a), Some(b)) = (
+                rel_at(&si, relation_types),
+                oi.as_deref().and_then(|o| rel_at(o, relation_types)),
+            ) {
+                let (an, bn) = (
+                    relation_types[a].name.clone(),
+                    relation_types[b].name.clone(),
+                );
+                let stated = constraints.iter().any(|c| {
+                    c.kind == "inverse_of"
+                        && c.inverse_relation().is_some_and(|r| {
+                            (c.target == an && r == bn) || (c.target == bn && r == an)
+                        })
+                });
+                if !stated {
+                    constraints.push(SchemaConstraint {
+                        kind: "inverse_of".into(),
+                        target: an,
+                        params: json!({ "relation": bn }),
+                    });
+                }
+                read.insert(t.clone());
+            }
         } else if *p == owl("equivalentClass") || *p == owl("sameAs") {
             if let (Some(a), Some(o)) = (class_at(&si, entity_types), oi) {
                 let name = same_as_name(&o, entity_types);
@@ -1864,9 +1903,14 @@ fn read_owl_rules(
                     params: Value::Null,
                 });
                 read.insert(t.clone());
-            } else if oi.as_deref() == Some(owl("AsymmetricProperty").as_str()) {
+            } else if let Some(kind) = match oi.as_deref() {
+                Some(o) if o == owl("AsymmetricProperty") => Some("asymmetric"),
+                Some(o) if o == owl("SymmetricProperty") => Some("symmetric"),
+                Some(o) if o == owl("TransitiveProperty") => Some("transitive"),
+                _ => None,
+            } {
                 let c = SchemaConstraint {
-                    kind: "asymmetric".into(),
+                    kind: kind.into(),
                     target: relation_types[a].name.clone(),
                     params: Value::Null,
                 };

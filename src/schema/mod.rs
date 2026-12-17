@@ -596,6 +596,7 @@ impl ExtractionOptions {
         let mut parsed = parsed;
         if let Some(s) = parsed.ontology_schema.as_mut() {
             s.expand_inheritance();
+            parsed.schema_warnings.extend(s.relation_rule_warnings());
             // Say what the schema (an export, an OWL file, SQL DDL...) held that it did not read.
             let raw: Option<Value> = serde_json::from_str(t)
                 .ok()
@@ -1331,8 +1332,131 @@ impl OntologySchema {
         for c in &self.constraints {
             self.check_constraint(c, &entity_names, &rel_names)?;
         }
+        // A symmetric relation states `y -> x` for every `x -> y`, which an asymmetric
+        // one (or a sub-relation of one) forbids: only an empty relation obeys both.
+        for c in self
+            .constraints
+            .iter()
+            .filter(|c| ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Symmetric))
+        {
+            let r = c.target.trim();
+            if self.relation_has_constraint(r, ConstraintKind::Asymmetric) {
+                return Err(EngineError::InvalidSchema(format!(
+                    "relation type '{r}' cannot be both symmetric and asymmetric"
+                )));
+            }
+        }
 
         Ok(())
+    }
+
+    /// True when relation `rel` itself is declared `symmetric` or `transitive`. Unlike
+    /// [`Self::relation_has_constraint`], a parent's characteristic is not passed down: a
+    /// sub-relation of a symmetric or transitive relation need not be either (OWL 2).
+    pub fn relation_is(&self, rel: &str, kind: ConstraintKind) -> bool {
+        self.constraints
+            .iter()
+            .any(|c| ConstraintKind::parse(&c.kind) == Some(kind) && c.target.trim() == rel)
+    }
+
+    /// Each `inverse_of` pair once, in schema order: `(a, b)` and `(b, a)` are one pair,
+    /// and the first one stated is kept.
+    pub fn inverse_pairs(&self) -> Vec<(&str, &str)> {
+        let mut out: Vec<(&str, &str)> = Vec::new();
+        for c in &self.constraints {
+            if ConstraintKind::parse(&c.kind) != Some(ConstraintKind::InverseOf) {
+                continue;
+            }
+            let Some(b) = c.inverse_relation() else {
+                continue;
+            };
+            let a = c.target.trim();
+            if !out
+                .iter()
+                .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                out.push((a, b));
+            }
+        }
+        out
+    }
+
+    /// The relation types `rel` is the inverse of, from `inverse_of` stated on either side.
+    pub fn inverses_of<'a>(&'a self, rel: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for (a, b) in self.inverse_pairs() {
+            let other = if a == rel {
+                b
+            } else if b == rel {
+                a
+            } else {
+                continue;
+            };
+            if !out.contains(&other) {
+                out.push(other);
+            }
+        }
+        out
+    }
+
+    /// Schema rules that load but that reasoners may refuse or that look like a slip, one
+    /// plain-English line each, for `meta.warnings`: a `transitive` relation with a
+    /// single-valued cardinality, `irreflexive` or `asymmetric` rule, or `disjoint_with`
+    /// (OWL 2 DL allows these only on simple properties, and a transitive one is not), and
+    /// an `inverse_of` pair whose ends are not each other's swapped source and target.
+    pub fn relation_rule_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for rt in &self.relation_types {
+            let r = rt.name.as_str();
+            if !self.relation_is(r, ConstraintKind::Transitive) {
+                continue;
+            }
+            let mut simple_only: Vec<String> = Vec::new();
+            if let Some(card) = self
+                .cardinality_of(r)
+                .filter(|c| c.single_target() || c.single_source())
+            {
+                simple_only.push(format!("cardinality {}", card.as_str()));
+            }
+            for (kind, name) in [
+                (ConstraintKind::Irreflexive, "irreflexive"),
+                (ConstraintKind::Asymmetric, "asymmetric"),
+            ] {
+                if self.relation_has_constraint(r, kind) {
+                    simple_only.push(name.into());
+                }
+            }
+            if !rt.disjoint_with.is_empty() {
+                simple_only.push(format!("disjoint_with {}", rt.disjoint_with.join(", ")));
+            }
+            if !simple_only.is_empty() {
+                out.push(format!(
+                    "relation '{r}' is transitive and also has {}: OWL 2 DL allows these only on a simple (non-transitive) property, so a DL reasoner such as HermiT may refuse the ontology",
+                    simple_only.join(", ")
+                ));
+            }
+        }
+        let ends = |n: &str| {
+            self.relation_types
+                .iter()
+                .find(|r| r.name == n)
+                .map(|r| (r.source.as_str(), r.target.as_str()))
+        };
+        let differ = |x: &str, y: &str| x != "*" && y != "*" && x != y;
+        for (a, b) in self.inverse_pairs() {
+            let (Some((a_src, a_tgt)), Some((b_src, b_tgt))) = (ends(a), ends(b)) else {
+                continue;
+            };
+            if differ(a_src, b_tgt) || differ(a_tgt, b_src) {
+                out.push(format!(
+                    "relation '{a}' ({a_src} -> {a_tgt}) is the inverse of '{b}' ({b_src} -> {b_tgt}), but their ends are not swapped: the inverse of {a_src} -> {a_tgt} runs {a_tgt} -> {a_src}"
+                ));
+            }
+        }
+        for w in &out {
+            tracing::debug!("{w}");
+        }
+        out
     }
 
     fn check_constraint(
@@ -1410,9 +1534,26 @@ impl OntologySchema {
                     return bad("params.cardinality must be one_to_one, one_to_many, many_to_one or many_to_many".into());
                 }
             }
-            ConstraintKind::Irreflexive | ConstraintKind::Asymmetric => {
+            ConstraintKind::Irreflexive
+            | ConstraintKind::Asymmetric
+            | ConstraintKind::Symmetric
+            | ConstraintKind::Transitive => {
                 if !is_rel {
                     return bad("target must be a relation type".into());
+                }
+            }
+            ConstraintKind::InverseOf => {
+                if !is_rel {
+                    return bad("target must be a relation type".into());
+                }
+                match c.inverse_relation() {
+                    Some(r) if rel_names.contains(r) => {}
+                    Some(r) => {
+                        return bad(format!("params.relation names unknown relation type '{r}'"))
+                    }
+                    None => {
+                        return bad("params.relation must name the inverse relation type".into())
+                    }
                 }
             }
             ConstraintKind::PropertyChain => {
@@ -1747,6 +1888,18 @@ pub enum ConstraintKind {
     /// Relation `target` never links `x` to `y` and `y` to `x` at the same time, nor an
     /// entity to itself (`owl:AsymmetricProperty`).
     Asymmetric,
+    /// Relation `target` holds both ways: `x -> y` means `y -> x` (`owl:SymmetricProperty`).
+    /// Not passed down to sub-relations (OWL does not), and the reverse edge is never
+    /// added to the output: downstream reasoners infer it.
+    Symmetric,
+    /// Relation `target` chains: `x -> y` and `y -> z` mean `x -> z`
+    /// (`owl:TransitiveProperty`). Not passed down to sub-relations, and implied edges are
+    /// never added to the output.
+    Transitive,
+    /// Relation `target` is the inverse of relation `params.relation`: `x target y` means
+    /// `y relation x` and back (`owl:inverseOf`). Stated once, it holds both ways; inverse
+    /// edges are never added to the output.
+    InverseOf,
     /// `Type.prop` is less than `Type.<params.other>` on the same item (`sh:lessThan`), or
     /// less than or equal to it when `params.or_equals` is true (`sh:lessThanOrEquals`).
     /// Numbers and ISO dates / date-times compare as values, other values as text, and two
@@ -1755,7 +1908,7 @@ pub enum ConstraintKind {
 }
 
 impl ConstraintKind {
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 15] = [
         "unique",
         "required",
         "enum",
@@ -1768,6 +1921,9 @@ impl ConstraintKind {
         "property_chain",
         "asymmetric",
         "less_than",
+        "symmetric",
+        "transitive",
+        "inverse_of",
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -1783,6 +1939,9 @@ impl ConstraintKind {
             "different_from" | "all_different" => Self::DifferentFrom,
             "property_chain" | "chain" => Self::PropertyChain,
             "asymmetric" => Self::Asymmetric,
+            "symmetric" => Self::Symmetric,
+            "transitive" => Self::Transitive,
+            "inverse_of" | "inverse" | "inverseof" | "inverse_relation" => Self::InverseOf,
             "less_than" | "less_than_or_equals" | "lessthan" => Self::LessThan,
             _ => return None,
         })
@@ -1822,6 +1981,17 @@ impl SchemaConstraint {
             .get("property")
             .and_then(Value::as_str)
             .or_else(|| self.split_target().1)
+    }
+
+    /// The other relation type of an `inverse_of` constraint (`params.relation`, or a bare
+    /// string `params`).
+    pub fn inverse_relation(&self) -> Option<&str> {
+        self.params
+            .get("relation")
+            .and_then(Value::as_str)
+            .or_else(|| self.params.as_str())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
     }
 
     /// The property a `less_than` constraint compares with (`params.other`).
@@ -2461,6 +2631,41 @@ mod tests {
             s.validate().is_err(),
             "a sub-relation disjoint with its parent"
         );
+    }
+
+    #[test]
+    fn symmetric_transitive_and_inverse_of_parse_validate_and_pair_once() {
+        for (raw, want) in [
+            ("symmetric", ConstraintKind::Symmetric),
+            ("Transitive", ConstraintKind::Transitive),
+            ("inverse_of", ConstraintKind::InverseOf),
+            ("inverse", ConstraintKind::InverseOf),
+            ("inverseOf", ConstraintKind::InverseOf),
+        ] {
+            assert_eq!(ConstraintKind::parse(raw), Some(want), "{raw}");
+        }
+        for n in ["symmetric", "transitive", "inverse_of"] {
+            assert!(ConstraintKind::NAMES.contains(&n));
+        }
+        let s: OntologySchema = serde_json::from_value(json!({
+            "entity_types": [{"name": "Person"}],
+            "relation_types": [
+                {"name": "HAS_PARENT", "source": "Person", "target": "Person"},
+                {"name": "HAS_CHILD", "source": "Person", "target": "Person"},
+                {"name": "KNOWS", "source": "Person", "target": "Person"}
+            ],
+            "constraints": [
+                {"kind": "inverse", "target": "HAS_CHILD", "params": {"relation": "HAS_PARENT"}},
+                {"kind": "inverse_of", "target": "HAS_PARENT", "params": {"relation": "HAS_CHILD"}},
+                {"kind": "symmetric", "target": "KNOWS"}
+            ]
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        assert_eq!(s.inverse_pairs(), [("HAS_CHILD", "HAS_PARENT")]);
+        assert_eq!(s.inverses_of("HAS_PARENT"), ["HAS_CHILD"]);
+        assert!(s.relation_is("KNOWS", ConstraintKind::Symmetric));
+        assert!(s.relation_rule_warnings().is_empty());
     }
 
     #[test]
