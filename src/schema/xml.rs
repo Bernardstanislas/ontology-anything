@@ -2,10 +2,23 @@
 //! namespaces, attributes and text. Handles comments, CDATA, processing instructions,
 //! character references, the five predefined entities and the internal `<!ENTITY>`
 //! declarations ontology files use for namespaces (`&owl;Class`). No DTD validation.
+//!
+//! Entities are read inertly and bounded, as Meta Ontology Lean reads them: expansion
+//! may add at most [`MAX_ENTITY_GROWTH`] characters to a document (or the document's own
+//! length, when that is more), counted at each declaration and at each reference, and
+//! checked before the expansion is built, so an entity bomb (`&lol9;`) is refused in
+//! milliseconds. An entity that refers to itself is refused. External (`SYSTEM`,
+//! `PUBLIC`) and parameter (`%`) entities are never fetched or expanded; their names are
+//! kept in [`Document::unread_entities`].
 
 use std::collections::HashMap;
 
+use tracing::warn;
+
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// Characters entity expansion may add to one document (16 Mi, MOL's `maxEntityGrowth`).
+pub(crate) const MAX_ENTITY_GROWTH: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Element {
@@ -43,24 +56,69 @@ impl Element {
 
 pub(crate) struct Document {
     pub root: Element,
+    /// External (`SYSTEM` / `PUBLIC`) and parameter entities, never fetched or expanded,
+    /// in declaration order; a parameter entity's name keeps its `%`.
+    pub unread_entities: Vec<String>,
+}
+
+impl Document {
+    /// One plain-English line per entity left unread, for a reader's warnings.
+    pub fn unread_warnings(&self) -> Vec<String> {
+        self.unread_entities
+            .iter()
+            .map(|n| {
+                if n.starts_with('%') {
+                    format!("XML parameter entity '{n}' not expanded")
+                } else {
+                    format!("external XML entity '{n}' not fetched")
+                }
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn parse(text: &str) -> Result<Document, String> {
+    let c: Vec<char> = text.trim_start_matches('\u{feff}').chars().collect();
+    // A very large file may use namespace entities on every line; it may at most double.
+    let limit = MAX_ENTITY_GROWTH.max(c.len());
     let mut r = Reader {
-        c: text.trim_start_matches('\u{feff}').chars().collect(),
+        c,
         i: 0,
         entities: HashMap::new(),
+        limit,
+        budget: limit,
+        unread: Vec::new(),
     };
     r.prolog()?;
     let scope = vec![HashMap::from([("xml".to_string(), XML_NS.to_string())])];
     let root = r.element(&scope)?;
-    Ok(Document { root })
+    Ok(Document {
+        root,
+        unread_entities: r.unread,
+    })
+}
+
+/// A declared internal entity: its expanded value, that value's length in characters,
+/// and the entities it names that were not declared yet (so a cycle is seen).
+struct Entity {
+    value: String,
+    chars: usize,
+    pending: Vec<String>,
+}
+
+enum Rep<'a> {
+    Char(char),
+    Entity(&'a str, &'a Entity),
 }
 
 struct Reader {
     c: Vec<char>,
     i: usize,
-    entities: HashMap<String, String>,
+    entities: HashMap<String, Entity>,
+    /// Characters expansion may add to the whole document, and what is left of them.
+    limit: usize,
+    budget: usize,
+    unread: Vec<String>,
 }
 
 impl Reader {
@@ -134,8 +192,7 @@ impl Reader {
                 None if ch == '>' && depth <= 0 => {
                     let body: String = self.c[start..self.i].iter().collect();
                     self.i += 1;
-                    self.read_entities(&body);
-                    return Ok(());
+                    return self.read_entities(&body);
                 }
                 None => {}
             }
@@ -144,74 +201,158 @@ impl Reader {
         self.err("unterminated DOCTYPE")
     }
 
-    /// `<!ENTITY owl "http://www.w3.org/2002/07/owl#" >` declarations.
-    fn read_entities(&mut self, body: &str) {
+    /// `<!ENTITY owl "http://www.w3.org/2002/07/owl#" >` declarations. External and
+    /// parameter entities are named in `unread`, never fetched.
+    fn read_entities(&mut self, body: &str) -> Result<(), String> {
         let mut rest = body;
         while let Some(at) = rest.find("<!ENTITY") {
             rest = &rest[at + 8..];
-            let t = rest.trim_start();
-            if t.starts_with('%') {
-                continue;
+            let mut t = rest.trim_start();
+            let param = t.starts_with('%');
+            if param {
+                t = t[1..].trim_start();
             }
             let name: String = t.chars().take_while(|c| !c.is_whitespace()).collect();
+            if name.is_empty() {
+                continue;
+            }
             let after = t[name.len()..].trim_start();
-            let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'');
+            let Some(q) = quote.filter(|_| !param) else {
+                let shown = if param { format!("%{name}") } else { name };
+                warn!(
+                    entity = %shown,
+                    kind = if param { "parameter" } else { "external" },
+                    "XML entity not expanded or fetched"
+                );
+                if !self.unread.contains(&shown) {
+                    self.unread.push(shown);
+                }
                 continue;
             };
-            if let Some(end) = after[1..].find(q) {
-                let value = after[1..1 + end].to_string();
-                let value = self.unescape(&value);
-                self.entities.insert(name, value);
+            let Some(end) = after[1..].find(q) else {
+                continue;
+            };
+            let raw = &after[1..1 + end];
+            let (value, pending) = self.expand(raw, Some(&name))?;
+            if pending.contains(&name) {
+                warn!(entity = %name, "recursive XML entity refused");
+                return Err(format!("XML entity '{name}' refers to itself recursively"));
             }
+            let chars = value.chars().count();
+            self.entities.insert(
+                name,
+                Entity {
+                    value,
+                    chars,
+                    pending,
+                },
+            );
         }
+        Ok(())
     }
 
-    fn unescape(&self, s: &str) -> String {
-        if !s.contains('&') {
-            return s.to_string();
-        }
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(at) = rest.find('&') {
-            out.push_str(&rest[..at]);
-            rest = &rest[at..];
-            let Some(end) = rest.find(';') else {
-                out.push_str(rest);
-                return out;
-            };
-            let name = &rest[1..end];
-            let rep = match name {
-                "lt" => Some("<".to_string()),
-                "gt" => Some(">".to_string()),
-                "amp" => Some("&".to_string()),
-                "quot" => Some("\"".to_string()),
-                "apos" => Some("'".to_string()),
-                _ if name.starts_with("#x") || name.starts_with("#X") => {
-                    u32::from_str_radix(&name[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .map(String::from)
-                }
-                _ if name.starts_with('#') => name[1..]
-                    .parse::<u32>()
+    /// What `&name;` stands for, or `None` to keep it as written.
+    fn lookup<'a>(&'a self, name: &'a str) -> Option<Rep<'a>> {
+        let ch = match name {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if name.starts_with("#x") || name.starts_with("#X") => {
+                u32::from_str_radix(&name[2..], 16)
                     .ok()
                     .and_then(char::from_u32)
-                    .map(String::from),
-                _ => self.entities.get(name).cloned(),
-            };
-            match rep {
-                Some(r) => {
-                    out.push_str(&r);
-                    rest = &rest[end + 1..];
+            }
+            _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => return self.entities.get(name).map(|e| Rep::Entity(name, e)),
+        };
+        ch.map(Rep::Char)
+    }
+
+    /// Replaces the references in `s`. Counts first what the entities add, refusing
+    /// before anything is built when that passes the document's budget. Returns the text
+    /// and the undeclared entities it (or an entity it uses) names. `owner` is the entity
+    /// being declared, named in the error instead of the one it uses.
+    fn expand(&mut self, s: &str, owner: Option<&str>) -> Result<(String, Vec<String>), String> {
+        if !s.contains('&') {
+            return Ok((s.to_string(), Vec::new()));
+        }
+        let refs = |s: &'_ str| {
+            let mut out = Vec::new();
+            let mut from = 0;
+            while let Some(at) = s[from..].find('&').map(|k| from + k) {
+                match s[at..].find(';') {
+                    // A stray `&` (`a & b &amp; c`) is text; the reference after it reads.
+                    Some(end)
+                        if s[at + 1..at + end]
+                            .contains(|c: char| c == '&' || c.is_whitespace()) =>
+                    {
+                        from = at + 1;
+                    }
+                    Some(end) => {
+                        out.push((at, at + end + 1));
+                        from = at + end + 1;
+                    }
+                    None => break,
                 }
+            }
+            out
+        };
+        let spans = refs(s);
+        let mut grows = 0usize;
+        let mut pending: Vec<String> = Vec::new();
+        for &(a, b) in &spans {
+            let name = &s[a + 1..b - 1];
+            match self.lookup(name) {
+                Some(Rep::Entity(n, e)) => {
+                    grows = grows.saturating_add(e.chars.saturating_sub(b - a));
+                    if grows > self.budget {
+                        let who = owner.unwrap_or(n).to_string();
+                        warn!(entity = %who, limit = self.limit, "XML entity expansion refused");
+                        return Err(format!(
+                            "XML entity expansion exceeds {} characters (entity '{who}')",
+                            self.limit
+                        ));
+                    }
+                    for p in e.pending.iter().filter(|_| owner.is_some()) {
+                        if !pending.contains(p) {
+                            pending.push(p.clone());
+                        }
+                    }
+                }
+                Some(Rep::Char(_)) => {}
+                // Only a declaration needs its forward references (to see a cycle).
                 None => {
-                    out.push('&');
-                    rest = &rest[1..];
+                    if owner.is_some()
+                        && !name.is_empty()
+                        && !name.starts_with('#')
+                        && !pending.iter().any(|p| p == name)
+                    {
+                        pending.push(name.to_string());
+                    }
                 }
             }
         }
-        out.push_str(rest);
-        out
+        self.budget -= grows;
+        let mut out = String::with_capacity(s.len() + grows);
+        let mut last = 0;
+        for (a, b) in spans {
+            out.push_str(&s[last..a]);
+            match self.lookup(&s[a + 1..b - 1]) {
+                Some(Rep::Char(c)) => out.push(c),
+                Some(Rep::Entity(_, e)) => out.push_str(&e.value),
+                None => out.push_str(&s[a..b]),
+            }
+            last = b;
+        }
+        out.push_str(&s[last..]);
+        Ok((out, pending))
+    }
+
+    fn unescape(&mut self, s: &str) -> Result<String, String> {
+        self.expand(s, None).map(|(t, _)| t)
     }
 
     fn name(&mut self) -> String {
@@ -270,7 +411,7 @@ impl Reader {
             };
             self.i += 1;
             let v = self.skip_past(&q.to_string())?;
-            let v = self.unescape(&v);
+            let v = self.unescape(&v)?;
             if an == "xmlns" {
                 decls.insert(String::new(), v);
             } else if let Some(p) = an.strip_prefix("xmlns:") {
@@ -342,7 +483,7 @@ impl Reader {
                     self.i += 1;
                 }
                 let t: String = self.c[start..self.i].iter().collect();
-                let t = self.unescape(&t);
+                let t = self.unescape(&t)?;
                 el.text.push_str(&t);
             }
         }
@@ -401,5 +542,97 @@ mod tests {
             Some("http://www.w3.org/2002/07/owl#Thing")
         );
         assert_eq!(c.children[0].text, "a & b<c>");
+        let d = parse("<r a=\"x & y &amp; z\">1 & 2 &lt; 3 &unknown; &#65;</r>").unwrap();
+        assert_eq!(d.root.attr_any("a"), Some("x & y & z"));
+        assert_eq!(d.root.text, "1 & 2 < 3 &unknown; A");
+    }
+    /// `<!ENTITY lol0 "lol">` and `<!ENTITY lolN "&lol(N-1);" x10>` up to `lol{n}`.
+    fn laughs(n: usize, body: &str) -> String {
+        let mut d =
+            String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE r [\n<!ENTITY lol0 \"lol\">\n");
+        for k in 1..=n {
+            d.push_str(&format!(
+                "<!ENTITY lol{k} \"{}\">\n",
+                format!("&lol{};", k - 1).repeat(10)
+            ));
+        }
+        d.push_str("]>\n");
+        d.push_str(body);
+        d
+    }
+
+    #[test]
+    fn entity_bomb_is_refused_fast() {
+        let doc = laughs(9, "<r>&lol9;</r>");
+        assert!(doc.len() < 1024, "{}", doc.len());
+        let t = std::time::Instant::now();
+        let e = parse(&doc).err().expect("a billion laughs must be refused");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(e.contains("16777216") && e.contains("entity 'lol"), "{e}");
+        // Within the budget the same shape still reads.
+        let small = parse(&laughs(3, "<r a=\"&lol1;\">&lol3;</r>")).unwrap();
+        assert_eq!(small.root.text.len(), 3000);
+        assert_eq!(small.root.attr_any("a").map(str::len), Some(30));
+    }
+
+    #[test]
+    fn entity_bomb_by_many_references_is_refused() {
+        // A 1 Mi-char entity is fine once; twenty references add 20 Mi chars.
+        let big = "a".repeat(1 << 20);
+        let refs = "&big;".repeat(20);
+        let doc = format!("<!DOCTYPE r [<!ENTITY big \"{big}\">]><r>&big;</r>");
+        assert_eq!(parse(&doc).unwrap().root.text.len(), 1 << 20);
+        let doc = format!("<!DOCTYPE r [<!ENTITY big \"{big}\">]><r>{refs}</r>");
+        let e = parse(&doc)
+            .err()
+            .expect("twenty references must be refused");
+        assert!(e.contains("16777216") && e.contains("entity 'big'"), "{e}");
+        let doc = format!(
+            "<!DOCTYPE r [<!ENTITY big \"{big}\">]><r>{}<x a=\"{refs}\"/></r>",
+            "&big;".repeat(10)
+        );
+        assert!(parse(&doc).is_err());
+    }
+
+    #[test]
+    fn entity_bomb_recursive_entity_is_refused() {
+        let e = parse("<!DOCTYPE r [<!ENTITY a \"x&a;\">]><r>&a;</r>")
+            .err()
+            .unwrap();
+        assert!(e.contains("'a'") && e.contains("itself"), "{e}");
+        let e = parse("<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]><r>&b;</r>")
+            .err()
+            .unwrap();
+        assert!(e.contains("'b'") && e.contains("itself"), "{e}");
+    }
+
+    #[test]
+    fn external_entity_is_named_not_fetched() {
+        let x = r##"<?xml version="1.0"?>
+<!DOCTYPE r [
+  <!ENTITY owl "http://www.w3.org/2002/07/owl#">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+  <!ENTITY pub PUBLIC "-//X//EN" "http://example.org/x.dtd">
+  <!ENTITY % param SYSTEM "http://example.org/p.dtd">
+  %param;
+]>
+<r a="&sys;">&owl;Class &pub;</r>"##;
+        let d = parse(x).unwrap();
+        assert_eq!(d.unread_entities, ["sys", "pub", "%param"]);
+        assert_eq!(d.root.text, "http://www.w3.org/2002/07/owl#Class &pub;");
+        assert_eq!(d.root.attr_any("a"), Some("&sys;"));
+        assert_eq!(
+            d.unread_warnings(),
+            [
+                "external XML entity 'sys' not fetched",
+                "external XML entity 'pub' not fetched",
+                "XML parameter entity '%param' not expanded",
+            ]
+        );
+        assert!(parse("<r/>").unwrap().unread_entities.is_empty());
     }
 }

@@ -409,6 +409,7 @@ pub(crate) fn parse_located(v: &Value) -> Result<super::turtle::LocatedTriples, 
         graphs: vec![0; n],
         names: r.pointers,
         errors: Vec::new(),
+        notes: Vec::new(),
     })
 }
 

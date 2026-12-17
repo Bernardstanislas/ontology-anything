@@ -147,6 +147,7 @@ fn mk_rel(id: &str, ty: &str, src: &str, dst: &str, ev: &str) -> Relation {
 fn mk_ir(schema: OntologySchema, entities: Vec<Entity>, relations: Vec<Relation>) -> OntologyIR {
     OntologyIR {
         meta: ExtractionMeta {
+            schema_derived_from: None,
             input_modality: Modality::Text,
             schema_mode: SchemaMode::Strict,
             extraction_strategy: "test".into(),

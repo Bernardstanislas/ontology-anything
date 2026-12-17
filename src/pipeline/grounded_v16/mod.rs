@@ -236,6 +236,7 @@ impl GroundedV16Strategy {
     ) -> OntologyIR {
         OntologyIR {
             meta: ExtractionMeta {
+                schema_derived_from: None,
                 source_blake3: Default::default(),
                 source_tags: Default::default(),
                 verifier: Default::default(),

@@ -521,6 +521,10 @@ pub fn preprocess_rdf(
             skipped - MAX_LISTED_ERRORS
         ));
     }
+    for n in &lt.notes {
+        info!(file = file.unwrap_or(""), note = %n, "rdf data entity left unread");
+        warnings.push(format!("{}: {n}", syntax.name()));
+    }
     let prebuilt = build(lt, syntax, file);
     info!(
         file = file.unwrap_or(""),
@@ -1292,5 +1296,59 @@ mod tests {
             vec!["http://e/g1".to_string(), "http://e/g2".to_string()]
         );
         assert_eq!(lt.graphs, vec![1, 1, 2]);
+    }
+
+    #[test]
+    fn rdfxml_entity_bomb_is_an_error_not_a_hang() {
+        let mut doc =
+            String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE rdf:RDF [<!ENTITY lol0 \"lol\">");
+        for k in 1..=9 {
+            doc.push_str(&format!(
+                "<!ENTITY lol{k} \"{}\">",
+                format!("&lol{};", k - 1).repeat(10)
+            ));
+        }
+        doc.push_str("]>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://e/\"><rdf:Description rdf:about=\"http://e/a\"><ex:p>&lol9;</ex:p></rdf:Description></rdf:RDF>");
+        assert!(doc.len() < 1024);
+        let t = std::time::Instant::now();
+        let r = preprocess_rdf(
+            doc.as_bytes(),
+            Some("application/rdf+xml"),
+            "application/xml",
+            Some("bomb.rdf"),
+        )
+        .expect("RDF/XML is RDF");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
+        match r {
+            Err(EngineError::UnprocessableEntity(m)) => {
+                assert!(m.contains("XML entity expansion exceeds 16777216"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rdfxml_external_entity_is_a_warning() {
+        let doc = "<?xml version=\"1.0\"?>\n<!DOCTYPE rdf:RDF [<!ENTITY ext SYSTEM \"file:///etc/passwd\">]>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://e/\"><rdf:Description rdf:about=\"http://e/a\"><ex:p>&ext;</ex:p></rdf:Description></rdf:RDF>";
+        let parts = preprocess_rdf(
+            doc.as_bytes(),
+            Some("application/rdf+xml"),
+            "application/xml",
+            Some("x.rdf"),
+        )
+        .expect("RDF/XML is RDF")
+        .unwrap();
+        assert!(
+            parts[0]
+                .warnings
+                .iter()
+                .any(|w| w.ends_with("external XML entity 'ext' not fetched")),
+            "{:?}",
+            parts[0].warnings
+        );
     }
 }

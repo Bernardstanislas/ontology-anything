@@ -60,6 +60,7 @@ fn merged_ir() -> OntologyIR {
     chat.verified = Some(true);
     OntologyIR {
         meta: ExtractionMeta {
+            schema_derived_from: None,
             input_modality: Modality::Text,
             schema_mode: SchemaMode::Strict,
             extraction_strategy: "test".into(),

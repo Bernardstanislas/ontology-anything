@@ -41,6 +41,7 @@ impl ExtractionStrategy for CustomSinglePassStrategy {
         props.insert("name".to_string(), json!("CustomEntity"));
         Ok(OntologyIR {
             meta: ExtractionMeta {
+                schema_derived_from: None,
                 source_blake3: Default::default(),
                 source_tags: Default::default(),
                 verifier: Default::default(),

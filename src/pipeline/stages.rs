@@ -202,6 +202,7 @@ impl ExtractionStrategy for ComposableStrategy {
 
         let mut ir = OntologyIR {
             meta: ExtractionMeta {
+                schema_derived_from: None,
                 input_modality: input.modality,
                 schema_mode: options.schema_mode,
                 extraction_strategy: self.name.clone(),

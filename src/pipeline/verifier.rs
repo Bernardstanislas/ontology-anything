@@ -658,6 +658,7 @@ mod tests {
     fn ir() -> OntologyIR {
         OntologyIR {
             meta: ExtractionMeta {
+                schema_derived_from: None,
                 input_modality: Modality::Text,
                 schema_mode: SchemaMode::Auto,
                 extraction_strategy: "t".into(),

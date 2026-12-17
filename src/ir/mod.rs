@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::schema::{OntologySchema, SchemaMode};
+use crate::schema::{OntologySchema, SchemaLineage, SchemaMode};
 
 pub(crate) mod identity;
 pub mod known;
@@ -481,6 +481,10 @@ pub struct ExtractionMeta {
     /// Evidence verifier the run used (`exact`, `fuzzy`, `off` or a plugin's name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier: Option<String>,
+    /// What the schema file said it was made from (Meta Ontology Lean's `derived_from`:
+    /// tool, report SHA-256, number of sources). Present only when the schema had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_derived_from: Option<SchemaLineage>,
 }
 
 /// Why a candidate fact was withheld from the verified output.

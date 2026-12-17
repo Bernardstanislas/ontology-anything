@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     aom, graphql, jsonld, jsonschema, owl, prose, rdfxml, sql, turtle, xml, EntityTypeDef,
-    IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
+    IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint, SchemaLineage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +195,22 @@ pub fn schema_from_text(
     raw: &str,
     ext: &str,
 ) -> Result<(OntologySchema, Vec<String>, SchemaFormat), String> {
+    schema_from_text_with_lineage(raw, ext).map(|(s, w, f, _)| (s, w, f))
+}
+
+/// [`schema_from_text`] plus what the file says it was made from ([`schema_lineage`]).
+pub fn schema_from_text_with_lineage(
+    raw: &str,
+    ext: &str,
+) -> Result<
+    (
+        OntologySchema,
+        Vec<String>,
+        SchemaFormat,
+        Option<SchemaLineage>,
+    ),
+    String,
+> {
     let format = detect(raw, ext);
     let raw = raw.trim_start_matches('\u{feff}');
     let (schema, warnings) = match format {
@@ -212,19 +228,27 @@ pub fn schema_from_text(
             } else {
                 "N-Triples"
             };
-            turtle::schema_from_triples(triples, name)?
+            let imports = imports_in(&triples, name);
+            let (schema, mut w) = turtle::schema_from_triples(triples, name)?;
+            w.extend(imports);
+            (schema, w)
         }
         SchemaFormat::RdfXml => {
-            let triples = rdfxml::parse_terms(raw).map_err(|e| format!("RDF/XML: {e}"))?;
-            turtle::schema_from_triples(triples, "RDF/XML")?
+            let (triples, notes) = rdfxml::parse_terms(raw).map_err(|e| format!("RDF/XML: {e}"))?;
+            let imports = imports_in(&triples, "RDF/XML");
+            let (schema, mut w) = turtle::schema_from_triples(triples, "RDF/XML")?;
+            w.extend(imports);
+            w.extend(entity_notes(notes, "RDF/XML"));
+            (schema, w)
         }
         SchemaFormat::OwlXml | SchemaFormat::OwlFunctional | SchemaFormat::Manchester => {
-            let (axioms, mut unread, name) = match format {
-                SchemaFormat::OwlXml => (
-                    owl::parse_owl_xml(raw).map_err(|e| format!("OWL/XML: {e}"))?,
-                    Vec::new(),
-                    "OWL/XML",
-                ),
+            let mut notes = Vec::new();
+            let (mut axioms, mut unread, name) = match format {
+                SchemaFormat::OwlXml => {
+                    let (a, n) = owl::parse_owl_xml(raw).map_err(|e| format!("OWL/XML: {e}"))?;
+                    notes = n;
+                    (a, Vec::new(), "OWL/XML")
+                }
                 SchemaFormat::OwlFunctional => (
                     owl::parse_functional(raw)
                         .map_err(|e| format!("OWL Functional Syntax: {e}"))?,
@@ -237,7 +261,10 @@ pub fn schema_from_text(
                     (a, u, "Manchester OWL Syntax")
                 }
             };
+            let imports = take_imports(&mut axioms, name);
             let (triples, mut w) = owl::axioms_to_triples(&axioms, name);
+            w.extend(imports);
+            w.extend(entity_notes(notes, name));
             let (schema, rdf_w) = turtle::schema_from_triples(triples, name)?;
             // Manchester sections with no axiom form, by kind and count.
             unread.sort();
@@ -282,10 +309,90 @@ pub fn schema_from_text(
                 schema,
                 w,
                 value_format(&value, format == SchemaFormat::Yaml),
+                schema_lineage(&value),
             ));
         }
     };
-    Ok((schema, warnings, format))
+    Ok((schema, warnings, format, None))
+}
+
+/// What a schema document says it was made from: the top-level `derived_from` that
+/// Meta Ontology Lean writes beside `ontology_anything_schema` (`tool`, `from.sha256` of
+/// the report, `sources[]` with each file's SHA-256). `None` when there is none.
+pub fn schema_lineage(v: &Value) -> Option<SchemaLineage> {
+    let d = v.get("derived_from")?.as_object()?;
+    let lineage = SchemaLineage {
+        tool: d
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        report_sha256: d
+            .get("from")
+            .and_then(|f| f.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        sources: d
+            .get("sources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    };
+    tracing::info!(
+        tool = %lineage.tool,
+        "meta-ontology schema derived from report sha256={} sources={}",
+        lineage.report_sha256.as_deref().unwrap_or("none"),
+        lineage.sources
+    );
+    Some(lineage)
+}
+
+/// One warning per `owl:imports` in `triples`: the imported ontology is never fetched,
+/// so what it declares is not in the schema.
+fn imports_in(triples: &[turtle::Triple], syntax: &str) -> Vec<String> {
+    let imports = format!("{}imports", turtle::OWL);
+    let mut out: Vec<String> = Vec::new();
+    for (_, p, o) in triples {
+        if *p == imports {
+            if let turtle::Term::Iri(iri) = o {
+                let w = import_warning(syntax, iri);
+                if !out.contains(&w) {
+                    out.push(w);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Removes the `Import(<iri>)` axioms of an OWL document and says each one is not fetched.
+fn take_imports(axioms: &mut Vec<owl::Node>, syntax: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    axioms.retain(|a| match a {
+        owl::Node::App(f, args) if f == "Import" => {
+            if let [owl::Node::Iri(iri)] = args.as_slice() {
+                let w = import_warning(syntax, iri);
+                if !out.contains(&w) {
+                    out.push(w);
+                }
+            }
+            false
+        }
+        _ => true,
+    });
+    out
+}
+
+fn import_warning(syntax: &str, iri: &str) -> String {
+    tracing::info!(syntax, iri, "owl:imports not fetched");
+    format!("{syntax} schema: owl:imports <{iri}> not fetched")
+}
+
+/// The XML reader's notes (an external entity not fetched) as schema warnings.
+fn entity_notes(notes: Vec<String>, syntax: &str) -> Vec<String> {
+    notes
+        .into_iter()
+        .map(|n| format!("{syntax} schema: {n}"))
+        .collect()
 }
 
 /// True when `v` is a `meta-ontology concepts` / `export --to ontology-anything` JSON
@@ -647,7 +754,10 @@ pub fn schema_from_value(
     let (schema, warnings) = match format {
         SchemaFormat::JsonLd => {
             let triples = jsonld::parse_terms(v).map_err(|e| format!("JSON-LD: {e}"))?;
-            turtle::schema_from_triples(triples, "JSON-LD")?
+            let imports = imports_in(&triples, "JSON-LD");
+            let (schema, mut w) = turtle::schema_from_triples(triples, "JSON-LD")?;
+            w.extend(imports);
+            (schema, w)
         }
         SchemaFormat::AomExport => aom::schema_from_aom_with_warnings(v)
             .map_err(|e| format!("auto-ontology-mcp export: {e}"))?,
@@ -708,6 +818,115 @@ mod tests {
         assert_eq!(detect(r##"{"@context": {}}"##, ""), SchemaFormat::JsonLd);
         assert_eq!(detect(r##"{"entity_types": []}"##, ""), SchemaFormat::Json);
         assert_eq!(detect("entity_types: []", "yaml"), SchemaFormat::Yaml);
+    }
+
+    #[test]
+    fn imports_not_fetched_in_any_owl_syntax() {
+        let iri = "http://example.org/imported.owl";
+        let docs = [
+            (
+                format!(
+                    r##"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Ontology rdf:about="http://example.org/o"><owl:imports rdf:resource="{iri}"/></owl:Ontology>
+  <owl:Class rdf:about="http://example.org/o#A"/>
+</rdf:RDF>"##
+                ),
+                "owl",
+                SchemaFormat::RdfXml,
+            ),
+            (
+                format!(
+                    r##"<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#" ontologyIRI="http://example.org/o">
+  <Import>{iri}</Import>
+  <Declaration><Class IRI="http://example.org/o#A"/></Declaration>
+</Ontology>"##
+                ),
+                "owx",
+                SchemaFormat::OwlXml,
+            ),
+            (
+                format!(
+                    "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<http://example.org/o> a owl:Ontology ; owl:imports <{iri}> .\n<http://example.org/o#A> a owl:Class .\n"
+                ),
+                "ttl",
+                SchemaFormat::Turtle,
+            ),
+            (
+                format!(
+                    "Prefix(:=<http://example.org/o#>)\nOntology(<http://example.org/o>\n  Import(<{iri}>)\n  Declaration(Class(:A))\n)\n"
+                ),
+                "ofn",
+                SchemaFormat::OwlFunctional,
+            ),
+            (
+                format!("Prefix: : <http://example.org/o#>\nOntology: <http://example.org/o>\nImport: <{iri}>\nClass: A\n"),
+                "omn",
+                SchemaFormat::Manchester,
+            ),
+        ];
+        for (doc, ext, want) in docs {
+            let (schema, w, format) = schema_from_text(&doc, ext).unwrap();
+            assert_eq!(format, want);
+            assert!(
+                schema.entity_types.iter().any(|e| e.name == "A"),
+                "{want:?}"
+            );
+            let named: Vec<&String> = w
+                .iter()
+                .filter(|w| w.contains(&format!("owl:imports <{iri}> not fetched")))
+                .collect();
+            assert_eq!(named.len(), 1, "{want:?}: {w:?}");
+            assert!(!w.iter().any(|w| w.contains("Import not read")), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn external_entity_in_schema_is_a_warning_and_bomb_an_error() {
+        let rdf = r##"<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [ <!ENTITY ext SYSTEM "file:///etc/passwd"> ]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Class rdf:about="http://example.org/o#A"/>
+</rdf:RDF>"##;
+        let (_, w, _) = schema_from_text(rdf, "owl").unwrap();
+        assert!(
+            w.iter()
+                .any(|w| w == "RDF/XML schema: external XML entity 'ext' not fetched"),
+            "{w:?}"
+        );
+        let owx = rdf
+            .replace(
+                "rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:owl",
+                "Ontology xmlns",
+            )
+            .replace("</rdf:RDF>", "</Ontology>")
+            .replace(
+                "<owl:Class rdf:about=\"http://example.org/o#A\"/>",
+                "<Declaration><Class IRI=\"http://example.org/o#A\"/></Declaration>",
+            );
+        let (_, w, f) = schema_from_text(&owx, "owx").unwrap();
+        assert_eq!(f, SchemaFormat::OwlXml);
+        assert!(
+            w.iter()
+                .any(|w| w.contains("external XML entity 'ext' not fetched")),
+            "{w:?}"
+        );
+
+        let mut bomb =
+            String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE rdf:RDF [<!ENTITY l0 \"lol\">");
+        for k in 1..=9 {
+            bomb.push_str(&format!(
+                "<!ENTITY l{k} \"{}\">",
+                format!("&l{};", k - 1).repeat(10)
+            ));
+        }
+        bomb.push_str("]>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"x\">&l9;</rdf:Description></rdf:RDF>");
+        let e = schema_from_text(&bomb, "rdf").err().unwrap();
+        assert!(
+            e.starts_with("RDF/XML: XML entity expansion exceeds 16777216"),
+            "{e}"
+        );
     }
 
     #[test]

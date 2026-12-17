@@ -1406,3 +1406,100 @@ DisjointProperties: age, height, hasParent
         schema.validate().unwrap_or_else(|e| panic!("{file}: {e}"));
     }
 }
+
+/// Meta Ontology Lean writes `derived_from` (tool, report SHA-256, every source file's
+/// SHA-256) beside `ontology_anything_schema`. It reads without a warning and reaches
+/// `meta.schema_derived_from` of the result; a schema without it adds no such key.
+#[test]
+fn schema_derived_from_reaches_meta_only_when_the_schema_has_it() {
+    use ontology_engine::schema::load::{schema_from_value, schema_lineage};
+    use ontology_engine::schema::ExtractionOptions;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/meta_ontology/derived_from/concepts.json");
+    let concepts: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+    let want = serde_json::json!({"tool": "meta-ontology 0.1.0", "sources": 2});
+
+    let (schema, warnings, _) = schema_from_value(&concepts, false).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(schema.entity_types[0].name, "SharedCustomer");
+    let lineage = schema_lineage(&concepts).unwrap();
+    assert_eq!(serde_json::to_value(&lineage).unwrap(), want);
+    let (_, warnings) = load_schema_with_warnings(&fixture).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // A report named as the source gives its SHA-256.
+    let mut from_report = concepts.clone();
+    from_report["derived_from"]["from"] =
+        serde_json::json!({"file": "report.json", "sha256": "ab12"});
+    assert_eq!(
+        schema_lineage(&from_report)
+            .unwrap()
+            .report_sha256
+            .as_deref(),
+        Some("ab12")
+    );
+
+    // API options carry it too.
+    let opts = serde_json::json!({"schema_mode": "strict", "ontology_schema": concepts});
+    let parsed = ExtractionOptions::parse(&opts.to_string()).unwrap();
+    assert_eq!(parsed.schema_derived_from, Some(lineage.clone()));
+    assert!(
+        parsed.schema_warnings.is_empty(),
+        "{:?}",
+        parsed.schema_warnings
+    );
+
+    // CLI property_graph output: meta.schema_derived_from, no warning.
+    let (out, stderr) = extract(&fixture);
+    assert_eq!(out["meta"]["schema_derived_from"], want, "{}", out["meta"]);
+    assert!(
+        !stderr
+            .lines()
+            .any(|l| l.starts_with("warning:") && l.contains("derived_from")),
+        "{stderr}"
+    );
+    assert!(
+        !out["meta"]["warnings"].to_string().contains("derived_from"),
+        "{}",
+        out["meta"]
+    );
+
+    // The auto_ontology_mcp output's meta says the same.
+    let aom = Command::new(env!("CARGO_BIN_EXE_ontology-anything"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ONTOLOGY_CONFIG")
+        .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
+        .env_remove("RUST_LOG")
+        .args(["extract", "examples/team.csv", "--offline", "-m", "strict"])
+        .args(["-f", "auto_ontology_mcp", "--schema"])
+        .arg(&fixture)
+        .output()
+        .unwrap();
+    assert!(
+        aom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aom.stderr)
+    );
+    let aom: Value = serde_json::from_slice(&aom.stdout).unwrap();
+    assert_eq!(aom["meta"]["schema_derived_from"], want, "{}", aom["meta"]);
+
+    // Without derived_from: no key at all.
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("schema.json");
+    std::fs::write(&plain, concepts["ontology_anything_schema"].to_string()).unwrap();
+    assert!(schema_lineage(&concepts["ontology_anything_schema"]).is_none());
+    let (out, _) = extract(&plain);
+    assert!(
+        out["meta"].get("schema_derived_from").is_none(),
+        "{}",
+        out["meta"]
+    );
+    let opts = serde_json::json!({"ontology_schema": concepts["ontology_anything_schema"]});
+    assert!(ExtractionOptions::parse(&opts.to_string())
+        .unwrap()
+        .schema_derived_from
+        .is_none());
+}

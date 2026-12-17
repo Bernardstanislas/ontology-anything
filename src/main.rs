@@ -537,16 +537,16 @@ async fn serve() -> AnyResult<ExitCode> {
 }
 
 async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
-    let (schema, schema_warnings) = match args.schema.as_deref() {
+    let (schema, schema_warnings, schema_derived_from) = match args.schema.as_deref() {
         Some(p) => {
-            let (s, w) = cli::load_schema_with_warnings(p)?;
+            let (s, w, lineage) = cli::load_schema_with_lineage(p)?;
             // Rules the schema could not hold are said here too, not only in `meta.warnings`.
             for w in &w {
                 eprintln!("warning: {w}");
             }
-            (Some(s), w)
+            (Some(s), w, lineage)
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), None),
     };
     let open = args.mode == Some(Mode::Open);
     if open && args.check_direction {
@@ -635,6 +635,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         verifier: String::new(),
         source_tags: args.source_tags.iter().cloned().collect(),
         schema_warnings,
+        schema_derived_from,
         check_direction: args.check_direction,
         execution_mode: args.execution_mode.map(CliExecutionMode::into_mode),
         verification_level: args
@@ -1549,6 +1550,7 @@ async fn extract_dir_merged(
     let source_tags = options.source_tags.clone();
     let source_uri = options.source_uri.clone();
     let schema_warnings = options.schema_warnings.clone();
+    let schema_derived_from = options.schema_derived_from.clone();
     let verification_level = options.verification_level.take();
     let verification_policy = options.verification_policy;
     let user_schema = options.ontology_schema.clone();
@@ -1790,6 +1792,9 @@ async fn extract_dir_merged(
         if !merged.meta.warnings.contains(w) {
             merged.meta.warnings.push(w.clone());
         }
+    }
+    if schema_derived_from.is_some() {
+        merged.meta.schema_derived_from = schema_derived_from.clone();
     }
     if !source_tags.is_empty() {
         merged.meta.source_tags = source_tags.clone();
