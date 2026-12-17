@@ -553,6 +553,7 @@ pub(crate) fn write(
         block(out, &own_prop(pn), &pos);
     }
 
+    let inverse_pairs = ir.schema.inverse_pairs();
     for rt in &ir.schema.relation_types {
         let mut types: Vec<String> = vec!["rdf:Property".into(), "owl:ObjectProperty".into()];
         if let Some(card) = ir.schema.cardinality_of(&rt.name) {
@@ -575,10 +576,25 @@ pub(crate) fn write(
         }) {
             types.push("owl:AsymmetricProperty".into());
         }
+        if ir.schema.relation_is(&rt.name, ConstraintKind::Symmetric) {
+            types.push("owl:SymmetricProperty".into());
+        }
+        if ir.schema.relation_is(&rt.name, ConstraintKind::Transitive) {
+            types.push("owl:TransitiveProperty".into());
+        }
         let mut pos: Vec<(String, Vec<String>)> = vec![
             ("a".into(), types),
             ("rdfs:label".into(), vec![literal(&rt.name)]),
         ];
+        // Each `inverse_of` pair once, on the relation it was stated on.
+        let inverses: Vec<String> = inverse_pairs
+            .iter()
+            .filter(|(a, _)| *a == rt.name)
+            .map(|(_, b)| own_verb(b))
+            .collect();
+        if !inverses.is_empty() {
+            pos.push(("owl:inverseOf".into(), inverses));
+        }
         pos.extend(name_pos(&rt.name, rt.label.as_deref(), &[]));
         if !rt.disjoint_with.is_empty() {
             pos.push((

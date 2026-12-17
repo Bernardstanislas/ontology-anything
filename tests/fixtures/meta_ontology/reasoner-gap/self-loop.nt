@@ -1,0 +1,36 @@
+# a transitive symmetric property relates a thing to itself (bench/expansion_random.py seed 20261217, ontology e42)
+# claim sub C4 C2
+# claim sub C2 C1
+# claim sub C5 C6
+<http://meta-ontology.bench/e42#C0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C4> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C5> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#C6> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .
+<http://meta-ontology.bench/e42#P0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#ObjectProperty> .
+<http://meta-ontology.bench/e42#P1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#ObjectProperty> .
+<http://meta-ontology.bench/e42#P2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#ObjectProperty> .
+<http://meta-ontology.bench/e42#C4> <http://www.w3.org/2002/07/owl#equivalentClass> _:b0 .
+_:b0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Restriction> .
+_:b0 <http://www.w3.org/2002/07/owl#onProperty> <http://meta-ontology.bench/e42#P2> .
+_:b0 <http://www.w3.org/2002/07/owl#allValuesFrom> <http://meta-ontology.bench/e42#C2> .
+<http://meta-ontology.bench/e42#C1> <http://www.w3.org/2002/07/owl#disjointWith> <http://meta-ontology.bench/e42#C0> .
+<http://meta-ontology.bench/e42#C1> <http://www.w3.org/2002/07/owl#equivalentClass> _:b1 .
+_:b1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Restriction> .
+_:b1 <http://www.w3.org/2002/07/owl#onProperty> <http://meta-ontology.bench/e42#P2> .
+_:b1 <http://www.w3.org/2002/07/owl#someValuesFrom> <http://meta-ontology.bench/e42#C2> .
+<http://meta-ontology.bench/e42#P2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#TransitiveProperty> .
+<http://meta-ontology.bench/e42#C6> <http://www.w3.org/2002/07/owl#equivalentClass> _:b2 .
+_:b2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Restriction> .
+_:b2 <http://www.w3.org/2002/07/owl#onProperty> <http://meta-ontology.bench/e42#P2> .
+_:b2 <http://www.w3.org/2002/07/owl#someValuesFrom> <http://meta-ontology.bench/e42#C5> .
+<http://meta-ontology.bench/e42#C4> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://meta-ontology.bench/e42#C1> .
+<http://meta-ontology.bench/e42#C1> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://meta-ontology.bench/e42#C5> .
+<http://meta-ontology.bench/e42#P2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#SymmetricProperty> .
+<http://meta-ontology.bench/e42#P1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#SymmetricProperty> .
+<http://meta-ontology.bench/e42#C6> <http://www.w3.org/2002/07/owl#equivalentClass> _:b3 .
+_:b3 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Restriction> .
+_:b3 <http://www.w3.org/2002/07/owl#onProperty> <http://meta-ontology.bench/e42#P0> .
+_:b3 <http://www.w3.org/2002/07/owl#maxCardinality> "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .

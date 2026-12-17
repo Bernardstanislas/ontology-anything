@@ -417,6 +417,7 @@ pub(crate) fn write(
         }
         graph.push(Value::Object(p));
     }
+    let inverse_pairs = ir.schema.inverse_pairs();
     for rt in &ir.schema.relation_types {
         let mut p = Map::new();
         p.insert("@id".into(), json!(own_verb(&rt.name)));
@@ -441,7 +442,22 @@ pub(crate) fn write(
         }) {
             types.push(json!("owl:AsymmetricProperty"));
         }
+        if ir.schema.relation_is(&rt.name, ConstraintKind::Symmetric) {
+            types.push(json!("owl:SymmetricProperty"));
+        }
+        if ir.schema.relation_is(&rt.name, ConstraintKind::Transitive) {
+            types.push(json!("owl:TransitiveProperty"));
+        }
         p.insert("@type".into(), Value::Array(types));
+        // Each `inverse_of` pair once, on the relation it was stated on.
+        let inverses: Vec<Value> = inverse_pairs
+            .iter()
+            .filter(|(a, _)| *a == rt.name)
+            .map(|(_, b)| json!({"@id": own_verb(b)}))
+            .collect();
+        if !inverses.is_empty() {
+            p.insert("owl:inverseOf".into(), Value::Array(inverses));
+        }
         p.insert("rdfs:label".into(), json!(rt.name));
         name_keys(&mut p, &rt.name, rt.label.as_deref(), &[]);
         if !rt.disjoint_with.is_empty() {
