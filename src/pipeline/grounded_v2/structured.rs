@@ -747,6 +747,107 @@ fn is_heading_line(l: &str) -> bool {
     (1..=6).contains(&hashes) && t[hashes..].chars().next().is_none_or(char::is_whitespace)
 }
 
+/// True when some line of `text` is a pipe table's separator row (`| --- | --- |`): a
+/// cheap test, with no parsing, that the text may hold a Markdown table.
+pub fn has_separator_row(text: &str) -> bool {
+    text.contains('|') && text.lines().any(is_separator_row)
+}
+
+/// The text of a heading line without its `#` marks: `## Staff ##` -> `Staff`.
+fn heading_text(l: &str) -> &str {
+    l.trim()
+        .trim_start_matches('#')
+        .trim_end_matches('#')
+        .trim()
+}
+
+/// One pipe table of a text, as [`parse_markdown`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableBlock {
+    /// Char range from the header row's line start to the last row's end.
+    pub start: usize,
+    pub end: usize,
+    /// 0-based line of the header row.
+    pub line: usize,
+    /// The heading right above the table (blank lines aside), e.g. an HTML `<caption>`.
+    pub title: Option<String>,
+    /// The last heading anywhere above the table: the section it sits in.
+    pub section: Option<String>,
+}
+
+/// The pipe tables of a text in which prose and tables mix (a document converted to
+/// text: HTML, DOCX, PDF, PPTX, HWP, ODT, RTF), and how many chars of prose lie outside
+/// them, counted as [`parse_markdown`] counts its `prose` ranges. A table is what
+/// [`parse_markdown`] reads as one: a `|` header row, a separator row, then `|` rows.
+pub fn markdown_table_blocks(text: &str) -> (Vec<TableBlock>, usize) {
+    let lines: Vec<(usize, &str)> = {
+        let mut offset = 0usize;
+        text.split('\n')
+            .map(|l| {
+                let at = offset;
+                offset += l.chars().count() + 1;
+                (at, l)
+            })
+            .collect()
+    };
+    let total = text.chars().count();
+    let mut blocks = Vec::new();
+    let mut prose = 0usize;
+    let mut prose_start: Option<usize> = None;
+    let mut prose_has_text = false;
+    let mut above: Option<&str> = None;
+    let mut section: Option<&str> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (off, l) = lines[i];
+        let is_table = l.trim_start().starts_with('|')
+            && i + 1 < lines.len()
+            && is_separator_row(lines[i + 1].1);
+        if is_table {
+            if let Some(ps) = prose_start.take().filter(|_| prose_has_text) {
+                prose += off - ps;
+            }
+            prose_has_text = false;
+            let width = split_md_row(l.trim_start(), 0).len();
+            let mut j = i + 2;
+            while j < lines.len() && lines[j].1.trim_start().starts_with('|') {
+                j += 1;
+            }
+            if width >= 2 && j > i + 2 {
+                let (last_off, last) = lines[j - 1];
+                blocks.push(TableBlock {
+                    start: off,
+                    end: last_off + last.trim_end().chars().count(),
+                    line: i,
+                    title: above.map(str::to_string),
+                    section: section.map(str::to_string),
+                });
+            }
+            above = None;
+            i = j;
+            continue;
+        }
+        if !l.trim().is_empty() {
+            prose_start.get_or_insert(off);
+            if is_heading_line(l) {
+                let h = heading_text(l);
+                if !h.is_empty() {
+                    above = Some(h);
+                    section = Some(h);
+                }
+            } else {
+                prose_has_text = true;
+                above = None;
+            }
+        }
+        i += 1;
+    }
+    if let Some(ps) = prose_start.filter(|_| prose_has_text) {
+        prose += total - ps;
+    }
+    (blocks, prose)
+}
+
 pub fn parse_markdown(text: &str) -> Option<ParsedStructured> {
     let mut lines: Vec<(usize, &str)> = Vec::new();
     let mut offset = 0usize;
@@ -1424,6 +1525,28 @@ mod tests {
         )
         .unwrap();
         assert!(p.prose.is_empty(), "{:?}", p.prose);
+    }
+
+    #[test]
+    fn table_blocks_carry_their_title_place_and_the_prose_count() {
+        let text = "# Team\nMina leads it.\n\n### Staff\n\n| Person | Company |\n| --- | --- |\n| Mina Park | Lumen Labs |\n\nAfter.\n\n| Org | City |\n|---|---|\n| Lumen Labs | Seoul |";
+        let (blocks, prose) = markdown_table_blocks(text);
+        assert_eq!(blocks.len(), 2);
+        let first: String = text
+            .chars()
+            .skip(blocks[0].start)
+            .take(blocks[0].end - blocks[0].start)
+            .collect();
+        assert!(first.starts_with("| Person") && first.ends_with("Lumen Labs |"));
+        assert_eq!(blocks[0].line, 5);
+        assert_eq!(blocks[0].title.as_deref(), Some("Staff"));
+        // Prose between the heading and the table: no title, the section still holds.
+        assert_eq!(blocks[1].title, None);
+        assert_eq!(blocks[1].section.as_deref(), Some("Staff"));
+        // The same prose count `parse_markdown` gives.
+        let p = parse_markdown(text).unwrap();
+        assert_eq!(prose, p.prose.iter().map(|(a, b)| b - a).sum::<usize>());
+        assert!(has_separator_row(text) && !has_separator_row("a,b\n1,2"));
     }
 
     #[test]

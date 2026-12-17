@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::error::{EngineError, Result};
 
 pub mod aom;
+pub mod doc_tables;
 pub mod graphql;
 pub mod inline;
 pub mod jsonld;

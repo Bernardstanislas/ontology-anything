@@ -77,6 +77,10 @@ struct Source<'a> {
     body: Body,
     /// The unit a title row states (`(단위: 천원)`), for the table's number columns.
     unit: Option<String>,
+    /// Char offset and 0-based line of `text` in the document it was carved out of
+    /// (0 for a whole part), so facts cite the document's own positions.
+    char_base: usize,
+    line_base: usize,
 }
 
 /// One table read from a part: headers, rows and the unit its title states.
@@ -219,11 +223,27 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
                 .as_ref()
                 .and_then(|m| m.spans.first())
                 .and_then(|(_, _, l)| l.sheet.clone());
-            let base = match (&sheet, &p.file) {
-                (Some(s), _) => s.clone(),
-                (None, Some(f)) => stem(f).to_string(),
-                (None, None) => stem(upload).to_string(),
+            let carved = p.carved.as_ref();
+            let base = match (&sheet, carved.and_then(|c| c.name.as_ref()), &p.file) {
+                (Some(s), _, _) => s.clone(),
+                (None, Some(n), _) => n.clone(),
+                (None, None, Some(f)) => stem(f).to_string(),
+                (None, None, None) => stem(upload).to_string(),
             };
+            // Tables carved out of one document are each a type of their own, never
+            // merged by a shared title or file name: `Staff`, `Staff 2`.
+            let base = if carved.is_some() {
+                let mut name = base.clone();
+                let mut n = 2;
+                while sources.iter().any(|s| s.name == name) {
+                    name = format!("{base} {n}");
+                    n += 1;
+                }
+                name
+            } else {
+                base
+            };
+            let (char_base, line_base) = carved.map_or((0, 0), |c| (c.char_base, c.line_base));
             let Some(tables) = read_tables(&text, &p.input.detected_mime) else {
                 continue;
             };
@@ -251,6 +271,8 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
                     headers,
                     body,
                     unit,
+                    char_base,
+                    line_base,
                 });
             }
         }
@@ -404,8 +426,9 @@ impl Source<'_> {
     /// sheet and cell for a spreadsheet, else the 1-based line, plus the file.
     fn doc_at(&self, idx: &TextIndex<'_>, ch: usize, line: usize, col: usize) -> DocLocator {
         let mut d = DocLocator::default();
+        let line = line + self.line_base;
         if let Some(map) = self.locator {
-            let i = map.spans.partition_point(|s| s.0 <= ch);
+            let i = map.spans.partition_point(|s| s.0 <= ch + self.char_base);
             if let Some((start, end, loc)) = i.checked_sub(1).and_then(|i| map.spans.get(i)) {
                 d = loc.clone();
                 if d.sheet.is_some() {
@@ -417,13 +440,32 @@ impl Source<'_> {
                 }
             }
         }
-        if d.sheet.is_none() && d.line.is_none() && d.page.is_none() {
+        // A line of the converted text means nothing beside the document's own place
+        // (sheet, page, paragraph, slide, chapter): it is cited only when there is none.
+        if d.sheet.is_none()
+            && d.line.is_none()
+            && d.page.is_none()
+            && d.paragraph.is_none()
+            && d.slide.is_none()
+            && d.chapter.is_none()
+        {
             d.line = Some(line as u32 + 1);
         }
         if d.file.is_none() {
             d.file = self.file.clone();
         }
         d
+    }
+
+    /// The provenance of the text between chars `start` and `end` of the table's text,
+    /// at the document's own char offsets.
+    fn prov(&self, idx: &TextIndex<'_>, start: usize, end: usize, doc: DocLocator) -> Provenance {
+        provenance(
+            idx.slice(start, end),
+            start + self.char_base,
+            end + self.char_base,
+            doc,
+        )
     }
 
     /// The single cell (`C7`) of a sheet segment `A1:E50` that holds a value, when the
@@ -957,14 +999,9 @@ fn link_provenance(
         from.char_end.max(to.char_end),
     );
     if e - s <= MAX_RELATION_QUOTE {
-        provenance(idx.slice(s, e), s, e, doc)
+        src.prov(idx, s, e, doc)
     } else {
-        provenance(
-            idx.slice(to.char_start, to.char_end),
-            to.char_start,
-            to.char_end,
-            doc,
-        )
+        src.prov(idx, to.char_start, to.char_end, doc)
     }
 }
 
@@ -992,7 +1029,12 @@ fn note_left_out(
     let place = match (&doc.cell_range, doc.line) {
         (Some(cell), _) if doc.sheet.is_some() => format!("cell {cell}"),
         (_, Some(l)) => format!("line {l}"),
-        _ => format!("line {}", line + 1),
+        _ => match (doc.paragraph, doc.slide, doc.chapter) {
+            (Some(p), _, _) => format!("paragraph {p}"),
+            (_, Some(s), _) => format!("slide {s}"),
+            (_, _, Some(c)) => format!("chapter {c}"),
+            _ => format!("line {}", line + src.line_base + 1),
+        },
     };
     match why {
         LeftOut::Total => out.totals.push(place),
@@ -1142,12 +1184,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 entity_type: plan.row_type.clone(),
                 properties,
                 aliases: Vec::new(),
-                provenance: vec![provenance(
-                    idx.slice(name_cell.char_start, name_cell.char_end),
-                    name_cell.char_start,
-                    name_cell.char_end,
-                    doc,
-                )],
+                provenance: vec![src.prov(&idx, name_cell.char_start, name_cell.char_end, doc)],
                 confidence: Some(1.0),
             });
             for &k in &plan.targeted {
@@ -1178,12 +1215,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                         entity_type: ty.clone(),
                         properties: props,
                         aliases: Vec::new(),
-                        provenance: vec![provenance(
-                            idx.slice(c.char_start, c.char_end),
-                            c.char_start,
-                            c.char_end,
-                            doc,
-                        )],
+                        provenance: vec![src.prov(&idx, c.char_start, c.char_end, doc)],
                         confidence: Some(1.0),
                     });
                 }
@@ -1439,6 +1471,8 @@ mod tests {
             headers,
             body,
             unit,
+            char_base: 0,
+            line_base: 0,
         }
     }
 
