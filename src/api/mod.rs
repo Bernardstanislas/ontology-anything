@@ -599,12 +599,14 @@ impl OntologyEngine {
             }
         }
         // Tables read without a model when there is no schema and no model to induce one:
-        // offline at once; online when the model call fails (no key, no network).
+        // offline at once; online when the model call fails (no key, no network). A
+        // document's tables are carved out of its prose first, as the CLI's check does.
         let mut parts = parts;
         if options.ontology_schema.is_none()
             && options.schema_mode == crate::schema::SchemaMode::Auto
             && provider.name() == crate::provider::offline::OFFLINE_PROVIDER
         {
+            crate::schema::doc_tables::carve_tables(&mut parts, &filename);
             skip_offline_prose(&mut parts, &filename);
         }
         let tables = options.ontology_schema.is_none()

@@ -550,7 +550,8 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
     if args.offline && schema.is_none() && !cli::reads_without_model(&args.file) {
         return Err(
             "--offline needs --schema for prose: offline mode has no model to read it \
-             with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL), nested JSON, YAML, \
+             with. Tables (CSV, TSV, spreadsheets, JSON arrays, JSONL, and tables inside \
+             HTML, DOCX, PDF and other documents), nested JSON, YAML, \
              TOML and XML documents, RDF data (Turtle, N-Triples, N-Quads, TriG, JSON-LD, \
              RDF/XML), databases, code, subtitles, e-mail (.eml, .msg, mbox), photos, audio, video and archives work without one; for prose pass the types to extract (see examples/team.schema.yaml)"
                 .into(),

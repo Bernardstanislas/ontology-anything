@@ -345,6 +345,21 @@ pub struct LocatedInput {
     /// (`deal.eml/orders.csv`) and its `Document` entity. Every fact read from that file
     /// is linked to the entity with `CONTAINS` once all parts are merged.
     pub attachments: Vec<(String, String)>,
+    /// Set on a table carved out of a document's text: the text is the table alone, and
+    /// this says where it sits in the document and what its title names it.
+    pub carved: Option<CarvedTable>,
+}
+
+/// Where a table carved out of a document's text sits in that text, so its facts cite
+/// the document's own char offsets, lines, pages and paragraphs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarvedTable {
+    /// The table's name: the heading or caption above it, or the section it is in.
+    pub name: Option<String>,
+    /// Char offset of the table's first char in the document's text.
+    pub char_base: usize,
+    /// 0-based line of the table's header row in the document's text.
+    pub line_base: usize,
 }
 
 impl LocatedInput {
@@ -358,6 +373,7 @@ impl LocatedInput {
             warnings: Vec::new(),
             restates_prebuilt: false,
             attachments: Vec::new(),
+            carved: None,
         }
     }
 

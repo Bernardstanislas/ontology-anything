@@ -369,12 +369,18 @@ pub fn table_file(data: &[u8], ct: Option<&str>, name: Option<&str>) -> bool {
 }
 
 /// True when the file holds only tables or nested documents, whose schema is induced
-/// without a model.
+/// without a model, or a document whose tables are carved out of its prose
+/// ([`crate::schema::doc_tables`]), as the engine reads it offline.
 #[cfg(feature = "documents")]
 fn is_table_input(data: &[u8], ct: Option<&str>, name: Option<&str>) -> bool {
     let cfg = crate::config::PreprocessingConfig::default();
     crate::preprocess::preprocess_parts_named(data, ct, name, &cfg)
-        .map(|parts| crate::schema::table_induce::table_only(&parts))
+        .map(|mut parts| {
+            crate::schema::doc_tables::reads_offline_without_schema(
+                &mut parts,
+                name.unwrap_or_default(),
+            )
+        })
         .unwrap_or(false)
 }
 
