@@ -995,7 +995,7 @@ pub(crate) fn typed(v: &str, dt: Datatype) -> Option<Value> {
             _ => None,
         },
         Datatype::Date | Datatype::DateTime | Datatype::String => {
-            Some(Value::String(v.to_string()))
+            Some(Value::String(crate::ir::nfc(v).into_owned()))
         }
     }
 }
@@ -1254,13 +1254,19 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             let line = idx.locate(first.char_start).1;
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
             let (name, name_cell, name_col) = match plan.name_col {
+                // Names in NFC: one written on macOS (decomposed Hangul) is the same row
+                // entity as one written elsewhere; evidence keeps the source's spelling.
                 NameCol::Value(i) if cell(i).is_some() => {
                     let c = cell(i).unwrap();
-                    (c.value.trim().to_string(), c, i)
+                    (crate::ir::nfc(c.value.trim()).into_owned(), c, i)
                 }
                 NameCol::Keyed(i) if cell(i).is_some() => {
                     let c = cell(i).unwrap();
-                    (format!("{} {}", plan.row_type, c.value.trim()), c, i)
+                    (
+                        format!("{} {}", plan.row_type, crate::ir::nfc(c.value.trim())),
+                        c,
+                        i,
+                    )
                 }
                 _ => (format!("{} {row_no}", plan.row_type), first, first_col),
             };
@@ -1299,7 +1305,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             }
             for (i, ty, rel) in &plan.dims {
                 let Some(c) = cell(*i) else { continue };
-                let value = c.value.trim();
+                let value = crate::ir::nfc(c.value.trim());
+                let value = value.as_ref();
                 if value.is_empty() {
                     continue;
                 }

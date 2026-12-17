@@ -26,7 +26,7 @@ use super::{
     SchemaIndex,
 };
 use crate::ir::temporal::{self, DayMonthOrder};
-use crate::ir::{Entity, Modality, Provenance, Relation};
+use crate::ir::{Entity, HeldFact, HeldReason, Modality, Provenance, Relation};
 use crate::pipeline::grounded_v2::structured::header_match::{
     self, exact_prop, strip_name_id_suffix, strip_unit, HeaderRole,
 };
@@ -41,6 +41,9 @@ pub struct TableFacts {
     pub entities: Vec<Entity>,
     pub relations: Vec<Relation>,
     pub warnings: Vec<String>,
+    /// Cell values the schema did not let in (a wrong type, an enum, range or pattern
+    /// miss), each with its row as provenance.
+    pub held: Vec<HeldFact>,
     /// Char ranges of the text that are not a mapped table (prose, unmapped tables), for
     /// the model.
     pub prose: Vec<(usize, usize)>,
@@ -298,7 +301,25 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn entity(&mut self, ty: &str, raw: Map<String, Value>, prov: Provenance) -> String {
         let def = self.idx.entity_type(ty);
-        let props = normalize_properties(self.idx, ty, def.map(|d| &d.properties), raw, self.mode);
+        let (props, rejects) =
+            normalize_properties(self.idx, ty, def.map(|d| &d.properties), raw, self.mode);
+        let name = props
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        for r in rejects {
+            self.out.held.push(HeldFact {
+                kind: "property".into(),
+                fact_type: ty.to_string(),
+                name: name.clone(),
+                reason: HeldReason::SchemaViolation,
+                confidence: None,
+                provenance: Some(prov.clone()),
+                detail: Some(r.detail()),
+                ends: Default::default(),
+            });
+        }
         let id = format!("t{}", self.next);
         self.next += 1;
         self.out.entities.push(Entity {

@@ -1,0 +1,7 @@
+entity_types:
+  - name: Employee
+    key: name
+    properties:
+      name: {type: string, required: true}
+      dept: {type: string, required: true}
+      age: integer

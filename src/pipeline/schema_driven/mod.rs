@@ -44,6 +44,7 @@ use tracing::{debug, info, warn};
 use crate::bench::prices::PriceTable;
 use crate::error::{EngineError, Result};
 use crate::ir::identity::{normalize as norm_text, Groups};
+use crate::ir::nfc_value;
 use crate::ir::temporal::{self, DayMonthOrder, Rejection};
 use crate::ir::{
     Entity, ExtractionMeta, FactStatus, GlossaryItem, HeldEnds, HeldFact, HeldReason, Modality,
@@ -414,8 +415,10 @@ fn system_prompt_base(schema: &OntologySchema, mode: SchemaMode) -> String {
 // Normalization against the schema
 // ---------------------------------------------------------------------------------------
 
+/// Case, spacing, punctuation and Unicode form (NFC) folded away.
 fn fold(s: &str) -> String {
-    s.chars()
+    crate::ir::nfc(s)
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
@@ -491,8 +494,19 @@ impl<'a> SchemaIndex<'a> {
         self.relation_by_fold.get(&fold(raw)).copied()
     }
 
-    /// Value-level constraints (`enum`, `range`, `pattern`) on `ty.prop`.
-    fn value_ok(&self, ty: &str, prop: &str, v: &Value) -> bool {
+    /// Value-level constraints (`enum`, `range`, `pattern`) on `ty.prop`: the first one
+    /// `v` breaks, as its rule and what it allows (`allowed` values or the rule's `params`).
+    fn value_check(
+        &self,
+        ty: &str,
+        prop: &str,
+        v: &Value,
+    ) -> std::result::Result<(), (&'static str, Value)> {
+        let text = |x: &Value| {
+            x.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| x.to_string())
+        };
         for c in &self.schema.constraints {
             let (t, _) = c.split_target();
             if t != ty || c.property() != Some(prop) {
@@ -500,42 +514,29 @@ impl<'a> SchemaIndex<'a> {
             }
             match ConstraintKind::parse(&c.kind) {
                 Some(ConstraintKind::Enum) => {
-                    let allowed = c.params.get("values").and_then(Value::as_array);
-                    let s = v
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| v.to_string());
-                    if let Some(a) = allowed {
-                        if !a.iter().any(|x| {
-                            x.as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| x.to_string())
-                                == s
-                        }) {
-                            return false;
+                    if let Some(a) = c.params.get("values").and_then(Value::as_array) {
+                        let s = text(v);
+                        if !a.iter().any(|x| text(x) == s) {
+                            return Err(("enum", json!({ "allowed": a })));
                         }
                     }
                 }
                 Some(ConstraintKind::Range) => {
                     if !in_range(v, &c.params) {
-                        return false;
+                        return Err(("range", json!({ "params": c.params })));
                     }
                 }
                 Some(ConstraintKind::Pattern) => {
                     if let Some(Ok(re)) = crate::schema::constraint_pattern(&c.params) {
-                        let s = v
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string());
-                        if !re.is_match(&s) {
-                            return false;
+                        if !re.is_match(&text(v)) {
+                            return Err(("pattern", json!({ "params": c.params })));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        true
+        Ok(())
     }
 
     /// Snaps an enum constraint value to its declared spelling.
@@ -639,9 +640,16 @@ pub(crate) fn decimal_comma_column<'a>(values: impl IntoIterator<Item = &'a str>
 }
 
 /// Coerces `v` to the declared type; `None` when it cannot be read as that type.
+#[cfg(test)]
 fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
+    coerce_checked(v, p).ok()
+}
+
+/// [`coerce`] that tells why a value was not let in: `type` when it does not read as the
+/// declared type, `enum` when it is none of the declared values.
+fn coerce_checked(v: Value, p: &PropertyDef) -> std::result::Result<Value, &'static str> {
     if v.is_null() {
-        return None;
+        return Err("type");
     }
     let ty = p.prop_type.to_lowercase();
     let out = match ty.as_str() {
@@ -689,8 +697,9 @@ fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
                 other.to_string().trim_matches('"').to_string(),
             )),
         },
-    }?;
-    match &p.enum_values {
+    }
+    .ok_or("type")?;
+    let snapped = match &p.enum_values {
         Some(allowed) if !allowed.is_empty() => match &out {
             Value::String(s) => snap_enum(allowed, s).map(Value::String),
             Value::Array(items) => {
@@ -707,6 +716,82 @@ fn coerce(v: Value, p: &PropertyDef) -> Option<Value> {
             other => snap_enum(allowed, &other.to_string()).map(Value::String),
         },
         _ => Some(out),
+    };
+    snapped.ok_or("enum")
+}
+
+/// How a sheet or a form writes "no value": read as no value, never as a broken one.
+const MISSING_MARKS: &[&str] = &[
+    "n/a",
+    "na",
+    "#n/a",
+    "-",
+    "--",
+    "null",
+    "none",
+    "없음",
+    "해당없음",
+];
+
+/// True for a blank value or a [`MISSING_MARKS`] spelling. Where the declared type is not
+/// text, the marks a sheet writes next to numbers count too (`?`, `x`, `...`).
+fn is_missing_mark(v: &Value, textual: bool) -> bool {
+    let Some(s) = v.as_str() else {
+        return false;
+    };
+    let t = s.trim();
+    t.is_empty()
+        || MISSING_MARKS.iter().any(|m| t.eq_ignore_ascii_case(m))
+        || (!textual && crate::schema::table_rows::is_empty_mark(t))
+}
+
+/// True when the declared type holds text (`string`, `text`, `ref:Type`, ...).
+fn is_textual(prop_type: &str) -> bool {
+    !matches!(
+        prop_type.to_lowercase().as_str(),
+        "integer"
+            | "int"
+            | "number"
+            | "float"
+            | "boolean"
+            | "bool"
+            | "date"
+            | "datetime"
+            | "array"
+            | "object"
+    )
+}
+
+/// A property value the schema did not let in. The caller holds it as a `property` fact
+/// with reason `schema_violation`, so no value is lost without a trace.
+#[derive(Debug, Clone)]
+pub(super) struct ValueReject {
+    pub property: String,
+    /// The value as the source or the model gave it, before any coercion.
+    pub value: Value,
+    /// The declared type (`constraint` for a key the schema does not declare).
+    pub expected: String,
+    /// `type`, `enum`, `range` or `pattern`.
+    pub rule: &'static str,
+    /// What the rule allows: `{"allowed": [..]}`, `{"params": {..}}`, or `{"why": ..}`
+    /// for a value not read as a date.
+    pub extra: Option<Value>,
+}
+
+impl ValueReject {
+    pub fn detail(&self) -> Value {
+        let mut d = json!({
+            "property": self.property,
+            "value": self.value,
+            "expected": self.expected,
+            "rule": self.rule,
+        });
+        if let (Some(Value::Object(extra)), Some(o)) = (&self.extra, d.as_object_mut()) {
+            for (k, v) in extra {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        d
     }
 }
 
@@ -724,72 +809,115 @@ pub const TEMPORAL_KEYS: [&str; 2] = ["valid_from", "valid_until"];
 
 /// Matches property keys to the declared ones, coerces their values and enforces value
 /// constraints. Undeclared keys stay unless the mode is strict (`name` always stays).
+/// Strings go out in NFC. A missing mark (`N/A`, `-`, blank) is no value; every other
+/// value that is not let in is returned with the rule it broke, for `held`.
 fn normalize_properties(
     idx: &SchemaIndex,
     type_name: &str,
     defs: Option<&BTreeMap<String, PropertyDef>>,
     raw: Map<String, Value>,
     mode: SchemaMode,
-) -> BTreeMap<String, Value> {
+) -> (BTreeMap<String, Value>, Vec<ValueReject>) {
     let mut out = BTreeMap::new();
+    let mut rejects = Vec::new();
     let by_fold: HashMap<String, (&String, &PropertyDef)> = defs
         .map(|d| d.iter().map(|(k, v)| (fold(k), (k, v))).collect())
         .unwrap_or_default();
+    let mut reject = |property: &str, value: &Value, expected: &str, rule, extra| {
+        debug!(
+            ty = type_name,
+            property, expected, rule, "property value not let in by the schema; held"
+        );
+        rejects.push(ValueReject {
+            property: property.to_string(),
+            value: value.clone(),
+            expected: expected.to_string(),
+            rule,
+            extra,
+        });
+    };
     for (k, v) in raw {
         if v.is_null() {
             continue;
         }
+        let v = nfc_value(v);
         match by_fold.get(&fold(&k)) {
-            Some((name, def)) => match coerce(v.clone(), def) {
-                Some(cv) => {
-                    let cv = idx.snap_constraint_enum(type_name, name, cv);
-                    if idx.value_ok(type_name, name, &cv) {
-                        out.insert((*name).clone(), cv);
-                    } else {
-                        debug!(ty = type_name, property = %name, value = %cv, "property value breaks a schema constraint; dropped");
+            Some((name, def)) => {
+                if is_missing_mark(&v, is_textual(&def.prop_type)) {
+                    continue;
+                }
+                match coerce_checked(v.clone(), def) {
+                    Ok(cv) => {
+                        let cv = idx.snap_constraint_enum(type_name, name, cv);
+                        match idx.value_check(type_name, name, &cv) {
+                            Ok(()) => {
+                                out.insert((*name).clone(), cv);
+                            }
+                            Err((rule, extra)) => {
+                                reject(name, &v, &def.prop_type, rule, Some(extra));
+                            }
+                        }
+                    }
+                    Err("enum") => {
+                        let allowed = json!({ "allowed": def.enum_values });
+                        reject(name, &v, &def.prop_type, "enum", Some(allowed));
+                    }
+                    Err(_) => {
+                        let why = temporal_kind(&def.prop_type).and_then(|kind| {
+                            let datetime = kind == "datetime";
+                            temporal::read_value(&v, datetime, DayMonthOrder::Unknown)
+                                .err()
+                                .map(|why| (kind, why))
+                        });
+                        if let Some((kind, why)) = why {
+                            idx.reject_temporal(type_name, name, kind, why, &v);
+                        }
+                        let extra = why.map(|(_, w)| json!({ "why": w.as_str() }));
+                        reject(name, &v, &def.prop_type, "type", extra);
                     }
                 }
-                None => match temporal_kind(&def.prop_type).and_then(|kind| {
-                    let datetime = kind == "datetime";
-                    temporal::read_value(&v, datetime, DayMonthOrder::Unknown)
-                        .err()
-                        .map(|why| (kind, why))
-                }) {
-                    Some((kind, why)) => idx.reject_temporal(type_name, name, kind, why, &v),
-                    None => {
-                        debug!(ty = type_name, property = %name, value = %v, expected = %def.prop_type, "property value does not fit the declared type; dropped");
-                    }
-                },
-            },
+            }
             None if TEMPORAL_KEYS.contains(&k.as_str()) => {
+                if is_missing_mark(&v, false) {
+                    continue;
+                }
                 match temporal::read_value(&v, true, DayMonthOrder::Unknown) {
                     Ok(d) => {
                         out.insert(k, Value::String(d));
                     }
-                    Err(why) => idx.reject_temporal(type_name, &k, "date", why, &v),
+                    Err(why) => {
+                        idx.reject_temporal(type_name, &k, "date", why, &v);
+                        reject(&k, &v, "date", "type", Some(json!({ "why": why.as_str() })));
+                    }
                 }
             }
-            None if (k == "name" || mode != SchemaMode::Strict)
-                && idx.value_ok(type_name, &k, &v) =>
-            {
-                out.insert(k, v);
+            None if k == "name" || mode != SchemaMode::Strict => {
+                match idx.value_check(type_name, &k, &v) {
+                    Ok(()) => {
+                        out.insert(k, v);
+                    }
+                    Err((rule, extra)) => reject(&k, &v, "constraint", rule, Some(extra)),
+                }
             }
             None => {}
         }
     }
-    out
+    (out, rejects)
 }
 
 // ---------------------------------------------------------------------------------------
 // Grounding
 // ---------------------------------------------------------------------------------------
 
-/// Char offsets of `needle` in `hay` (whitespace- and case-insensitive).
+/// Char offsets of `needle` in `hay` (whitespace-, case- and Unicode-form-insensitive:
+/// an NFC name is found in NFD text). The offsets are those of `hay` as written.
 fn locate(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    use unicode_normalization::UnicodeNormalization;
     let n = norm_text(needle);
     if n.chars().count() < 2 {
         return None;
     }
+    let n: String = n.nfd().collect();
     // Build a normalized haystack with a map back to original char positions.
     let mut norm = String::new();
     let mut map: Vec<usize> = Vec::new();
@@ -802,9 +930,11 @@ fn locate(hay: &str, needle: &str) -> Option<(usize, usize)> {
             }
             prev_space = true;
         } else {
-            for lc in c.to_lowercase() {
-                norm.push(lc);
-                map.push(ci);
+            for d in std::iter::once(c).nfd() {
+                for lc in d.to_lowercase() {
+                    norm.push(lc);
+                    map.push(ci);
+                }
             }
             prev_space = false;
         }
@@ -1775,6 +1905,29 @@ impl<'a> Run<'a> {
         });
     }
 
+    /// Holds each value the schema did not let into `fact_type` fact `name`, as a
+    /// `property` fact quoting where the fact was found.
+    fn hold_values(
+        &mut self,
+        fact_type: &str,
+        name: &str,
+        rejects: Vec<ValueReject>,
+        prov: Option<&Provenance>,
+        ctx: &PipelineContext,
+    ) {
+        for r in rejects {
+            self.hold_with(
+                "property",
+                fact_type,
+                name.to_string(),
+                HeldReason::SchemaViolation,
+                prov.cloned(),
+                Some(r.detail()),
+                ctx,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hold_with(
         &mut self,
@@ -1911,14 +2064,13 @@ impl<'a> Run<'a> {
                 .unwrap_or_else(|| raw_type.clone());
             let (claim, claimed_reason) =
                 fact_status::take_claim(re, &mut props, declared.map(|d| &d.properties));
-            let props = normalize_properties(
+            let (mut props, rejects) = normalize_properties(
                 &self.idx,
                 &type_name,
                 declared.map(|d| &d.properties),
                 props,
                 self.mode,
             );
-            let mut props = props;
             let mut all_aliases = all_aliases;
             let mut aliases = aliases;
             // "Dr. Naomi Castell" is Naomi Castell; the titled form stays an alias.
@@ -1999,6 +2151,8 @@ impl<'a> Run<'a> {
                     }
                 }
             }
+            let shown = display.clone();
+            self.hold_values(&type_name, &shown, rejects, Some(&g.prov), ctx);
             let id = format!("x{}", self.next_id);
             self.next_id += 1;
             let confidence = if g.prov.verified == Some(true) {
@@ -2136,7 +2290,7 @@ impl<'a> Run<'a> {
                 .unwrap_or_default();
             let (claim, claimed_reason) =
                 fact_status::take_claim(rr, &mut props, declared.map(|d| &d.properties));
-            let props = normalize_properties(
+            let (props, rejects) = normalize_properties(
                 &self.idx,
                 &type_name,
                 declared.map(|d| &d.properties),
@@ -2171,6 +2325,7 @@ impl<'a> Run<'a> {
             } else {
                 0.65
             };
+            self.hold_values(&type_name, &label, rejects, Some(&g.prov), ctx);
             let id = format!("xr{}", self.next_id);
             self.next_id += 1;
             let (status, retracted_reason) = check_claim(claim, claimed_reason, chunk, &g.prov);
@@ -2845,6 +3000,35 @@ impl<'a> Run<'a> {
         self.relations = final_rels;
     }
 
+    /// The required properties `props` of a `ty` fact lacks: declared `required` ones and
+    /// those of a `required` constraint, in name order.
+    fn missing_of(&self, entity: bool, ty: &str, props: &BTreeMap<String, Value>) -> Vec<String> {
+        let defs = if entity {
+            self.idx.entity_type(ty).map(|d| &d.properties)
+        } else {
+            self.idx.relation_type(ty).map(|d| &d.properties)
+        };
+        let absent = |k: &str| props.get(k).is_none_or(Value::is_null);
+        let mut out: Vec<String> = defs
+            .into_iter()
+            .flatten()
+            .filter(|(k, p)| p.required && absent(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for c in &self.idx.schema.constraints {
+            if ConstraintKind::parse(&c.kind) == Some(ConstraintKind::Required)
+                && c.split_target().0 == ty
+            {
+                if let Some(p) = c.property().filter(|p| absent(p)) {
+                    out.push(p.to_string());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Entities and relations missing a required property (after repair).
     fn missing_required(&self) -> (Vec<String>, Vec<String>) {
         let viol = validate_graph(self.idx.schema, self.mode, &self.entities, &self.relations);
@@ -2878,33 +3062,18 @@ async fn repair_required(
     if ents.is_empty() && rels.is_empty() {
         return;
     }
+    // Offline there is no model to ask: the facts are held below, naming what is missing.
+    if ctx.provider.name() == crate::provider::offline::OFFLINE_PROVIDER {
+        debug!(file = %ctx.filename, entities = ents.len(), relations = rels.len(), "offline: required-property repair skipped (it needs a model)");
+        return;
+    }
     let mut items = Vec::new();
     for e in run.entities.iter().filter(|e| ents.contains(&e.id)) {
-        let missing: Vec<&String> = run
-            .idx
-            .entity_type(&e.entity_type)
-            .map(|d| {
-                d.properties
-                    .iter()
-                    .filter(|(k, p)| p.required && !e.properties.contains_key(*k))
-                    .map(|(k, _)| k)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let missing = run.missing_of(true, &e.entity_type, &e.properties);
         items.push(json!({"kind": "entity", "id": e.id, "type": e.entity_type, "name": e.display_name(), "properties": e.properties, "missing": missing}));
     }
     for r in run.relations.iter().filter(|r| rels.contains(&r.id)) {
-        let missing: Vec<&String> = run
-            .idx
-            .relation_type(&r.relation_type)
-            .map(|d| {
-                d.properties
-                    .iter()
-                    .filter(|(k, p)| p.required && !r.properties.contains_key(*k))
-                    .map(|(k, _)| k)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let missing = run.missing_of(false, &r.relation_type, &r.properties);
         items.push(json!({"kind": "relation", "id": r.id, "type": r.relation_type,
             "source": name_of(&run.entities, &r.source_id), "target": name_of(&run.entities, &r.target_id),
             "properties": r.properties, "missing": missing}));
@@ -2952,10 +3121,14 @@ async fn repair_required(
         ) else {
             continue;
         };
+        // A repaired value the schema does not let in is held like an extracted one; it
+        // has no quote of its own, so it carries the fact's first one.
         if let Some(e) = run.entities.iter().position(|e| e.id == id) {
             let ty = run.entities[e].entity_type.clone();
             let defs = run.idx.entity_type(&ty).map(|d| &d.properties);
-            for (k, val) in normalize_properties(&run.idx, &ty, defs, props.clone(), run.mode) {
+            let (vals, rejects) =
+                normalize_properties(&run.idx, &ty, defs, props.clone(), run.mode);
+            for (k, val) in vals {
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     run.entities[e].properties.entry(k)
                 {
@@ -2963,10 +3136,15 @@ async fn repair_required(
                     filled += 1;
                 }
             }
+            let name = run.entities[e].display_name().unwrap_or_else(|| id.clone());
+            let prov = run.entities[e].provenance.first().cloned();
+            run.hold_values(&ty, &name, rejects, prov.as_ref(), ctx);
         } else if let Some(r) = run.relations.iter().position(|r| r.id == id) {
             let ty = run.relations[r].relation_type.clone();
             let defs = run.idx.relation_type(&ty).map(|d| &d.properties);
-            for (k, val) in normalize_properties(&run.idx, &ty, defs, props.clone(), run.mode) {
+            let (vals, rejects) =
+                normalize_properties(&run.idx, &ty, defs, props.clone(), run.mode);
+            for (k, val) in vals {
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     run.relations[r].properties.entry(k)
                 {
@@ -2974,6 +3152,9 @@ async fn repair_required(
                     filled += 1;
                 }
             }
+            let label = rel_label(&run.entities, &run.relations[r]);
+            let prov = run.relations[r].provenance.first().cloned();
+            run.hold_values(&ty, &label, rejects, prov.as_ref(), ctx);
         }
     }
     info!(file = %ctx.filename, filled, "required-property repair applied");
@@ -3308,6 +3489,10 @@ pub async fn extract(
             run.next_id = tables.entities.len() + tables.relations.len();
             run.entities.extend(tables.entities);
             run.relations.extend(tables.relations);
+            for h in &tables.held {
+                ctx.metrics.record_held(h.reason);
+            }
+            run.held.extend(tables.held);
             warnings.extend(tables.warnings);
         }
     }
@@ -3479,12 +3664,14 @@ pub async fn extract(
             for e in ents {
                 if bad_e.contains(&e.id) {
                     let name = e.display_name().unwrap_or_else(|| e.id.clone());
-                    run.hold(
+                    let missing = run.missing_of(true, &e.entity_type, &e.properties);
+                    run.hold_with(
                         "entity",
                         &e.entity_type,
                         name,
                         HeldReason::SchemaViolation,
                         e.provenance.first().cloned(),
+                        Some(json!({ "missing": missing })),
                         ctx,
                     );
                 } else {
@@ -3500,12 +3687,15 @@ pub async fn extract(
                     || !live.contains(&r.target_id)
                 {
                     let label = rel_label(&run.entities, &r);
-                    run.hold(
+                    let missing = run.missing_of(false, &r.relation_type, &r.properties);
+                    let detail = (!missing.is_empty()).then(|| json!({ "missing": missing }));
+                    run.hold_with(
                         "relation",
                         &r.relation_type,
                         label,
                         HeldReason::SchemaViolation,
                         r.provenance.first().cloned(),
+                        detail,
                         ctx,
                     );
                 } else {
@@ -3774,6 +3964,10 @@ pub async fn extract(
         ProposedExtensions::default()
     };
     warnings.extend(run.idx.temporal_warnings());
+    let values_held = run.held.iter().filter(|h| h.kind == "property").count();
+    if values_held > 0 {
+        info!(file = %ctx.filename, values_held, "property values the schema did not let in were held as schema_violation");
+    }
     let ir = OntologyIR {
         meta: ExtractionMeta {
             source_blake3: Default::default(),
