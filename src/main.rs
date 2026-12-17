@@ -59,6 +59,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Read a schema in any format (plain English sentences included), check it, and print it
+    Schema {
+        /// Schema file: YAML, JSON, OWL, SQL DDL, GraphQL, ... or plain English sentences
+        file: PathBuf,
+        /// Print YAML instead of JSON
+        #[arg(long)]
+        yaml: bool,
+    },
     /// Install or print the agent skill (SKILL.md) for coding agents
     #[command(subcommand)]
     Skill(SkillCmd),
@@ -426,6 +434,10 @@ fn main() -> ExitCode {
         Cmd::Strategies { json } => {
             init_logs("warn", false);
             strategies(json)
+        }
+        Cmd::Schema { file, yaml } => {
+            init_logs("warn", false);
+            schema_cmd(&file, yaml)
         }
         Cmd::Verifiers { json } => {
             init_logs("warn", false);
@@ -931,6 +943,36 @@ fn exit_for(results: &[Summary]) -> ExitCode {
     );
     warn!(partial, "partial result written");
     ExitCode::from(EXIT_PARTIAL)
+}
+
+/// Reads `file` as `extract --schema` would, prints the schema it read (stdout) and its
+/// warnings (stderr), or every problem and status 1, so a schema is checked before a run.
+fn schema_cmd(file: &Path, yaml: bool) -> AnyResult<ExitCode> {
+    let (schema, warnings) = match cli::load_schema_with_warnings(file) {
+        Ok(r) => r,
+        Err(e) => {
+            info!(file = %file.display(), error = %e, "schema check failed");
+            eprintln!("error: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    let out = if yaml {
+        serde_yaml::to_string(&schema)?
+    } else {
+        serde_json::to_string_pretty(&schema)? + "\n"
+    };
+    std::io::stdout().lock().write_all(out.as_bytes())?;
+    info!(
+        file = %file.display(),
+        entity_types = schema.entity_types.len(),
+        relation_types = schema.relation_types.len(),
+        warnings = warnings.len(),
+        "schema checked"
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn strategies(json: bool) -> AnyResult<ExitCode> {
