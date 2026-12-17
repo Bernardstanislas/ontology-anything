@@ -154,6 +154,7 @@ fn cli(args: &[&str]) -> Vec<u8> {
         .env_remove("ONTOLOGY_CONFIG")
         .env_remove("ONTOLOGY_DEFAULT_STRATEGY")
         .env_remove("RUST_LOG")
+        .env_remove("AUTO_ONTOLOGY_VAULT")
         .arg("extract")
         .args(args)
         .output()
@@ -3070,4 +3071,66 @@ fn export_ontology_options_match_auto_ontology_mcp() {
         .as_str()
         .unwrap()
         .contains("_superseded_by"));
+}
+
+/// Contract 1.6 (auto-ontology-mcp AOM-239): an Obsidian note read without a model passes
+/// every tool schema, its links are `links_to` relations, its sections are passages with
+/// `line N` / `lines A-B` locators, and a note inside the vault names its vault path as
+/// `source.original` (kind `note`), so `index_vault` reports it as already modeled.
+#[test]
+fn an_obsidian_note_is_a_note_source_with_its_vault_path() {
+    assert_eq!(CONTRACT_VERSION, "1.6");
+    let vault = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/obsidian");
+    let note = vault.join("Alpha.md");
+    let with = json_of(&[
+        note.to_str().unwrap(),
+        "--offline",
+        "-f",
+        "auto_ontology_mcp",
+        "--vault-root",
+        vault.to_str().unwrap(),
+    ]);
+    check_contract(&with, "Alpha.md in the vault");
+    assert_eq!(with["meta"]["contract_version"], "1.6");
+    assert_eq!(with["source"]["original"], "Alpha.md");
+    assert_eq!(with["source"]["kind"], "note");
+    let passages = with["passages"].as_array().unwrap();
+    assert!(!passages.is_empty());
+    for p in passages {
+        let loc = p["locator"].as_str().unwrap();
+        assert!(
+            loc.starts_with("line ") || loc.starts_with("lines "),
+            "AOM locator: {loc}"
+        );
+        assert_eq!(p["terms"], json!(["Alpha"]));
+    }
+    let alpha = with["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Alpha")
+        .expect("the note's Term");
+    let targets: HashSet<&str> = alpha["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["relation"] == "links_to")
+        .map(|r| r["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, HashSet::from(["Beta", "Gamma", "Spec"]));
+    assert_eq!(
+        alpha["synonyms"],
+        json!(["Project Alpha", "PA"]),
+        "frontmatter aliases are synonyms"
+    );
+
+    let without = json_of(&[
+        note.to_str().unwrap(),
+        "--offline",
+        "-f",
+        "auto_ontology_mcp",
+    ]);
+    check_contract(&without, "Alpha.md alone");
+    assert!(without["source"].get("original").is_none());
+    assert_eq!(without["meta"]["contract_version"], "1.6");
 }

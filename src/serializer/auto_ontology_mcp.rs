@@ -18,6 +18,12 @@
 //! as it is and `error` refuses it like any other existing record. An older value sent as
 //! a current record comes back from `trilogy ingest` in `stale_facts` instead of
 //! overwriting the newer one.
+//!
+//! Since 1.6 (auto-ontology-mcp AOM-239) a Markdown note in the user's Obsidian vault
+//! names its vault path as `source.original` with `source.kind: note`, so the store's
+//! `index_vault` reports it as `already_modeled` instead of indexing it a second time.
+//! Its passages follow `index_vault`'s sections (one per heading, `line N` or
+//! `lines A-B`) and its links are `links_to` relations, as `index_vault` writes them.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,7 +39,7 @@ use crate::pipeline::resolver::to_snake_case;
 /// The consumer this output is written for, stated in `meta.contract`.
 pub const CONTRACT: &str = "auto-ontology-mcp";
 /// Version of the tool-argument contract, stated in `meta.contract_version`.
-pub const CONTRACT_VERSION: &str = "1.5";
+pub const CONTRACT_VERSION: &str = "1.6";
 
 /// One line a downstream store can keep with a record: where the fact comes from and
 /// what accepted it.

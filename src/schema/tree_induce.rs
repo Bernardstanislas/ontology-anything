@@ -3331,6 +3331,9 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
     );
     (
         Prebuilt {
+            passages: Vec::new(),
+            source_kind: None,
+            original: None,
             entities,
             relations,
             schema: Some(schema),

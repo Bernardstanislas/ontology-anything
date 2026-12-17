@@ -197,6 +197,38 @@ pub struct PreprocessingConfig {
     /// request, never from a file.
     #[serde(skip)]
     pub no_location: bool,
+    /// The Obsidian vault a Markdown input sits in (see [`VaultContext`]). Set per
+    /// request, never from a file.
+    #[serde(skip)]
+    pub vault: Option<std::sync::Arc<VaultContext>>,
+}
+
+/// Where a Markdown note sits in an Obsidian vault (or a folder of notes read one by
+/// one): its links resolve against `notes`, and `path` names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultContext {
+    /// Every note path of the vault, relative to it, POSIX: what links resolve to.
+    /// `None` when the notes are not known (a request naming only the vault).
+    pub notes: Option<Vec<String>>,
+    /// The input's path relative to the vault, POSIX.
+    pub path: Option<String>,
+    /// `path` is relative to the user's Obsidian vault, so it is the source's
+    /// `original` (auto-ontology-mcp then sees the note as already modeled).
+    pub original: bool,
+}
+
+impl VaultContext {
+    /// A short stable digest for cache keys.
+    pub fn digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(self.path.as_deref().unwrap_or("").as_bytes());
+        h.update(&[u8::from(self.original), 0]);
+        for n in self.notes.iter().flatten() {
+            h.update(n.as_bytes());
+            h.update(&[0]);
+        }
+        h.finalize().to_hex()[..16].to_string()
+    }
 }
 
 impl Default for PreprocessingConfig {
@@ -210,6 +242,7 @@ impl Default for PreprocessingConfig {
             video_keyframe_interval_secs: 5,
             media_metadata_only: false,
             no_location: false,
+            vault: None,
         }
     }
 }

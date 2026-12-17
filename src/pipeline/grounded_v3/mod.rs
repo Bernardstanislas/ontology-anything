@@ -3183,7 +3183,7 @@ impl GroundedV3Strategy {
                 })
             })
             .collect();
-        let source = SourceMetadata { blake3: Default::default(), tags: Default::default(),
+        let source = SourceMetadata { original: None, blake3: Default::default(), tags: Default::default(),
             title: options.source_title.clone().unwrap_or_else(|| ctx.filename.clone()),
             kind: input.modality.as_str().to_string(),
             uri: options.source_uri.clone(),

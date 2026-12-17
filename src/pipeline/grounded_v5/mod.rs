@@ -2231,6 +2231,7 @@ impl GroundedV5Strategy {
                 ai_calls: Some(l.ai_calls),
             },
             source: SourceMetadata {
+                original: None,
                 blake3: Default::default(),
                 tags: Default::default(),
                 title: options

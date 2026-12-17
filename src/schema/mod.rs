@@ -486,6 +486,17 @@ pub struct ExtractionOptions {
     /// carry positions, `meta.warnings` says how many files did (never the values).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_location: bool,
+    /// The user's Obsidian vault folder. A Markdown note named by its path in the vault
+    /// (`filename` relative to the vault, or an absolute path inside it) gets that path
+    /// as `source.original` and `source.kind: note` in `auto_ontology_mcp`, so
+    /// auto-ontology-mcp's `index_vault` sees it as already modeled. Nothing on disk is
+    /// read from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_root: Option<String>,
+    /// Where the input sits in a vault, as the CLI found it on disk (`--vault-root`,
+    /// `AUTO_ONTOLOGY_VAULT`, a folder of notes). Never read from a request.
+    #[serde(skip)]
+    pub vault: Option<std::sync::Arc<crate::config::VaultContext>>,
 }
 
 impl Default for ExtractionOptions {
@@ -515,6 +526,8 @@ impl Default for ExtractionOptions {
             loss_report: false,
             current_only: false,
             no_location: false,
+            vault_root: None,
+            vault: None,
         }
     }
 }

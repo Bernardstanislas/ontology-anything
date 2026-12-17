@@ -4000,6 +4000,7 @@ pub async fn extract(
         relations: run.relations,
         proposed_extensions: proposed,
         source: SourceMetadata {
+            original: None,
             blake3: Default::default(),
             tags: Default::default(),
             title,
