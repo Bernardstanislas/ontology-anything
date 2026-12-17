@@ -21,6 +21,7 @@ mod chat;
 mod cid_tables;
 mod code;
 pub mod compressed;
+pub mod damage;
 mod doc;
 mod eml;
 mod epub;
@@ -447,6 +448,10 @@ pub struct Document {
     /// Things the converter could not read (a blank PDF page, an unreadable sheet).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Set when the file was cut short and only its complete part before the cut was
+    /// read (a ZIP package without its central directory).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub damage: Option<damage::Damage>,
 }
 
 /// One data row of a logical table, keeping the original page provenance.
@@ -527,6 +532,7 @@ impl Document {
             title: None,
             segments: Vec::new(),
             warnings: Vec::new(),
+            damage: None,
         }
     }
 
@@ -688,7 +694,47 @@ pub fn convert(data: &[u8], hint: Option<&str>) -> Result<Document> {
 /// Converts a document of a known format.
 pub fn convert_as(data: &[u8], format: Format) -> Result<Document> {
     let started = std::time::Instant::now();
-    let doc = match format {
+    let doc = convert_known(data, format).map_err(|e| match archive::cut_short(data) {
+        // A package cut before a part it needs: the cut is the cause, not the part.
+        Some(d) if !matches!(e, Error::Malformed { ref detail, .. } if detail.contains("nothing complete")) => {
+            malformed(format.extension(), format!("{}; {e}", d.nothing_left(format.extension())))
+        }
+        _ => e,
+    })?;
+    if doc.segments.is_empty() {
+        if let Some(d) = &doc.damage {
+            return Err(malformed(
+                format.extension(),
+                d.nothing_left(format.extension()),
+            ));
+        }
+        return Err(Error::Empty(format.extension()));
+    }
+    if let Some(d) = &doc.damage {
+        tracing::warn!(
+            format = format.extension(),
+            "{}",
+            d.warning(format.extension())
+        );
+    }
+    info!(
+        format = format.extension(),
+        bytes = data.len(),
+        segments = doc.segments.len(),
+        images = doc
+            .segments
+            .iter()
+            .filter(|s| s.role == Role::Image)
+            .count(),
+        warnings = doc.warnings.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "document converted"
+    );
+    Ok(doc)
+}
+
+fn convert_known(data: &[u8], format: Format) -> Result<Document> {
+    Ok(match format {
         Format::Pdf => pdf::convert(data)?,
         Format::Docx => ooxml::docx(data)?,
         Format::Pptx => ooxml::pptx(data)?,
@@ -705,24 +751,7 @@ pub fn convert_as(data: &[u8], format: Format) -> Result<Document> {
         Format::Xls => xls::convert(data)?,
         Format::Ppt => ppt::convert(data)?,
         Format::Msg => msg::convert(data)?,
-    };
-    if doc.segments.is_empty() {
-        return Err(Error::Empty(format.extension()));
-    }
-    info!(
-        format = format.extension(),
-        bytes = data.len(),
-        segments = doc.segments.len(),
-        images = doc
-            .segments
-            .iter()
-            .filter(|s| s.role == Role::Image)
-            .count(),
-        warnings = doc.warnings.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "document converted"
-    );
-    Ok(doc)
+    })
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! Single compressed files (`t.csv.gz`, `events.jsonl.gz`, `dump.json.gz`,
 //! `sitemap.xml.gz`, `t.csv.zst`, `.bz2`, `.xz`) are decompressed and read as the file
 //! inside them: the same entities, properties, line numbers and paths as the plain file,
-//! with no model call. Bombs, oversize and truncated streams fail as `InvalidMedia`
-//! without a panic. Fixtures are built here in memory; offline, no API key.
+//! with no model call. Bombs, oversize and corrupt streams fail as `InvalidMedia`
+//! without a panic; a stream cut short keeps its complete rows with a note. Fixtures are built here in memory; offline, no API key.
 #![cfg(feature = "documents")]
 
 #[path = "../crates/oa-convert/tests/fixtures/mod.rs"]
@@ -321,28 +321,57 @@ fn oversize_bomb_stops_at_the_size_limit() {
 }
 
 #[test]
-fn truncated_or_corrupt_streams_are_invalid_media() {
+fn corrupt_streams_are_invalid_media() {
     let cfg = PreprocessingConfig::default();
     let long = CSV.repeat(200);
     let g = gz(long.as_bytes());
     let mut bad_crc = g.clone();
     let n = bad_crc.len();
     bad_crc[n - 8] ^= 0xFF;
+    match preprocess_parts(&bad_crc, None, &cfg) {
+        Err(EngineError::InvalidMedia(m)) => assert!(m.contains("cannot read"), "{m}"),
+        Err(e) => panic!("gzip crc mismatch: not InvalidMedia: {e}"),
+        Ok(_) => panic!("gzip crc mismatch: accepted"),
+    }
+}
+
+/// A stream cut short keeps the rows that decompressed whole, with a note saying what
+/// the cut lost (tests/truncated_inputs.rs checks the rows); `reject_damaged` refuses it.
+#[test]
+fn truncated_streams_keep_their_complete_rows_or_are_refused() {
+    let long = CSV.repeat(4000);
+    let g = gz(long.as_bytes());
     let z = zst(long.as_bytes());
     let b = bz2(long.as_bytes());
     let x = xz(long.as_bytes());
     for (what, data) in [
         ("truncated gzip", g[..g.len() / 2].to_vec()),
         ("gzip without trailer", g[..g.len() - 4].to_vec()),
-        ("gzip crc mismatch", bad_crc),
         ("truncated zstd", z[..z.len() / 2].to_vec()),
         ("truncated bzip2", b[..b.len() / 2].to_vec()),
         ("truncated xz", x[..x.len() / 2].to_vec()),
     ] {
+        let cfg = PreprocessingConfig::default();
         match preprocess_parts(&data, None, &cfg) {
-            Err(EngineError::InvalidMedia(m)) => assert!(m.contains("cannot read"), "{what}: {m}"),
+            Ok(parts) => assert!(
+                parts[0].notes.iter().any(|n| n.contains("truncated")),
+                "{what}: {:?}",
+                parts[0].notes
+            ),
+            // Nothing complete before the cut: the error says so.
+            Err(EngineError::InvalidMedia(m)) => {
+                assert!(m.contains("nothing complete to read"), "{what}: {m}")
+            }
+            Err(e) => panic!("{what}: {e}"),
+        }
+        let strict = PreprocessingConfig {
+            reject_damaged: true,
+            ..PreprocessingConfig::default()
+        };
+        match preprocess_parts(&data, None, &strict) {
+            Err(EngineError::InvalidMedia(m)) => assert!(m.contains("truncated"), "{what}: {m}"),
             Err(e) => panic!("{what}: not InvalidMedia: {e}"),
-            Ok(_) => panic!("{what}: accepted"),
+            Ok(_) => panic!("{what}: accepted with reject_damaged"),
         }
     }
 }

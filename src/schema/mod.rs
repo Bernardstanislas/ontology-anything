@@ -488,6 +488,11 @@ pub struct ExtractionOptions {
     /// carry positions, `meta.warnings` says how many files did (never the values).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_location: bool,
+    /// Refuse a file cut short (a download that stopped, an attachment trimmed to a size
+    /// limit) with an error naming the cause, instead of reading the complete records
+    /// before the cut with a `meta.warnings` line. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reject_damaged: bool,
     /// The user's Obsidian vault folder. A Markdown note named by its path in the vault
     /// (`filename` relative to the vault, or an absolute path inside it) gets that path
     /// as `source.original` and `source.kind: note` in `auto_ontology_mcp`, so
@@ -528,6 +533,7 @@ impl Default for ExtractionOptions {
             loss_report: false,
             current_only: false,
             no_location: false,
+            reject_damaged: false,
             vault_root: None,
             vault: None,
         }

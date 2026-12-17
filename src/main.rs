@@ -238,6 +238,11 @@ struct ExtractArgs {
     /// `Place` or `CAPTURED_AT` in any output format (a photo's GPS tag can give away a home)
     #[arg(long)]
     no_location: bool,
+    /// Refuse a file cut short (a ZIP or XLSX without its central directory, a .gz/.zst
+    /// stream without its end) with an error naming the cause. Without it the complete
+    /// records before the cut are read and `meta.warnings` says what was lost
+    #[arg(long)]
+    reject_damaged: bool,
     /// Entities you already know (JSON or YAML list of {type, name, aliases, keys}): a
     /// match gets your name, keys and a document-independent id
     #[arg(long, value_name = "FILE")]
@@ -641,6 +646,7 @@ async fn extract(args: ExtractArgs) -> AnyResult<ExitCode> {
         loss_report: args.loss_report,
         current_only: args.current_only,
         no_location: args.no_location,
+        reject_damaged: args.reject_damaged,
         vault: match (vault_root.as_deref(), note_in_vault) {
             (Some(r), Some(path)) => Some(Arc::new(ontology_engine::config::VaultContext {
                 notes: Some(cli::vault_notes(r)),

@@ -183,17 +183,47 @@ fn push_table_run(part: &mut TextPart, run: &mut Vec<PendingRow>) {
     }
 }
 
+/// A document converted into parts. `file` names it in the warning of a file cut short.
 pub fn preprocess_document(
     data: &[u8],
     format: oa_convert::Format,
+    file: Option<&str>,
     cfg: &PreprocessingConfig,
 ) -> Result<Vec<LocatedInput>> {
     let ext = format.extension();
-    let doc = oa_convert::convert_as(data, format)
-        .map_err(|e| EngineError::InvalidMedia(format!("cannot read {ext}: {e}")))?;
+    let doc = oa_convert::convert_as(data, format).map_err(|e| {
+        // A package cut short with nothing complete: the cut is the cause.
+        match oa_convert::archive::cut_short(data) {
+            Some(d) => {
+                let name = file.unwrap_or(ext);
+                warn!(format = ext, file = name, error = %e, "document cut short; nothing complete to read");
+                EngineError::InvalidMedia(if cfg.reject_damaged {
+                    d.refused(name)
+                } else {
+                    d.nothing_left(name)
+                })
+            }
+            None => EngineError::InvalidMedia(format!("cannot read {ext}: {e}")),
+        }
+    })?;
     for w in &doc.warnings {
         warn!(format = ext, "{w}");
     }
+    // A package cut short (no central directory): refused when asked, else read up to the
+    // cut and said so.
+    let damage_note = match &doc.damage {
+        Some(d) => {
+            let name = file.unwrap_or(ext);
+            if cfg.reject_damaged {
+                warn!(format = ext, file = name, cause = %d.cause(), at = d.at, "damaged document refused (reject_damaged)");
+                return Err(EngineError::InvalidMedia(d.refused(name)));
+            }
+            let w = d.warning(name);
+            warn!(format = ext, file = name, "{w}");
+            Some(w)
+        }
+        None => None,
+    };
 
     // XLSX / XLS / ODS: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
     let mut texts: Vec<(Option<String>, TextPart)> = Vec::new();
@@ -321,6 +351,9 @@ pub fn preprocess_document(
     }
     if let Some(first) = parts.first_mut() {
         first.title = doc.title.clone();
+        // A note, not a warning: what was read is whole and grounded, so the result is
+        // not partial; the line says what the cut lost.
+        first.notes.extend(damage_note);
     }
     info!(
         format = ext,

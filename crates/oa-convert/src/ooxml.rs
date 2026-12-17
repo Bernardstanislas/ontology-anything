@@ -36,6 +36,7 @@ fn heading_level(style: &str) -> Option<u8> {
 pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "docx")?;
     let mut doc = Document::new(Format::Docx);
+    doc.damage = zip.damage();
     doc.title = core_title(&mut zip);
     let main = if zip.has("word/document.xml") {
         "word/document.xml".to_string()
@@ -317,6 +318,7 @@ fn trailing_number(path: &str) -> u32 {
 pub(crate) fn pptx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "pptx")?;
     let mut doc = Document::new(Format::Pptx);
+    doc.damage = zip.damage();
     doc.title = core_title(&mut zip);
 
     // Slide order comes from presentation.xml; fall back to slideN numbering.
@@ -617,6 +619,7 @@ pub(crate) fn excel_serial_to_iso(serial: f64, date1904: bool) -> Option<String>
 pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
     let mut zip = Archive::open(data, "xlsx")?;
     let mut doc = Document::new(Format::Xlsx);
+    doc.damage = zip.damage();
     doc.title = core_title(&mut zip);
     let number_styles = excel_number_styles(&mut zip);
 

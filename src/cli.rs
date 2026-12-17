@@ -363,6 +363,12 @@ fn bytes_read_without_model(
     if crate::preprocess::rdf::declared(ct).is_some() {
         return true;
     }
+    // A ZIP package or archive cut short is read by the engine, which keeps what is
+    // complete or says the cut left nothing, rather than asking for a schema.
+    if oa_convert::archive::cut_short(data).is_some() {
+        debug!("offline input check: zip cut short; the engine says what is left");
+        return true;
+    }
     let Ok((modality, mime)) = crate::preprocess::detect_modality(data, ct) else {
         return false;
     };
@@ -375,9 +381,27 @@ fn bytes_read_without_model(
             return false;
         }
         let mut budget = oa_convert::archive::Budget::new(&limits);
-        let Ok(inner) = oa_convert::compressed::decompress(data, &limits, &mut budget) else {
-            return false;
+        // A stream that does not decompress, or is cut short before a complete record,
+        // is read by the engine, which says why (`t.csv.gz: gzip stream is truncated at
+        // byte 20; nothing complete to read`) instead of asking for a schema.
+        let mut inner = match oa_convert::compressed::decompress(data, &limits, &mut budget) {
+            Ok(inner) => inner,
+            Err(e) => {
+                debug!(error = %e, "offline input check: compressed stream unreadable; the engine says why");
+                return true;
+            }
         };
+        if inner.truncated {
+            let inner_name = name.and_then(oa_convert::compressed::inner_name);
+            inner.data = crate::preprocess::structured::complete_records(
+                std::mem::take(&mut inner.data),
+                inner_name.or(inner.stored_name.as_deref()),
+            );
+            if inner.data.iter().all(u8::is_ascii_whitespace) {
+                debug!("offline input check: compressed stream cut short before a complete record; the engine says why");
+                return true;
+            }
+        }
         let inner_name = name
             .and_then(oa_convert::compressed::inner_name)
             .map(str::to_string)

@@ -501,6 +501,10 @@ impl OntologyEngine {
         if options.no_location {
             model_key.push_str("+no_location");
         }
+        // A damaged file refused is not the same answer as one read up to its cut.
+        if options.reject_damaged {
+            model_key.push_str("+reject_damaged");
+        }
         // A note in a vault resolves its links there and may name its original.
         let vault = vault_of(&options, &filename);
         if let Some(v) = &vault {
@@ -557,6 +561,7 @@ impl OntologyEngine {
         // Offline no model reads pixels or sound: media is read for its metadata only.
         cfg_pre.media_metadata_only = provider.name() == crate::provider::offline::OFFLINE_PROVIDER;
         cfg_pre.no_location = options.no_location;
+        cfg_pre.reject_damaged = options.reject_damaged;
         cfg_pre.vault = vault;
         let ct_owned = content_type.clone();
         let name_owned = filename.clone();

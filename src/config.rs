@@ -197,6 +197,11 @@ pub struct PreprocessingConfig {
     /// request, never from a file.
     #[serde(skip)]
     pub no_location: bool,
+    /// Refuse a file cut short (a ZIP without its central directory, a compressed stream
+    /// without its end) instead of reading its complete part with a warning. Set per
+    /// request (`reject_damaged`), never from a file.
+    #[serde(skip)]
+    pub reject_damaged: bool,
     /// The Obsidian vault a Markdown input sits in (see [`VaultContext`]). Set per
     /// request, never from a file.
     #[serde(skip)]
@@ -242,6 +247,7 @@ impl Default for PreprocessingConfig {
             video_keyframe_interval_secs: 5,
             media_metadata_only: false,
             no_location: false,
+            reject_damaged: false,
             vault: None,
         }
     }

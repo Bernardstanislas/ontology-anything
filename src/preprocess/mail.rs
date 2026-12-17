@@ -125,7 +125,7 @@ pub fn preprocess_mail(
         MailKind::Mbox => None,
     };
     if let Some(format) = format {
-        match document::preprocess_document(data, format, cfg) {
+        match document::preprocess_document(data, format, file, cfg) {
             Ok(text) => parts.extend(text),
             Err(e) => {
                 warn!(format = label, error = %e, "mail body not read");
