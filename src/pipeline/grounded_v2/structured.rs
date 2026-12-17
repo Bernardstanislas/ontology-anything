@@ -24,6 +24,8 @@ pub struct Cell {
 pub struct Table {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<Option<Cell>>>,
+    /// Sub-header rows merged into `headers` (a header written over two or three rows).
+    pub header_rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,7 +415,11 @@ pub fn parse_json(text: &str) -> Option<ParsedStructured> {
                 *cursor = row_end;
                 rows.push(row);
             }
-            Some(Table { headers, rows })
+            Some(Table {
+                headers,
+                rows,
+                header_rows: 0,
+            })
         };
 
     let mut cursor = 0usize;
@@ -560,7 +566,11 @@ pub fn parse_jsonl(text: &str) -> Option<ParsedStructured> {
     }
     Some(ParsedStructured {
         kind: StructuredKind::Jsonl,
-        tables: vec![Table { headers, rows }],
+        tables: vec![Table {
+            headers,
+            rows,
+            header_rows: 0,
+        }],
         prose: vec![],
     })
 }
@@ -647,7 +657,11 @@ pub fn parse_yaml(text: &str) -> Option<ParsedStructured> {
                 *cursor = row_end;
                 rows.push(row);
             }
-            Some(Table { headers, rows })
+            Some(Table {
+                headers,
+                rows,
+                header_rows: 0,
+            })
         };
 
     let mut cursor = 0usize;
@@ -891,7 +905,13 @@ pub fn parse_markdown(text: &str) -> Option<ParsedStructured> {
                 j += 1;
             }
             if headers.len() >= 2 && !rows.is_empty() {
-                tables.push(Table { headers, rows });
+                let mut headers = headers;
+                let header_rows = csv::merge_header_rows(&mut headers, &mut rows);
+                tables.push(Table {
+                    headers,
+                    rows,
+                    header_rows,
+                });
             }
             i = j;
             continue;

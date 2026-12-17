@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use tracing::{debug, info};
 
-use crate::ooxml::col_name;
+use crate::grid::{self, Fill, FillFrom};
+use crate::ooxml::emit_sheet;
 use crate::xml::{walk, Ev};
 use crate::zipx::Archive;
 use crate::{Document, Format, Locator, Role, Segment};
@@ -16,16 +17,6 @@ pub(crate) const ODP_MIMETYPE: &str = "application/vnd.oasis.opendocument.presen
 
 /// Repeated empty cells beyond this are not expanded.
 const MAX_REPEAT: usize = 64;
-const SHEET_ROWS_PER_SEGMENT: usize = 50;
-const SHEET_CHARS_PER_SEGMENT: usize = 4000;
-
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 /// Rows as a Markdown table: the first row is the header. Pipes in cells become `/`.
 pub(crate) fn markdown_table(rows: &[Vec<String>]) -> String {
@@ -82,6 +73,14 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
     let mut row: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut in_body = false;
+    // Merged cells: the open cell's spans, columns the cell to the left still covers,
+    // rows each column's cell above still covers, the previous row, and the fills.
+    let (mut covered, mut cspan, mut rspan) = (false, 1u32, 1u32);
+    let mut hleft = 0u32;
+    let mut vspan: Vec<u32> = Vec::new();
+    let mut above: Vec<String> = Vec::new();
+    let mut row_fills: Vec<(u32, FillFrom)> = Vec::new();
+    let mut fills: Vec<Fill> = Vec::new();
 
     let res = walk(&xml, |ev| match ev {
         Ev::Start { ref name, .. } => match name.as_str() {
@@ -119,15 +118,25 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                 table_depth += 1;
                 if table_depth == 1 {
                     rows.clear();
+                    fills.clear();
+                    vspan.clear();
+                    above.clear();
                 }
             }
-            "table-row" if table_depth == 1 => row.clear(),
+            "table-row" if table_depth == 1 => {
+                row.clear();
+                row_fills.clear();
+                hleft = 0;
+            }
             "table-cell" | "covered-table-cell" if table_depth == 1 => {
                 cell.clear();
                 repeat = ev
                     .attr("number-columns-repeated")
                     .and_then(|c| c.parse().ok())
                     .unwrap_or(1);
+                covered = name == "covered-table-cell";
+                cspan = grid::span(ev.attr("number-columns-spanned"), grid::MAX_COLSPAN);
+                rspan = grid::span(ev.attr("number-rows-spanned"), grid::MAX_ROWSPAN);
             }
             _ => {}
         },
@@ -170,6 +179,31 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                 segments.push(seg);
                 heading = false;
             }
+            "table-cell" | "covered-table-cell" if table_depth == 1 && covered => {
+                // A covered cell repeats the merged cell to its left or above it.
+                for _ in 0..repeat.min(MAX_REPEAT) {
+                    let col = row.len();
+                    let (v, from) = if hleft > 0 {
+                        hleft -= 1;
+                        (
+                            row.last().cloned().unwrap_or_default(),
+                            Some(FillFrom::Left),
+                        )
+                    } else if vspan.get(col).is_some_and(|n| *n > 0) {
+                        vspan[col] -= 1;
+                        let v = above.get(col).cloned().unwrap_or_default();
+                        (v, Some(FillFrom::Above))
+                    } else {
+                        // Covered by no span this reader saw: kept as written.
+                        (cell.trim().to_string(), None)
+                    };
+                    if let Some(from) = from.filter(|_| !v.is_empty()) {
+                        row_fills.push((col as u32, from));
+                    }
+                    row.push(v);
+                }
+                cell.clear();
+            }
             "table-cell" | "covered-table-cell" if table_depth == 1 => {
                 let c = cell.trim().to_string();
                 let n = if c.is_empty() {
@@ -177,6 +211,15 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                 } else {
                     repeat.min(MAX_REPEAT)
                 };
+                let col = row.len();
+                hleft = cspan - 1;
+                if rspan > 1 {
+                    let end = col + cspan as usize;
+                    if vspan.len() < end {
+                        vspan.resize(end, 0);
+                    }
+                    vspan[col..end].fill(rspan - 1);
+                }
                 for _ in 0..n {
                     row.push(c.clone());
                 }
@@ -186,7 +229,16 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                 while row.last().is_some_and(String::is_empty) {
                     row.pop();
                 }
+                above.clone_from(&row);
                 if !row.is_empty() {
+                    // The header row is followed by the separator line.
+                    let line = rows.len() as u32 + u32::from(!rows.is_empty());
+                    fills.extend(
+                        row_fills
+                            .drain(..)
+                            .filter(|(c, _)| (*c as usize) < row.len())
+                            .map(|(col, from)| Fill { line, col, from }),
+                    );
                     rows.push(std::mem::take(&mut row));
                 }
             }
@@ -194,7 +246,7 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                 table_depth = table_depth.saturating_sub(1);
                 if table_depth == 0 && !rows.is_empty() {
                     index += 1;
-                    segments.push(Segment::text(
+                    let mut seg = Segment::text(
                         Role::Table,
                         Locator {
                             paragraph: Some(index),
@@ -202,7 +254,10 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
                             ..Locator::default()
                         },
                         markdown_table(&rows),
-                    ));
+                    );
+                    seg.fills = std::mem::take(&mut fills);
+                    seg.table_start = true;
+                    segments.push(seg);
                     rows.clear();
                 }
             }
@@ -246,78 +301,33 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
     let mut cell_text = String::new();
     let mut cell_attr_val: Option<String> = None;
     let mut cur_row: BTreeMap<u32, String> = BTreeMap::new();
-    let mut rows: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
+    let mut rows: grid::SheetRows = BTreeMap::new();
     let mut skip = 0usize;
+    // The open cell's spans, and the sheet's merged ranges.
+    let (mut cspan, mut rspan) = (1u32, 1u32);
+    let mut merges: Vec<(u32, u32, u32, u32)> = Vec::new();
 
-    let flush_sheet =
-        |sname: &str, rows: &mut BTreeMap<u32, BTreeMap<u32, String>>, doc: &mut Document| {
-            if rows.is_empty() {
-                debug!(sheet = sname, "empty ods sheet");
-                return;
-            }
-            let min_col = rows
-                .values()
-                .flat_map(|r| r.keys())
-                .copied()
-                .min()
-                .unwrap_or(1);
-            let max_col = rows
-                .values()
-                .flat_map(|r| r.keys())
-                .copied()
-                .max()
-                .unwrap_or(1);
-            let mut block: Vec<String> = Vec::new();
-            let mut block_chars = 0usize;
-            let mut first_row = 0u32;
-            let mut last_row = 0u32;
-            let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
-                if block.is_empty() {
-                    return;
-                }
-                let range = format!(
-                    "{}{}:{}{}",
-                    col_name(min_col),
-                    first,
-                    col_name(max_col),
-                    last
-                );
-                doc.segments.push(Segment::text(
-                    Role::Table,
-                    Locator {
-                        sheet: Some(sname.to_string()),
-                        cell_range: Some(range),
-                        ..Locator::default()
-                    },
-                    block.join("\n"),
-                ));
-                block.clear();
-            };
-            for (r, cells) in rows.iter() {
-                if block.is_empty() {
-                    first_row = *r;
-                    block_chars = 0;
-                }
-                let line = (min_col..=max_col)
-                    .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                block_chars += line.len() + 1;
-                block.push(line);
-                last_row = *r;
-                if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
-                    emit(&mut block, first_row, last_row, doc);
-                }
-            }
-            emit(&mut block, first_row, last_row, doc);
-            info!(
-                sheet = sname,
-                rows = rows.len(),
-                cols = max_col - min_col + 1,
-                "ods sheet read"
-            );
-            rows.clear();
-        };
+    let flush_sheet = |sname: &str,
+                       rows: &mut grid::SheetRows,
+                       merges: &mut Vec<(u32, u32, u32, u32)>,
+                       doc: &mut Document| {
+        if rows.is_empty() {
+            debug!(sheet = sname, "empty ods sheet");
+            return;
+        }
+        let fills = grid::fill_sheet_merges(rows, merges);
+        let cols = emit_sheet(doc, sname, rows, &fills);
+        info!(
+            sheet = sname,
+            rows = rows.len(),
+            cols,
+            merged_ranges = merges.len(),
+            merged_cells = fills.len(),
+            "ods sheet read"
+        );
+        rows.clear();
+        merges.clear();
+    };
 
     let res = walk(&xml, |ev| match ev {
         Ev::Start { ref name, .. } => match name.as_str() {
@@ -333,6 +343,7 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
                     .unwrap_or_else(|| format!("Sheet{sheet_idx}"));
                 row_no = 0;
                 rows.clear();
+                merges.clear();
             }
             "table-row" if in_table => {
                 row_repeat = ev
@@ -349,6 +360,8 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
                     .attr("number-columns-repeated")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1);
+                cspan = grid::span(ev.attr("number-columns-spanned"), grid::MAX_COLSPAN);
+                rspan = grid::span(ev.attr("number-rows-spanned"), grid::MAX_ROWSPAN);
                 let vtype = ev.attr("value-type").unwrap_or("");
                 cell_attr_val = match vtype {
                     "date" => ev.attr("date-value").map(str::to_string),
@@ -394,6 +407,10 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
                     // Advance column cursor without storing empty cells; cap huge trailing repeats.
                     col_no = col_no.saturating_add(col_repeat.min(1024) as u32);
                 } else {
+                    if cspan > 1 || rspan > 1 {
+                        let (r, c) = (row_no + 1, col_no + 1);
+                        merges.push((r, c, r + rspan - 1, c + cspan - 1));
+                    }
                     let rep = col_repeat.min(MAX_REPEAT);
                     for _ in 0..rep {
                         col_no = col_no.saturating_add(1);
@@ -417,7 +434,7 @@ pub(crate) fn ods(data: &[u8]) -> crate::Result<Document> {
             }
             "table" if in_table => {
                 in_table = false;
-                flush_sheet(&sheet_name, &mut rows, &mut doc);
+                flush_sheet(&sheet_name, &mut rows, &mut merges, &mut doc);
             }
             _ => {}
         },
@@ -608,6 +625,94 @@ pub(crate) fn odp(data: &[u8]) -> crate::Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0""#;
+
+    fn cell(t: &str, attrs: &str) -> String {
+        format!("<table:table-cell {attrs}><text:p>{t}</text:p></table:table-cell>")
+    }
+
+    /// The merged-header and merged-department tables, as ODF rows.
+    fn rows() -> String {
+        let cov = "<table:covered-table-cell/>";
+        let r = |cells: String| format!("<table:table-row>{cells}</table:table-row>");
+        [
+            r(cell("지역", r#"table:number-rows-spanned="2""#)
+                + &cell("2023", r#"table:number-columns-spanned="2""#)
+                + cov
+                + &cell("2024", r#"table:number-columns-spanned="2""#)
+                + r#"<table:covered-table-cell table:number-columns-repeated="1"/>"#),
+            r(cov.to_string()
+                + &cell("매출", "")
+                + &cell("이익", "")
+                + &cell("매출", "")
+                + &cell("이익", "")),
+            r(cell("서울", "")
+                + &cell("100", "")
+                + &cell("10", "")
+                + &cell("120", "")
+                + &cell("12", "")),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn odt_table_spans_fill_the_grid() {
+        let content = format!(
+            r#"<?xml version="1.0"?><office:document-content {NS}><office:body><office:text><table:table>{}</table:table></office:text></office:body></office:document-content>"#,
+            rows()
+        );
+        let data = crate::test_fixtures::zip_of(&[
+            ("mimetype", ODT_MIMETYPE.to_string()),
+            ("content.xml", content),
+        ]);
+        let doc = convert(&data).unwrap();
+        let seg = &doc.segments[0];
+        assert_eq!(
+            seg.as_text().unwrap(),
+            "| 지역 | 2023 | 2023 | 2024 | 2024 |\n| --- | --- | --- | --- | --- |\n| 지역 | 매출 | 이익 | 매출 | 이익 |\n| 서울 | 100 | 10 | 120 | 12 |"
+        );
+        let at: Vec<(u32, u32, FillFrom)> =
+            seg.fills.iter().map(|f| (f.line, f.col, f.from)).collect();
+        assert_eq!(
+            at,
+            [
+                (0, 2, FillFrom::Left),
+                (0, 4, FillFrom::Left),
+                (2, 0, FillFrom::Above)
+            ]
+        );
+        assert!(seg.table_start);
+    }
+
+    #[test]
+    fn ods_spans_fill_the_sheet() {
+        let content = format!(
+            r#"<?xml version="1.0"?><office:document-content {NS}><office:body><office:spreadsheet><table:table table:name="Sales">{}</table:table></office:spreadsheet></office:body></office:document-content>"#,
+            rows()
+        );
+        let data = crate::test_fixtures::zip_of(&[
+            ("mimetype", ODS_MIMETYPE.to_string()),
+            ("content.xml", content),
+        ]);
+        let doc = ods(&data).unwrap();
+        let seg = &doc.segments[0];
+        assert_eq!(
+            seg.as_text().unwrap(),
+            "지역,2023,2023,2024,2024\n지역,매출,이익,매출,이익\n서울,100,10,120,12"
+        );
+        let at: Vec<(u32, u32, FillFrom)> =
+            seg.fills.iter().map(|f| (f.line, f.col, f.from)).collect();
+        assert_eq!(
+            at,
+            [
+                (0, 2, FillFrom::Left),
+                (0, 4, FillFrom::Left),
+                (1, 0, FillFrom::Above)
+            ]
+        );
+        assert_eq!(seg.locator.cell_range.as_deref(), Some("A1:E3"));
+    }
 
     #[test]
     fn markdown_tables() {

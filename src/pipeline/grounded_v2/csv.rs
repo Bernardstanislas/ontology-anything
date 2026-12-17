@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use super::structured::{Cell, Table};
+use super::table_shape::{header_band, MAX_HEADER_ROWS};
 
 /// Rows looked at to find the delimiter and the header.
 const SAMPLE_ROWS: usize = 40;
@@ -41,6 +42,10 @@ pub struct TableNotes {
     pub extra_cells: usize,
     /// Rows of undeclared text left out because their width differs from the header's.
     pub dropped_rows: usize,
+    /// Sub-header rows merged into the header above them (`2023` over `매출`, `이익`).
+    pub header_rows: usize,
+    /// Blank cells of a group column that took the group's value from the row above.
+    pub filled_cells: usize,
 }
 
 impl TableNotes {
@@ -78,6 +83,16 @@ impl TableNotes {
                 self.dropped_rows,
                 "row left out (not as wide as the header)",
                 "rows left out (not as wide as the header)",
+            ),
+            (
+                self.header_rows,
+                "sub-header row merged into the header",
+                "sub-header rows merged into the header",
+            ),
+            (
+                self.filled_cells,
+                "blank group cell filled from the row above",
+                "blank group cells filled from the row above",
             ),
         ]
         .iter()
@@ -372,7 +387,31 @@ impl<'a> CsvRows<'a> {
                 at = h;
             }
         }
-        let header = &sample.get(at)?.0;
+        sample.get(at)?;
+        // A header written over two or three rows becomes one header.
+        let top: Vec<Vec<Option<&str>>> = sample[at..]
+            .iter()
+            .take(MAX_HEADER_ROWS + 1)
+            .map(|(r, _)| {
+                r.iter()
+                    .map(|c| c.as_ref().map(|c| c.value.as_str()))
+                    .collect()
+            })
+            .collect();
+        let (names, used) = header_band(&top);
+        drop(top);
+        notes.header_rows = used - 1;
+        let header: Vec<Option<Cell>> = names
+            .into_iter()
+            .map(|n| {
+                n.map(|value| Cell {
+                    value,
+                    char_start: 0,
+                    char_end: 0,
+                })
+            })
+            .collect();
+        let at = at + used - 1;
         // Blank headers at the right end with nothing under them are only trailing commas.
         let body = &sample[at + 1..];
         let mut width = header.len();
@@ -443,6 +482,7 @@ pub fn parse_declared(text: &str) -> Option<Table> {
     (!rows.is_empty() && csv.fits()).then_some(Table {
         headers: csv.headers,
         rows,
+        header_rows: csv.notes.header_rows,
     })
 }
 
@@ -475,8 +515,84 @@ pub fn parse_undeclared(text: &str) -> Option<(Table, TableNotes)> {
     if records < 2 || (1 + rows.len()) * 10 < records * 9 {
         return None;
     }
+    let header = merge_header_band(header, &mut rows, &mut notes);
     let headers = name_headers(&header, &mut notes);
-    Some((Table { headers, rows }, notes))
+    Some((
+        Table {
+            headers,
+            rows,
+            header_rows: notes.header_rows,
+        },
+        notes,
+    ))
+}
+
+/// The header of a table read whole: merged with the sub-header rows under it when it
+/// is written over two or three rows, which then leave `rows` and are counted.
+fn merge_header_band(
+    header: Vec<Option<Cell>>,
+    rows: &mut Vec<Vec<Option<Cell>>>,
+    notes: &mut TableNotes,
+) -> Vec<Option<Cell>> {
+    let top: Vec<Vec<Option<&str>>> = std::iter::once(&header)
+        .chain(rows.iter().take(MAX_HEADER_ROWS))
+        .map(|r| {
+            r.iter()
+                .map(|c| c.as_ref().map(|c| c.value.as_str()))
+                .collect()
+        })
+        .collect();
+    let (names, used) = header_band(&top);
+    drop(top);
+    if used < 2 {
+        return header;
+    }
+    rows.drain(..used - 1);
+    notes.header_rows = used - 1;
+    names
+        .into_iter()
+        .map(|n| {
+            n.map(|value| Cell {
+                value,
+                char_start: 0,
+                char_end: 0,
+            })
+        })
+        .collect()
+}
+
+/// The header names of a table read whole (Markdown, HTML, DOCX), with the sub-header
+/// rows under it merged in and taken out of `rows`; returns how many were merged.
+pub fn merge_header_rows(headers: &mut Vec<String>, rows: &mut Vec<Vec<Option<Cell>>>) -> usize {
+    let header: Vec<Option<Cell>> = headers
+        .iter()
+        .map(|h| {
+            (!h.trim().is_empty()).then(|| Cell {
+                value: h.clone(),
+                char_start: 0,
+                char_end: 0,
+            })
+        })
+        .collect();
+    let mut notes = TableNotes::default();
+    let merged = merge_header_band(header, rows, &mut notes);
+    if notes.header_rows > 0 {
+        let width = merged.len().max(headers.len());
+        *headers = (0..width)
+            .map(|i| {
+                merged
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|c| c.value)
+                    .unwrap_or_default()
+            })
+            .collect();
+        for r in rows.iter_mut() {
+            r.resize(width, None);
+        }
+    }
+    notes.header_rows
 }
 
 /// What a declared CSV/TSV needed to be read, without keeping its rows.
@@ -570,6 +686,44 @@ mod tests {
             .take(z.char_end - z.char_start)
             .collect();
         assert_eq!(got, "z");
+    }
+
+    #[test]
+    fn header_bands_read_the_same_streamed_and_whole() {
+        let text = "지역,2023,,2024,\n,매출,이익,매출,이익\n서울,100,10,120,12\n";
+        let want = ["지역", "2023 매출", "2023 이익", "2024 매출", "2024 이익"];
+        let csv = CsvRows::open(text).unwrap();
+        assert_eq!(csv.headers, want);
+        assert_eq!(csv.notes.header_rows, 1);
+        let t = parse_declared(text).unwrap();
+        assert_eq!(
+            (t.headers.clone(), t.header_rows),
+            (want.map(String::from).to_vec(), 1)
+        );
+        assert_eq!(values(&t), [["서울", "100", "10", "120", "12"]]);
+        let (u, n) = parse_undeclared(text).unwrap();
+        assert_eq!(
+            (u.headers.clone(), n.header_rows),
+            (want.map(String::from).to_vec(), 1)
+        );
+        assert_eq!(values(&u), values(&t));
+        let md = "| 지역 | 2023 | 2023 | 2024 | 2024 |\n|---|---|---|---|---|\n| 지역 | 매출 | 이익 | 매출 | 이익 |\n| 서울 | 100 | 10 | 120 | 12 |";
+        let m = super::super::structured::parse_markdown(md)
+            .unwrap()
+            .tables
+            .remove(0);
+        assert_eq!(
+            (m.headers.clone(), m.header_rows),
+            (want.map(String::from).to_vec(), 1)
+        );
+        assert_eq!(values(&m), values(&t));
+        assert_eq!(
+            declared_notes(text).unwrap().warning().unwrap(),
+            "table: 1 sub-header row merged into the header"
+        );
+        // A one-row header is read as before.
+        let plain = CsvRows::open("부서,이름,직급\n영업부,김철수,과장\n,이영희,대리\n").unwrap();
+        assert_eq!((plain.headers.len(), plain.notes.header_rows), (3, 0));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::time::Instant;
 use tracing::{debug, info};
 
 use crate::cfb::Cfb;
+use crate::grid;
 use crate::ole::{self, latin1, utf16le, Reader, MAX_CELLS, MAX_RECORDS};
 use crate::ooxml::{
     emit_sheet, excel_serial_to_iso, is_excel_date_fmt, zero_pad_width, zero_padded,
@@ -42,6 +43,8 @@ const MULRK: u16 = 0x00BD;
 const BOOLERR: u16 = 0x0205;
 const FORMULA: u16 = 0x0006;
 const STRING: u16 = 0x0207;
+/// Merged cell ranges of a sheet (BIFF8).
+const MERGEDCELLS: u16 = 0x00E5;
 
 /// Walks `type, length, data` records from `pos`, with a bound on how many.
 struct Records<'a> {
@@ -361,14 +364,16 @@ fn error_text(code: u8) -> &'static str {
 
 type Rows = BTreeMap<u32, BTreeMap<u32, String>>;
 
-/// Reads one worksheet substream from its BOF into `rows`. `cells` counts across the
-/// workbook. On a damaged record the rows read so far stay in `rows`.
+/// Reads one worksheet substream from its BOF into `rows`, and its merged ranges (1-based
+/// `(row1, col1, row2, col2)`) into `merges`. `cells` counts across the workbook. On a
+/// damaged record the rows read so far stay in `rows`.
 fn sheet(
     wb: &[u8],
     pos: usize,
     g: &Globals,
     cells: &mut usize,
     rows: &mut Rows,
+    merges: &mut Vec<(u32, u32, u32, u32)>,
 ) -> crate::Result<()> {
     let mut recs = Records::at(wb, pos);
     match recs.next()? {
@@ -472,6 +477,18 @@ fn sheet(
                     put(rows, rw, col, g.number(f64::from_le_bytes(a), xf))?;
                 }
             }
+            MERGEDCELLS => {
+                let n = r.u16()? as usize;
+                for _ in 0..n.min(d.len().saturating_sub(2) / 8) {
+                    let (r1, r2, c1, c2) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+                    merges.push((
+                        r1.min(r2) as u32 + 1,
+                        c1.min(c2) as u32 + 1,
+                        r1.max(r2) as u32 + 1,
+                        c1.max(c2) as u32 + 1,
+                    ));
+                }
+            }
             STRING => {
                 if let Some((rw, col)) = pending.take() {
                     let s = xl_string(&mut r, g, 2)?;
@@ -508,7 +525,8 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
             continue;
         }
         let mut rows = Rows::new();
-        if let Err(e) = sheet(&wb, *pos, &g, &mut cells, &mut rows) {
+        let mut merges = Vec::new();
+        if let Err(e) = sheet(&wb, *pos, &g, &mut cells, &mut rows, &mut merges) {
             if rows.is_empty() {
                 doc.warn(format!("sheet {name} skipped: {e}"));
                 first_err.get_or_insert(e);
@@ -523,8 +541,9 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
             debug!(sheet = %name, "empty sheet");
             continue;
         }
-        let cols = emit_sheet(&mut doc, &name, &rows);
-        info!(sheet = %name, rows = rows.len(), cols, "xls sheet read");
+        let fills = grid::fill_sheet_merges(&mut rows, &merges);
+        let cols = emit_sheet(&mut doc, &name, &rows, &fills);
+        info!(sheet = %name, rows = rows.len(), cols, merged_ranges = merges.len(), merged_cells = fills.len(), "xls sheet read");
     }
     if doc.segments.is_empty() {
         if let Some(e) = first_err {
@@ -549,6 +568,48 @@ pub(crate) fn convert(data: &[u8]) -> crate::Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_cells_fill_the_range_and_mark_the_copies() {
+        use crate::test_fixtures as fx;
+        let mut book = fx::XlsBook {
+            codepage: Some(1200),
+            xf_fmts: vec![0],
+            sst_limit: 8224,
+            ..fx::XlsBook::default()
+        };
+        let mut cells = Vec::new();
+        for (r, row) in [
+            ["부서", "이름"],
+            ["영업부", "김철수"],
+            ["", "이영희"],
+            ["", "박민수"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (c, v) in row.iter().enumerate() {
+                if !v.is_empty() {
+                    cells.extend(fx::xls_label(r as u16, c as u16, v, None));
+                }
+            }
+        }
+        // A2:A4 (0-based rows 1..=3, column 0).
+        let mut d = 1u16.to_le_bytes().to_vec();
+        for v in [1u16, 3, 0, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        cells.extend(fx::biff(MERGEDCELLS, &d));
+        book.sheets.push(("Org".to_string(), None, cells));
+        let doc = convert(&fx::xls_book(&book)).unwrap();
+        let seg = &doc.segments[0];
+        assert_eq!(
+            seg.as_text().unwrap(),
+            "부서,이름\n영업부,김철수\n영업부,이영희\n영업부,박민수"
+        );
+        let at: Vec<(u32, u32)> = seg.fills.iter().map(|f| (f.line, f.col)).collect();
+        assert_eq!(at, [(2, 0), (3, 0)]);
+    }
 
     #[test]
     fn rk_numbers_decode() {

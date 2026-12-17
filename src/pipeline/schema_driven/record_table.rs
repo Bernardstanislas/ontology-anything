@@ -838,6 +838,7 @@ fn parse_pipe_tables(text: &str, schema: &OntologySchema) -> Option<ParsedTables
                     Table {
                         headers: first_texts,
                         rows: data_rows,
+                        header_rows: 0,
                     },
                     vec![(block_start, block_end)],
                 ));

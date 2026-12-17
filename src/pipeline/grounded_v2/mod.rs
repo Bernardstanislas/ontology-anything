@@ -15,6 +15,7 @@ pub mod compact;
 pub mod csv;
 pub mod dedupe;
 pub mod structured;
+pub mod table_shape;
 pub mod verify;
 
 use async_trait::async_trait;
