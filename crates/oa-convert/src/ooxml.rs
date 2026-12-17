@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use tracing::{debug, info};
 
+use crate::grid::{self, Fill, FillFrom, SheetFills, SheetRows};
 use crate::xml::{walk, Ev};
 use crate::zipx::{rels, resolve, Archive};
 use crate::{Document, Format, Locator, Role, Segment};
@@ -53,7 +54,13 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
     let mut para = String::new();
     let mut level: Option<u8> = None;
     let mut cell = String::new();
-    let mut row: Vec<String> = Vec::new();
+    // `(text, gridSpan, continues a vMerge)` of each cell of the row.
+    let mut row: Vec<(String, u32, bool)> = Vec::new();
+    let (mut span, mut vcont) = (1u32, false);
+    // The table's previous row, as wide as its grid, for `vMerge` continuations.
+    let mut above: Vec<String> = Vec::new();
+    let mut first_row = false;
+    let mut merged = 0usize;
     let mut segments: Vec<Segment> = Vec::new();
 
     let res = walk(&xml, |ev| match ev {
@@ -61,8 +68,22 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
             "t" => in_t = true,
             "tab" if !in_t => para.push('\t'),
             "br" | "cr" => para.push('\n'),
-            "tbl" => table_depth += 1,
-            "tc" if table_depth == 1 => cell.clear(),
+            "tbl" => {
+                table_depth += 1;
+                if table_depth == 1 {
+                    above.clear();
+                    first_row = true;
+                }
+            }
+            "tc" if table_depth == 1 => {
+                cell.clear();
+                (span, vcont) = (1, false);
+            }
+            "gridSpan" if table_depth == 1 => {
+                span = grid::span(ev.attr("val"), grid::MAX_COLSPAN);
+            }
+            // `<w:vMerge/>` (or `continue`) carries on the merge the cell above starts.
+            "vMerge" if table_depth == 1 => vcont = ev.attr("val").is_none_or(|v| v == "continue"),
             "tr" if table_depth == 1 => row.clear(),
             "pStyle" => {
                 if let Some(l) = ev.attr("val").and_then(heading_level) {
@@ -125,21 +146,26 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
                 }
                 segments.push(seg);
             }
-            "tc" if table_depth == 1 => row.push(std::mem::take(&mut cell)),
+            "tc" if table_depth == 1 => row.push((std::mem::take(&mut cell), span, vcont)),
             "tr" if table_depth == 1 => {
-                if row.iter().any(|c| !c.is_empty()) {
+                let (cells, fills) = docx_grid_row(std::mem::take(&mut row), &above);
+                if cells.iter().any(|c| !c.is_empty()) {
                     index += 1;
-                    segments.push(Segment::text(
+                    merged += fills.len();
+                    let mut seg = Segment::text(
                         Role::Table,
                         Locator {
                             paragraph: Some(index),
                             section: section.clone(),
                             ..Locator::default()
                         },
-                        row.join(" | "),
-                    ));
+                        cells.join(" | "),
+                    );
+                    seg.fills = fills;
+                    seg.table_start = std::mem::take(&mut first_row);
+                    segments.push(seg);
                 }
-                row.clear();
+                above = cells;
             }
             "tbl" => table_depth = table_depth.saturating_sub(1),
             _ => {}
@@ -157,10 +183,43 @@ pub(crate) fn docx(data: &[u8]) -> crate::Result<Document> {
     info!(
         blocks = segments.len(),
         headings = segments.iter().filter(|s| s.role == Role::Heading).count(),
+        merged_cells = merged,
         "docx read"
     );
     doc.segments = segments;
     Ok(doc)
+}
+
+/// Lays a DOCX table row on its grid: a `gridSpan` cell repeats in every grid column
+/// it covers and a `vMerge` continuation takes the value above it. Returns the cells and
+/// the ones filled from a merge (`line` 0).
+fn docx_grid_row(row: Vec<(String, u32, bool)>, above: &[String]) -> (Vec<String>, Vec<Fill>) {
+    let mut cells: Vec<String> = Vec::with_capacity(row.len());
+    let mut fills = Vec::new();
+    for (text, span, vcont) in row {
+        for k in 0..span as usize {
+            let col = cells.len();
+            let v = if vcont {
+                above.get(col).cloned().unwrap_or_default()
+            } else {
+                text.clone()
+            };
+            if !v.is_empty() && (vcont || k > 0) {
+                let from = if vcont {
+                    FillFrom::Above
+                } else {
+                    FillFrom::Left
+                };
+                fills.push(Fill {
+                    line: 0,
+                    col: col as u32,
+                    from,
+                });
+            }
+            cells.push(v);
+        }
+    }
+    (cells, fills)
 }
 
 type DrawingTables = Vec<Vec<Vec<String>>>;
@@ -380,6 +439,14 @@ pub(crate) fn col_name(mut col: u32) -> String {
     }
     s.reverse();
     String::from_utf8(s).unwrap_or_default()
+}
+
+/// Parses a range `A2:B4` into 1-based `(row1, col1, row2, col2)`; one cell `C3` is
+/// a range of one.
+pub(crate) fn parse_range(r: &str) -> Option<(u32, u32, u32, u32)> {
+    let (a, b) = r.split_once(':').unwrap_or((r, r));
+    let ((c1, r1), (c2, r2)) = (parse_ref(a.trim())?, parse_ref(b.trim())?);
+    Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 
 /// Parses `B12` into `(col, row)`, both 1-based.
@@ -632,8 +699,14 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
         let mut in_v = false;
         let mut in_inline = false;
         let mut in_t = false;
+        let mut merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         let res = walk(&xml, |ev| match ev {
             Ev::Start { ref name, .. } => match name.as_str() {
+                "mergeCell" => {
+                    if let Some(r) = ev.attr("ref").and_then(parse_range) {
+                        merges.push(r);
+                    }
+                }
                 "row" => {
                     row_no = ev
                         .attr("r")
@@ -712,19 +785,22 @@ pub(crate) fn xlsx(data: &[u8]) -> crate::Result<Document> {
             debug!(sheet = %sname, "empty sheet");
             continue;
         }
-        let cols = emit_sheet(&mut doc, sname, &rows);
-        info!(sheet = %sname, rows = rows.len(), cols, "xlsx sheet read");
+        let fills = grid::fill_sheet_merges(&mut rows, &merges);
+        let cols = emit_sheet(&mut doc, sname, &rows, &fills);
+        info!(sheet = %sname, rows = rows.len(), cols, merged_ranges = merges.len(), merged_cells = fills.len(), "xlsx sheet read");
     }
     Ok(doc)
 }
 
 /// Writes a sheet's cells (1-based `row -> col -> value`) as CSV table segments of at
 /// most [`SHEET_ROWS_PER_SEGMENT`] rows, each located by sheet name and cell range.
-/// Returns the column count. XLSX and XLS sheets both go through here.
+/// `fills` are the cells a merged range filled, set on their segment. Returns the
+/// column count. XLSX, XLS and ODS sheets all go through here.
 pub(crate) fn emit_sheet(
     doc: &mut Document,
     sname: &str,
-    rows: &BTreeMap<u32, BTreeMap<u32, String>>,
+    rows: &SheetRows,
+    fills: &SheetFills,
 ) -> u32 {
     let min_col = rows
         .values()
@@ -740,10 +816,17 @@ pub(crate) fn emit_sheet(
         .unwrap_or(1);
 
     let mut block: Vec<String> = Vec::new();
+    let mut block_fills: Vec<Fill> = Vec::new();
+    // Text lines the block holds so far: a quoted cell may span lines.
+    let mut block_lines = 0u32;
     let mut block_chars = 0usize;
     let mut first_row = 0u32;
     let mut last_row = 0u32;
-    let emit = |block: &mut Vec<String>, first: u32, last: u32, doc: &mut Document| {
+    let emit = |block: &mut Vec<String>,
+                block_fills: &mut Vec<Fill>,
+                first: u32,
+                last: u32,
+                doc: &mut Document| {
         if block.is_empty() {
             return;
         }
@@ -754,7 +837,7 @@ pub(crate) fn emit_sheet(
             col_name(max_col),
             last
         );
-        doc.segments.push(Segment::text(
+        let mut seg = Segment::text(
             Role::Table,
             Locator {
                 sheet: Some(sname.to_string()),
@@ -762,26 +845,39 @@ pub(crate) fn emit_sheet(
                 ..Locator::default()
             },
             block.join("\n"),
-        ));
+        );
+        seg.fills = std::mem::take(block_fills);
+        doc.segments.push(seg);
         block.clear();
     };
     for (r, cells) in rows {
         if block.is_empty() {
             first_row = *r;
             block_chars = 0;
+            block_lines = 0;
         }
         let line = (min_col..=max_col)
             .map(|c| cells.get(&c).map(|v| csv_field(v)).unwrap_or_default())
             .collect::<Vec<_>>()
             .join(",");
+        if !fills.is_empty() {
+            block_fills.extend(fills.range((*r, min_col)..=(*r, max_col)).map(
+                |(&(_, c), &from)| Fill {
+                    line: block_lines,
+                    col: c - min_col,
+                    from,
+                },
+            ));
+        }
         block_chars += line.len() + 1;
+        block_lines += 1 + line.matches('\n').count() as u32;
         block.push(line);
         last_row = *r;
         if block.len() >= SHEET_ROWS_PER_SEGMENT || block_chars >= SHEET_CHARS_PER_SEGMENT {
-            emit(&mut block, first_row, last_row, doc);
+            emit(&mut block, &mut block_fills, first_row, last_row, doc);
         }
     }
-    emit(&mut block, first_row, last_row, doc);
+    emit(&mut block, &mut block_fills, first_row, last_row, doc);
     max_col - min_col + 1
 }
 
@@ -808,6 +904,59 @@ mod tests {
         for v in ["-5", "1.5", "1E+05", ""] {
             assert_eq!(zero_padded(v, 5), None, "{v}");
         }
+    }
+
+    #[test]
+    fn docx_grid_span_and_vmerge_fill_the_grid() {
+        let c = |t: &str, span: u32, vcont: bool| (t.to_string(), span, vcont);
+        let (top, f) = docx_grid_row(vec![c("지역", 1, false), c("2023", 2, false)], &[]);
+        assert_eq!(top, ["지역", "2023", "2023"]);
+        assert_eq!(
+            f,
+            [Fill {
+                line: 0,
+                col: 2,
+                from: FillFrom::Left
+            }]
+        );
+        let (row, f) = docx_grid_row(
+            vec![c("", 1, true), c("매출", 1, false), c("이익", 1, false)],
+            &top,
+        );
+        assert_eq!(row, ["지역", "매출", "이익"]);
+        assert_eq!(
+            f,
+            [Fill {
+                line: 0,
+                col: 0,
+                from: FillFrom::Above
+            }]
+        );
+    }
+
+    #[test]
+    fn merged_sheet_cells_fill_and_are_marked_on_their_segment() {
+        let mut rows = SheetRows::new();
+        rows.entry(1).or_default().insert(1, "부서".to_string());
+        rows.entry(1).or_default().insert(2, "이름".to_string());
+        rows.entry(2).or_default().insert(1, "영업부".to_string());
+        rows.entry(2).or_default().insert(2, "김철수".to_string());
+        rows.entry(3)
+            .or_default()
+            .insert(2, "\"Lee,\nYoung\"".to_string());
+        rows.entry(4).or_default().insert(2, "박민수".to_string());
+        let fills = grid::fill_sheet_merges(&mut rows, &[parse_range("A2:A4").unwrap()]);
+        let mut doc = Document::new(Format::Xlsx);
+        emit_sheet(&mut doc, "Org", &rows, &fills);
+        let seg = &doc.segments[0];
+        assert_eq!(
+            seg.as_text().unwrap(),
+            "부서,이름\n영업부,김철수\n영업부,\"\"\"Lee,\nYoung\"\"\"\n영업부,박민수"
+        );
+        // The quoted cell spans two lines: row 4 starts on line 4.
+        let at: Vec<(u32, u32)> = seg.fills.iter().map(|f| (f.line, f.col)).collect();
+        assert_eq!(at, [(2, 0), (4, 0)]);
+        assert_eq!(parse_range("B3"), Some((3, 2, 3, 2)));
     }
 
     #[test]

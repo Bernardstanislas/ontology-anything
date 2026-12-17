@@ -27,6 +27,7 @@ mod epub;
 mod feed;
 mod geo;
 pub mod graph;
+mod grid;
 mod html;
 mod hwp;
 pub mod log;
@@ -56,7 +57,8 @@ use serde::Serialize;
 use tracing::info;
 
 pub use graph::{Cite, Edge, Graph, Node};
-pub use html::{html_to_blocks, html_to_markdown};
+pub use grid::{Fill, FillFrom};
+pub use html::{html_to_blocks, html_to_markdown, html_to_markdown_located, LocatedMarkdown};
 #[doc(hidden)]
 pub use pdf::baseline_pages as pdf_baseline_pages;
 pub use structured::{Kind, Lang};
@@ -391,6 +393,14 @@ pub struct Segment {
     pub locator: Locator,
     #[serde(flatten)]
     pub content: Content,
+    /// Cells of a table segment's text that repeat a merged range's value, so a reader
+    /// can cite the range's first cell instead of the copy.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fills: Vec<Fill>,
+    /// Set on the first row of a table: the row above it, when also a table row,
+    /// belongs to another table.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub table_start: bool,
 }
 
 impl Segment {
@@ -400,6 +410,8 @@ impl Segment {
             level: None,
             locator,
             content: Content::Text { text: text.into() },
+            fills: Vec::new(),
+            table_start: false,
         }
     }
 
@@ -412,6 +424,8 @@ impl Segment {
                 mime: mime.into(),
                 data,
             },
+            fills: Vec::new(),
+            table_start: false,
         }
     }
 
@@ -543,13 +557,14 @@ impl Document {
                 if rows.is_empty() {
                     return;
                 }
-                let can_continue = out.last().is_some_and(|prev| {
-                    prev.headers.len() == width
-                        && match (prev.end_page, page) {
-                            (Some(p), Some(cur)) => cur == p + 1,
-                            _ => false,
-                        }
-                });
+                let can_continue = !seg.table_start
+                    && out.last().is_some_and(|prev| {
+                        prev.headers.len() == width
+                            && match (prev.end_page, page) {
+                                (Some(p), Some(cur)) => cur == p + 1,
+                                _ => false,
+                            }
+                    });
                 if can_continue {
                     let prev = out.last_mut().unwrap();
                     if same_headers(&prev.headers, &rows[0]) {

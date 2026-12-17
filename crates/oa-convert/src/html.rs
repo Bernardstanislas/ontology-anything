@@ -1,13 +1,70 @@
 //! A forgiving HTML/XHTML to text reader. It does not build a DOM: it scans tags,
 //! drops `script`/`style`/`head`, breaks lines at block elements and keeps headings.
 
+use crate::grid::{self, Fill, SpanGrid};
+
 /// One block of visible text. `heading` is 1..=6 for `<h1>`..`<h6>` and 3 for `<caption>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Block {
     pub heading: Option<u8>,
     pub text: String,
-    /// A table row; its cells are joined with ` | `.
+    /// A table row; its cells are joined with ` | `. Cells spanning rows or columns
+    /// are repeated in every column they cover, and a `|` inside a cell becomes `/`.
     pub row: bool,
+    /// The row's cells that repeat a `rowspan` or `colspan` cell (`line` is 0).
+    pub fills: Vec<Fill>,
+    /// The first row of a `<table>`: a row block right above it is another table's.
+    pub table_start: bool,
+}
+
+/// The cells of the table row being read, and the table's spans.
+#[derive(Default)]
+struct RowState {
+    /// `(raw text, rowspan, colspan)` of each closed cell.
+    cells: Vec<(String, u32, u32)>,
+    /// Byte offset in the text buffer where the open cell's text starts, and its spans.
+    open: Option<(usize, u32, u32)>,
+    grid: SpanGrid,
+    /// No row of the current table was written yet.
+    table_start: bool,
+}
+
+impl RowState {
+    /// Ends the open cell: its text leaves the buffer and joins the row's cells.
+    fn close_cell(&mut self, cur: &mut String) {
+        if let Some((start, rs, cs)) = self.open.take() {
+            let raw = cur.get(start..).map(str::to_string).unwrap_or_default();
+            cur.truncate(start.min(cur.len()));
+            self.cells.push((raw, rs, cs));
+        }
+    }
+}
+
+/// `name="value"` of a tag's attribute text, without case on the name.
+fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(i) = lower[from..].find(name).map(|i| from + i) {
+        from = i + name.len();
+        let before = lower[..i].chars().next_back();
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let rest = tag[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+            _ => rest
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or(""),
+        };
+        return Some(value);
+    }
+    None
 }
 
 const BLOCK_TAGS: &[&str] = &[
@@ -46,24 +103,57 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
     let mut cur = String::new();
     let mut cur_heading: Option<u8> = None;
     let mut skip_depth = 0usize;
-    let mut cur_row = false;
     // Open `<td>`/`<th>` cells: block tags inside a cell only separate words, so a
     // `<td><p>Alice</p></td>` row stays one row.
     let mut cell_depth = 0usize;
+    let mut table = RowState::default();
     let bytes = html.as_bytes();
     let mut i = 0usize;
 
-    let flush = |cur: &mut String, heading: Option<u8>, row: &mut bool, blocks: &mut Vec<Block>| {
+    let flush = |cur: &mut String,
+                 heading: Option<u8>,
+                 table: &mut RowState,
+                 blocks: &mut Vec<Block>| {
+        // A cell left open (no `</td>`) ends with its row.
+        table.close_cell(cur);
+        if !table.cells.is_empty() {
+            // Text between cells outside any cell is not part of the row.
+            let cells: Vec<(String, u32, u32)> = std::mem::take(&mut table.cells)
+                .into_iter()
+                .map(|(raw, rs, cs)| (collapse(&decode_entities(&raw)).replace('|', "/"), rs, cs))
+                .collect();
+            let (mut out, fills) = table.grid.row(cells);
+            while out.last().is_some_and(|c| c.is_empty()) {
+                out.pop();
+            }
+            let text = collapse(&out.join(" | "));
+            if out.iter().any(|c| !c.is_empty()) {
+                let fills = fills
+                    .into_iter()
+                    .filter(|(c, _)| (*c as usize) < out.len())
+                    .map(|(col, from)| Fill { line: 0, col, from })
+                    .collect();
+                blocks.push(Block {
+                    heading,
+                    text,
+                    row: true,
+                    fills,
+                    table_start: std::mem::take(&mut table.table_start),
+                });
+            }
+            cur.clear();
+            return;
+        }
         let text = collapse(&decode_entities(cur));
         if !text.is_empty() {
             blocks.push(Block {
                 heading,
                 text,
-                row: *row,
+                row: false,
+                ..Block::default()
             });
         }
         cur.clear();
-        *row = false;
     };
 
     while i < bytes.len() {
@@ -144,24 +234,37 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
                 // A heading inside a table cell only separates words; the row stays one row.
                 cur.push(' ');
             } else if let Some(level) = heading {
-                flush(&mut cur, cur_heading, &mut cur_row, &mut blocks);
+                flush(&mut cur, cur_heading, &mut table, &mut blocks);
                 cur_heading = if closing { None } else { Some(level) };
             } else if matches!(name.as_str(), "tr" | "table") {
                 cell_depth = 0;
-                flush(&mut cur, cur_heading, &mut cur_row, &mut blocks);
+                flush(&mut cur, cur_heading, &mut table, &mut blocks);
+                if name == "table" {
+                    // Spans never reach from one table into the next.
+                    table.grid = SpanGrid::default();
+                    table.table_start = !closing;
+                }
             } else if BLOCK_TAGS.contains(&name.as_str()) {
                 if cell_depth > 0 {
                     cur.push(' ');
                 } else {
-                    flush(&mut cur, cur_heading, &mut cur_row, &mut blocks);
+                    flush(&mut cur, cur_heading, &mut table, &mut blocks);
                 }
             } else if matches!(name.as_str(), "td" | "th") {
                 if closing {
                     cell_depth = cell_depth.saturating_sub(1);
-                    cur.push_str(" | ");
-                    cur_row = true;
+                    if cell_depth == 0 {
+                        table.close_cell(&mut cur);
+                    }
                 } else {
-                    cell_depth += 1;
+                    // A `<td>` opened before the last one closed ends it.
+                    table.close_cell(&mut cur);
+                    cell_depth = 1;
+                    table.open = Some((
+                        cur.len(),
+                        grid::span(tag_attr(tag, "rowspan"), grid::MAX_ROWSPAN),
+                        grid::span(tag_attr(tag, "colspan"), grid::MAX_COLSPAN),
+                    ));
                 }
             } else {
                 // Inline elements do not add text, but keep words apart across tags.
@@ -177,7 +280,7 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
         }
         i = next;
     }
-    flush(&mut cur, cur_heading, &mut cur_row, &mut blocks);
+    flush(&mut cur, cur_heading, &mut table, &mut blocks);
     for b in &mut blocks {
         let t = b.text.trim_end_matches(" |").trim().to_string();
         b.text = t;
@@ -190,37 +293,62 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
 /// run of table rows as a pipe table whose first row is the header. Downstream table
 /// parsing then reads HTML tables the same way it reads Markdown ones.
 pub fn html_to_markdown(html: &str) -> String {
+    html_to_markdown_located(html).text
+}
+
+/// Markdown of an HTML page, with the table cells that repeat a merged cell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocatedMarkdown {
+    pub text: String,
+    /// Cells repeating a `rowspan`/`colspan` cell; `line` is the 0-based line of `text`.
+    pub fills: Vec<Fill>,
+}
+
+/// [`html_to_markdown`] that also says which table cells repeat a merged cell. Each
+/// `<table>` becomes a pipe table of its own, even right after another one.
+pub fn html_to_markdown_located(html: &str) -> LocatedMarkdown {
     let blocks = html_to_blocks(html);
     let mut out = String::with_capacity(html.len() / 2);
+    let mut fills = Vec::new();
+    let mut line = 0u32;
     let mut prev_row = false;
+    let push = |out: &mut String, line: &mut u32, s: &str| {
+        *line += s.matches('\n').count() as u32;
+        out.push_str(s);
+    };
     for b in &blocks {
         if b.row {
-            if prev_row {
-                out.push('\n');
+            let new_table = !prev_row || b.table_start;
+            if !new_table {
+                push(&mut out, &mut line, "\n");
             } else if !out.is_empty() {
-                out.push_str("\n\n");
+                push(&mut out, &mut line, "\n\n");
             }
-            out.push_str("| ");
-            out.push_str(&b.text);
-            out.push_str(" |");
-            if !prev_row {
+            fills.extend(b.fills.iter().map(|f| Fill { line, ..*f }));
+            push(&mut out, &mut line, "| ");
+            push(&mut out, &mut line, &b.text);
+            push(&mut out, &mut line, " |");
+            if new_table {
                 let cols = b.text.matches(" | ").count() + 1;
-                out.push_str("\n|");
-                out.push_str(&"---|".repeat(cols));
+                push(&mut out, &mut line, "\n|");
+                push(&mut out, &mut line, &"---|".repeat(cols));
             }
         } else {
             if !out.is_empty() {
-                out.push_str("\n\n");
+                push(&mut out, &mut line, "\n\n");
             }
             if let Some(l) = b.heading {
-                out.push_str(&"#".repeat(l as usize));
-                out.push(' ');
+                push(&mut out, &mut line, &"#".repeat(l as usize));
+                push(&mut out, &mut line, " ");
             }
-            out.push_str(&b.text);
+            push(&mut out, &mut line, &b.text);
         }
         prev_row = b.row;
     }
-    out
+    if !fills.is_empty() {
+        tracing::debug!(cells = fills.len(), "html merged cells expanded");
+    }
+    LocatedMarkdown { text: out, fills }
 }
 
 /// Offset of the `>` closing the tag that starts at `s[0] == '<'`, or `None` when it
@@ -497,7 +625,7 @@ mod tests {
             Block {
                 heading: Some(2),
                 text: "Intro".into(),
-                row: false
+                ..Block::default()
             }
         );
         assert_eq!(b[1].text, "Hello & welcome");
@@ -529,6 +657,48 @@ mod tests {
         assert_eq!(
             html_to_markdown(html),
             "| name | role |\n|---|---|\n| Alice | Lead |"
+        );
+    }
+
+    #[test]
+    fn rowspan_and_colspan_expand_to_a_grid() {
+        let html = "<table><tr><th rowspan=2>지역</th><th colspan='2'>2023</th><th COLSPAN=\"2\">2024</th></tr>\
+<tr><th>매출</th><th>이익</th><th>매출</th><th>이익</th></tr>\
+<tr><td>서울</td><td>100</td><td>10</td><td>120</td><td>12</td></tr></table>";
+        let md = html_to_markdown_located(html);
+        assert_eq!(
+            md.text,
+            "| 지역 | 2023 | 2023 | 2024 | 2024 |\n|---|---|---|---|---|\n| 지역 | 매출 | 이익 | 매출 | 이익 |\n| 서울 | 100 | 10 | 120 | 12 |"
+        );
+        use crate::FillFrom::{self, *};
+        let f: Vec<(u32, u32, FillFrom)> =
+            md.fills.iter().map(|f| (f.line, f.col, f.from)).collect();
+        assert_eq!(f, [(0, 2, Left), (0, 4, Left), (2, 0, Above)]);
+
+        let html = "<table><tr><th>부서</th><th>이름</th></tr><tr><td rowspan=\"3\">영업부</td><td>김철수</td></tr><tr><td>이영희</td></tr><tr><td>박민수</td></tr><tr><td>개발부</td><td>최지훈</td></tr></table>";
+        let md = html_to_markdown_located(html);
+        assert_eq!(
+            md.text,
+            "| 부서 | 이름 |\n|---|---|\n| 영업부 | 김철수 |\n| 영업부 | 이영희 |\n| 영업부 | 박민수 |\n| 개발부 | 최지훈 |"
+        );
+        let f: Vec<(u32, u32)> = md.fills.iter().map(|f| (f.line, f.col)).collect();
+        assert_eq!(f, [(3, 0), (4, 0)]);
+    }
+
+    #[test]
+    fn tables_next_to_each_other_stay_apart() {
+        let html = "<table><tr><th>지역</th><th>매출</th><th>이익</th></tr><tr><td>서울</td><td>100</td><td>10</td></tr></table>\
+<table><tr><th>부서</th><th>이름</th></tr><tr><td>영업부</td><td>김철수</td></tr></table>";
+        assert_eq!(
+            html_to_markdown(html),
+            "| 지역 | 매출 | 이익 |\n|---|---|---|\n| 서울 | 100 | 10 |\n\n| 부서 | 이름 |\n|---|---|\n| 영업부 | 김철수 |"
+        );
+        // A pipe inside a cell does not open a column.
+        assert_eq!(
+            html_to_markdown(
+                "<table><tr><th>a</th><th>b</th></tr><tr><td>x|y</td><td>z</td></tr></table>"
+            ),
+            "| a | b |\n|---|---|\n| x/y | z |"
         );
     }
 

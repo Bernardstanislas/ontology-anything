@@ -193,7 +193,11 @@ fn parse_logfmt_table(text: &str) -> Option<Table> {
     for r in &mut rows {
         r.resize(headers.len(), None);
     }
-    (!rows.is_empty()).then_some(Table { headers, rows })
+    (!rows.is_empty()).then_some(Table {
+        headers,
+        rows,
+        header_rows: 0,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +687,11 @@ fn parse_single_html_table(text: &str, lower: &str, start: usize, end: usize) ->
     if headers.len() < 2 || rows.is_empty() {
         return None;
     }
-    Some(Table { headers, rows })
+    Some(Table {
+        headers,
+        rows,
+        header_rows: 0,
+    })
 }
 
 fn strip_inner_tags(s: &str) -> String {
@@ -824,7 +832,11 @@ fn build_table_from_kv_rows(
         }
         rows.push(row);
     }
-    Some(Table { headers, rows })
+    Some(Table {
+        headers,
+        rows,
+        header_rows: 0,
+    })
 }
 
 #[cfg(test)]

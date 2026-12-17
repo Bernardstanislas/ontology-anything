@@ -28,10 +28,11 @@ use crate::ir::{
 };
 use crate::ontologybench::lake::RawTable;
 use crate::ontologybench::profile::{self, compact, Datatype, TableProfile};
-use crate::pipeline::grounded_v2::csv::{self as csvp, CsvRows};
+use crate::pipeline::grounded_v2::csv::{self as csvp, CsvRows, TableNotes};
 use crate::pipeline::grounded_v2::structured::{Cell, Table};
+use crate::pipeline::grounded_v2::table_shape;
 use crate::pipeline::grounded_v3::structured_ext;
-use crate::preprocess::{LocatedInput, LocatorMap, Prebuilt};
+use crate::preprocess::{CellCopy, LocatedInput, LocatorMap, Prebuilt};
 use crate::schema::table_rows::{self, LeftOut, LeftOutRows, NumberFormat, RowScan};
 use crate::schema::{EntityTypeDef, OntologySchema, PropertyDef, RelationTypeDef};
 
@@ -52,6 +53,8 @@ const MAX_NAME_CHARS: usize = 120;
 const MAX_RELATION_QUOTE: usize = 300;
 /// Characters between two checkpoints of [`TextIndex`].
 const INDEX_STEP: usize = 512;
+/// Rows looked at to find a table's group columns.
+const GROUP_SAMPLE_ROWS: usize = 1_000;
 
 /// Headers that say "this is the row's name" without naming what the row is.
 const GENERIC_HEADERS: &[&str] = &["id", "key", "value", "item", "entry", "record", "row"];
@@ -83,6 +86,103 @@ struct Source<'a> {
     /// (0 for a whole part), so facts cite the document's own positions.
     char_base: usize,
     line_base: usize,
+    /// Cells the converter filled from a merged cell, by the document's lines.
+    copies: &'a [CellCopy],
+    /// Leading columns whose blank cells take the group value above them.
+    groups: Vec<usize>,
+}
+
+/// Repairs each row of a table as it is read: a cell the converter copied from a merged
+/// cell, and a blank cell of a group column, become the cell they repeat, with its
+/// place, so a fact cites where the value is written. `filled` marks those cells.
+struct RowShaper<'s> {
+    copies: &'s [CellCopy],
+    groups: &'s [usize],
+    line_base: usize,
+    idx: Option<TextIndex<'s>>,
+    prev: Vec<Option<Cell>>,
+    /// The last value written in each group column.
+    last: Vec<Option<Cell>>,
+    filled: Vec<bool>,
+    filled_cells: usize,
+    copied_cells: usize,
+}
+
+impl<'s> RowShaper<'s> {
+    fn new(src: &'s Source<'_>) -> Self {
+        let copies = src.copies;
+        RowShaper {
+            copies,
+            groups: &src.groups,
+            line_base: src.line_base,
+            idx: (!copies.is_empty()).then(|| TextIndex::new(&src.text)),
+            prev: Vec::new(),
+            last: Vec::new(),
+            filled: Vec::new(),
+            filled_cells: 0,
+            copied_cells: 0,
+        }
+    }
+
+    /// True when no row needs a repair.
+    fn idle(&self) -> bool {
+        self.copies.is_empty() && self.groups.is_empty()
+    }
+
+    fn shape(&mut self, row: &mut [Option<Cell>]) {
+        self.filled.clear();
+        self.filled.resize(row.len(), false);
+        if let Some(idx) = &self.idx {
+            let start = row.iter().flatten().map(|c| c.char_start).min();
+            if let Some(start) = start {
+                let line = idx.locate(start).1 + self.line_base;
+                let from = self.copies.partition_point(|c| c.line < line);
+                for copy in self.copies[from..].iter().take_while(|c| c.line == line) {
+                    let c = copy.col;
+                    let origin = if copy.above {
+                        self.prev.get(c).cloned().flatten()
+                    } else {
+                        c.checked_sub(1).and_then(|l| row.get(l).cloned().flatten())
+                    };
+                    if let (Some(o), Some(slot)) = (origin, row.get_mut(c)) {
+                        *slot = Some(o);
+                        self.filled[c] = true;
+                        self.copied_cells += 1;
+                    }
+                }
+            }
+        }
+        for (k, &c) in self.groups.iter().enumerate() {
+            let Some(slot) = row.get_mut(c) else { continue };
+            if self.last.len() <= c {
+                self.last.resize(c + 1, None);
+            }
+            match slot {
+                None => {
+                    if let Some(v) = self.last[c].clone() {
+                        *slot = Some(v);
+                        self.filled[c] = true;
+                        self.filled_cells += 1;
+                    }
+                }
+                Some(v) => {
+                    if !self.filled[c] {
+                        // A new group: the groups under it start again.
+                        for &d in &self.groups[k + 1..] {
+                            if let Some(l) = self.last.get_mut(d) {
+                                *l = None;
+                            }
+                        }
+                    }
+                    self.last[c] = Some(v.clone());
+                }
+            }
+        }
+        if self.idx.is_some() {
+            self.prev.clear();
+            self.prev.extend_from_slice(row);
+        }
+    }
 }
 
 /// One table read from a part: headers, rows and the unit its title states.
@@ -275,7 +375,10 @@ pub fn induce_parts(parts: &mut Vec<LocatedInput>, upload: &str, note: Option<St
                     unit,
                     char_base,
                     line_base,
+                    copies: &p.copies,
+                    groups: Vec::new(),
                 });
+                sources.last_mut().unwrap().find_groups();
             }
         }
         induce(&sources)
@@ -402,27 +505,91 @@ impl Source<'_> {
         }
     }
 
-    /// Streams the rows; `f` returns false to stop. Returns the CSV repair warning.
-    fn each_row(&self, mut f: impl FnMut(&[Option<Cell>]) -> bool) -> Option<String> {
-        match &self.body {
+    /// Streams the rows, merged and group cells repaired ([`RowShaper`]); `f` gets each
+    /// row and which of its cells repeat another one, and returns false to stop. Returns
+    /// the table's repair warning.
+    fn each_row(&self, mut f: impl FnMut(&[Option<Cell>], &[bool]) -> bool) -> Option<String> {
+        let mut shaper = RowShaper::new(self);
+        let mut notes = match &self.body {
             Body::Csv => {
                 let mut rows = CsvRows::open(&self.text)?;
                 let mut row = Vec::with_capacity(rows.headers.len());
                 while rows.next_row(&mut row) {
-                    if !f(&row) {
+                    shaper.shape(&mut row);
+                    if !f(&row, &shaper.filled) {
                         return None;
                     }
                 }
-                rows.notes.warning()
+                rows.notes
             }
             Body::Parsed(t) => {
+                let mut row = Vec::new();
                 for r in &t.rows {
-                    if !f(r) {
-                        break;
+                    let go = if shaper.idle() {
+                        f(r, &[])
+                    } else {
+                        row.clone_from(r);
+                        shaper.shape(&mut row);
+                        f(&row, &shaper.filled)
+                    };
+                    if !go {
+                        return None;
                     }
                 }
-                None
+                TableNotes {
+                    header_rows: t.header_rows,
+                    ..TableNotes::default()
+                }
             }
+        };
+        notes.filled_cells = shaper.filled_cells;
+        if shaper.filled_cells + shaper.copied_cells > 0 || notes.header_rows > 0 {
+            info!(
+                table = %self.name,
+                header_rows = notes.header_rows,
+                group_cells_filled = shaper.filled_cells,
+                merged_cells_cited = shaper.copied_cells,
+                "table shape repaired"
+            );
+        }
+        notes.warning()
+    }
+
+    /// Finds the group columns ([`table_shape::group_columns`]) in the first
+    /// [`GROUP_SAMPLE_ROWS`] rows, whole tables and streamed ones alike.
+    fn find_groups(&mut self) {
+        let width = self.headers.len();
+        let values = |r: &[Option<Cell>]| -> Vec<Option<String>> {
+            r.iter()
+                .map(|c| c.as_ref().map(|c| c.value.clone()))
+                .collect()
+        };
+        let rows: Vec<Vec<Option<String>>> = match &self.body {
+            Body::Csv => {
+                let Some(mut rows) = CsvRows::open(&self.text) else {
+                    return;
+                };
+                let mut row = Vec::new();
+                let mut out = Vec::new();
+                while out.len() < GROUP_SAMPLE_ROWS && rows.next_row(&mut row) {
+                    out.push(values(&row));
+                }
+                out
+            }
+            Body::Parsed(t) => t
+                .rows
+                .iter()
+                .take(GROUP_SAMPLE_ROWS)
+                .map(|r| values(r))
+                .collect(),
+        };
+        let view: Vec<Vec<Option<&str>>> = rows
+            .iter()
+            .map(|r| r.iter().map(Option::as_deref).collect())
+            .collect();
+        self.groups = table_shape::group_columns(&view, width);
+        if !self.groups.is_empty() {
+            debug!(table = %self.name, columns = ?self.groups, "group columns fill down");
         }
     }
 
@@ -668,7 +835,7 @@ fn sample(src: &Source<'_>) -> (RawTable, BTreeMap<usize, LeftOut>) {
     let mut rows = 0usize;
     let mut truncated = false;
     let mut scan = RowScan::default();
-    src.each_row(|row| {
+    src.each_row(|row, _| {
         scan.push(row);
         if rows >= PROFILE_ROWS {
             truncated = true;
@@ -1089,7 +1256,9 @@ fn provenance(evidence: &str, start: usize, end: usize, doc: DocLocator) -> Prov
 }
 
 /// A link's provenance: the source text from the row's name cell to the link cell when
-/// short, else the link cell alone; located at the link cell.
+/// short, else the link cell alone; located at the link cell. A link cell that repeats
+/// a cell of another row (`copied`: a merged or group cell) is quoted alone, where it
+/// is written.
 fn link_provenance(
     src: &Source<'_>,
     idx: &TextIndex<'_>,
@@ -1097,7 +1266,13 @@ fn link_provenance(
     to: &Cell,
     line: usize,
     col: usize,
+    copied: bool,
 ) -> Provenance {
+    if copied {
+        let line = idx.locate(to.char_start).1;
+        let doc = src.doc_at(idx, to.char_start, line, col);
+        return src.prov(idx, to.char_start, to.char_end, doc);
+    }
     let doc = src.doc_at(idx, to.char_start, line, col);
     let (s, e) = (
         from.char_start.min(to.char_start),
@@ -1116,12 +1291,14 @@ fn note_left_out(
     src: &Source<'_>,
     idx: &TextIndex<'_>,
     row: &[Option<Cell>],
+    copied: &[bool],
     why: &LeftOut,
     out: &mut LeftOutRows,
 ) {
     let mut cells = row
         .iter()
         .enumerate()
+        .filter(|(i, _)| !copied.get(*i).copied().unwrap_or(false))
         .filter_map(|(i, c)| Some((i, c.as_ref()?)));
     let Some((col, first)) = cells.next() else {
         return;
@@ -1237,16 +1414,19 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
         let mut row_no = 0usize;
         let mut at = 0usize;
         let mut left = LeftOutRows::default();
-        let repair = src.each_row(|row| {
+        let repair = src.each_row(|row, copied| {
             let k = at;
             at += 1;
             if let Some(why) = plan.left_out.get(&k) {
-                note_left_out(src, &idx, row, why, &mut left);
+                note_left_out(src, &idx, row, copied, why, &mut left);
                 return true;
             }
+            let is_copy = |i: usize| copied.get(i).copied().unwrap_or(false);
+            // The row's own first cell: a copied cell stands where its value is written.
             let Some((first_col, first)) = row
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| !is_copy(*i))
                 .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
                 .min_by_key(|(_, c)| c.char_start)
             else {
@@ -1254,6 +1434,13 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             };
             row_no += 1;
             let line = idx.locate(first.char_start).1;
+            let line_of = |i: usize, c: &Cell| {
+                if is_copy(i) {
+                    idx.locate(c.char_start).1
+                } else {
+                    line
+                }
+            };
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
             let (name, name_cell, name_col) = match plan.name_col {
                 // Names in NFC: one written on macOS (decomposed Hangul) is the same row
@@ -1286,7 +1473,12 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                     properties.insert(key.clone(), v);
                 }
             }
-            let doc = src.doc_at(&idx, name_cell.char_start, line, name_col);
+            let doc = src.doc_at(
+                &idx,
+                name_cell.char_start,
+                line_of(name_col, name_cell),
+                name_col,
+            );
             let row_id = facts.add_entity(Entity {
                 lineage: Default::default(),
                 status: None,
@@ -1316,7 +1508,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 // its first row, and later rows only link to it.
                 let dim_id = stable_entity_id(ty, value);
                 if !facts.has_entity(&dim_id) {
-                    let doc = src.doc_at(&idx, c.char_start, line, *i);
+                    let doc = src.doc_at(&idx, c.char_start, line_of(*i, c), *i);
                     let mut props = BTreeMap::new();
                     props.insert("name".to_string(), Value::String(value.to_string()));
                     facts.add_entity(Entity {
@@ -1331,7 +1523,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                         confidence: Some(1.0),
                     });
                 }
-                let prov = link_provenance(src, &idx, name_cell, c, line, *i);
+                let prov = link_provenance(src, &idx, name_cell, c, line, *i, is_copy(*i));
                 facts.add_relation(rel, &row_id, &dim_id, prov);
             }
             for (n, (i, to, k, rel, _)) in plan.fks.iter().enumerate() {
@@ -1343,7 +1535,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                     let key = (*k, profile::norm_key(&c.value));
                     match key_maps[*to].get(&key) {
                         Some(target) => {
-                            let prov = link_provenance(src, &idx, name_cell, c, line, *i);
+                            let prov =
+                                link_provenance(src, &idx, name_cell, c, line, *i, is_copy(*i));
                             facts.add_relation(rel, &row_id, target, prov);
                         }
                         None => unresolved
@@ -1361,7 +1554,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                     col: *k,
                     key: profile::norm_key(&c.value),
                     fk: n,
-                    prov: link_provenance(src, &idx, name_cell, c, line, *i),
+                    prov: link_provenance(src, &idx, name_cell, c, line, *i, is_copy(*i)),
                 });
             }
             true
@@ -1587,6 +1780,8 @@ mod tests {
             unit,
             char_base: 0,
             line_base: 0,
+            copies: &[],
+            groups: Vec::new(),
         }
     }
 

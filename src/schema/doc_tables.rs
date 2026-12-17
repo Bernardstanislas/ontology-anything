@@ -92,6 +92,7 @@ fn carve(p: &mut LocatedInput, upload: &str) -> Option<Vec<LocatedInput>> {
     let mut tables: Vec<LocatedInput> = Vec::with_capacity(blocks.len());
     for (k, block) in blocks.iter().enumerate() {
         let body = text[bytes[2 * k]..bytes[2 * k + 1]].to_string();
+        let last_line = block.line + body.matches('\n').count();
         let n = block.end - block.start;
         let mut prov = Provenance::empty(Modality::Text);
         prov.chunk_id = Some(0);
@@ -126,6 +127,13 @@ fn carve(p: &mut LocatedInput, upload: &str) -> Option<Vec<LocatedInput>> {
             locator,
         );
         part.file = p.file.clone();
+        // Merged cells keep the document's lines, as the table's own facts do.
+        part.copies = p
+            .copies
+            .iter()
+            .filter(|c| (block.line..=last_line).contains(&c.line))
+            .copied()
+            .collect();
         part.carved = Some(CarvedTable {
             name: table_name(block, p.locator.as_ref()),
             char_base: block.start,
@@ -156,6 +164,7 @@ fn carve(p: &mut LocatedInput, upload: &str) -> Option<Vec<LocatedInput>> {
     first.title = p.title.take();
     first.attachments = std::mem::take(&mut p.attachments);
     first.warnings = std::mem::take(&mut p.warnings);
+    first.notes = std::mem::take(&mut p.notes);
     if prose_chars > 0 {
         let at = p
             .file

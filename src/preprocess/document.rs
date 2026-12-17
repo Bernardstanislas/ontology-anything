@@ -6,7 +6,9 @@ use tracing::{info, warn};
 use crate::config::PreprocessingConfig;
 use crate::error::{EngineError, Result};
 use crate::ir::{DocLocator, Modality};
-use crate::preprocess::{image, text, LocatedInput, LocatorMap, PreprocessedInput};
+use crate::preprocess::{
+    image, merged_note, text, CellCopy, LocatedInput, LocatorMap, PreprocessedInput,
+};
 
 pub(crate) fn to_doc(l: &oa_convert::Locator) -> DocLocator {
     DocLocator {
@@ -35,7 +37,10 @@ pub(crate) struct TextPart {
     sep: &'static str,
     text: String,
     chars: usize,
+    /// Line breaks in `text`, so a pushed segment knows its first line.
+    lines: usize,
     spans: Vec<(usize, usize, DocLocator)>,
+    copies: Vec<CellCopy>,
 }
 
 impl TextPart {
@@ -45,7 +50,9 @@ impl TextPart {
             sep,
             text: String::new(),
             chars: 0,
+            lines: 0,
             spans: Vec::new(),
+            copies: Vec::new(),
         }
     }
 
@@ -58,6 +65,20 @@ impl TextPart {
     }
 
     pub(crate) fn push_with_sep(&mut self, body: &str, loc: DocLocator, sep: &str) {
+        self.push_marked(body, loc, sep, &[]);
+    }
+
+    /// Pushes a segment and the cells of it filled from a merged cell (`line` counted
+    /// from the segment's first line).
+    pub(crate) fn push_marked(
+        &mut self,
+        body: &str,
+        loc: DocLocator,
+        sep: &str,
+        fills: &[oa_convert::Fill],
+    ) {
+        let lead = body.len() - body.trim_start().len();
+        let skipped = body[..lead].matches('\n').count();
         let body = body.trim();
         if body.is_empty() {
             return;
@@ -65,10 +86,20 @@ impl TextPart {
         if !self.text.is_empty() {
             self.text.push_str(sep);
             self.chars += sep.chars().count();
+            self.lines += sep.matches('\n').count();
         }
         let start = self.chars;
+        let first_line = self.lines;
+        self.copies.extend(fills.iter().filter_map(|f| {
+            Some(CellCopy {
+                line: first_line + (f.line as usize).checked_sub(skipped)?,
+                col: f.col as usize,
+                above: f.from == oa_convert::FillFrom::Above,
+            })
+        }));
         self.text.push_str(body);
         self.chars += body.chars().count();
+        self.lines += body.matches('\n').count();
         self.spans.push((start, self.chars, loc));
     }
 
@@ -88,34 +119,44 @@ impl TextPart {
                 c.provenance.set_doc(l.clone());
             }
         }
-        Ok(LocatedInput::new(input, Some(map)))
+        let mut part = LocatedInput::new(input, Some(map));
+        if !self.copies.is_empty() {
+            info!(cells = self.copies.len(), "merged table cells expanded");
+            part.notes.push(merged_note(self.copies.len()));
+            part.copies = self.copies;
+        }
+        Ok(part)
     }
 }
 
+/// One table row segment waiting for the rest of its table: text, place, merged cells.
+type PendingRow = (String, DocLocator, Vec<oa_convert::Fill>);
+
 /// Formats a run of pipe-delimited single-row table segments (`a | b`, as emitted by
-/// DOCX, HWP and HWPX) into a Markdown table while keeping each row's own `DocLocator`.
-fn push_table_run(part: &mut TextPart, run: &mut Vec<(String, DocLocator)>) {
+/// DOCX, HWP and HWPX) into a Markdown table while keeping each row's own `DocLocator`
+/// and the cells it repeats from a merged cell.
+fn push_table_run(part: &mut TextPart, run: &mut Vec<PendingRow>) {
     if run.is_empty() {
         return;
     }
     if run.len() == 1 {
-        let (text, loc) = run.remove(0);
+        let (text, loc, _) = run.remove(0);
         part.push(&text, loc);
         return;
     }
-    let parsed: Vec<(Vec<String>, DocLocator)> = run
+    let parsed: Vec<(Vec<String>, DocLocator, Vec<oa_convert::Fill>)> = run
         .drain(..)
-        .map(|(text, loc)| {
+        .map(|(text, loc, fills)| {
             let cells = text
                 .split(" | ")
                 .map(|c| c.trim().replace('|', "/").replace('\n', " "))
                 .collect();
-            (cells, loc)
+            (cells, loc, fills)
         })
         .collect();
     let width = parsed
         .iter()
-        .map(|(cells, _)| cells.len())
+        .map(|(cells, _, _)| cells.len())
         .max()
         .unwrap_or(1)
         .max(1);
@@ -130,13 +171,14 @@ fn push_table_run(part: &mut TextPart, run: &mut Vec<(String, DocLocator)>) {
         s
     };
     let sep_line = format!("|{}", " --- |".repeat(width));
-    for (idx, (cells, loc)) in parsed.into_iter().enumerate() {
+    let sep = part.sep;
+    for (idx, (cells, loc, fills)) in parsed.into_iter().enumerate() {
         let line = fmt_row(&cells);
         if idx == 0 {
-            part.push(&line, loc.clone());
+            part.push_marked(&line, loc.clone(), sep, &fills);
             part.push_with_sep(&sep_line, loc, "\n");
         } else {
-            part.push_with_sep(&line, loc, "\n");
+            part.push_marked(&line, loc, "\n", &fills);
         }
     }
 }
@@ -156,11 +198,11 @@ pub fn preprocess_document(
     // XLSX / XLS / ODS: one CSV part per sheet, so table parsing sees a real CSV. Others: one text part.
     let mut texts: Vec<(Option<String>, TextPart)> = Vec::new();
     let mut images: Vec<(DocLocator, String, Vec<u8>)> = Vec::new();
-    let mut pending_table: Vec<(String, DocLocator)> = Vec::new();
+    let mut pending_table: Vec<PendingRow> = Vec::new();
     let mut pending_table_idx: Option<usize> = None;
 
     let flush_pending = |texts: &mut [(Option<String>, TextPart)],
-                         pending: &mut Vec<(String, DocLocator)>,
+                         pending: &mut Vec<PendingRow>,
                          idx: &mut Option<usize>| {
         if let Some(i) = idx.take() {
             push_table_run(&mut texts[i].1, pending);
@@ -199,14 +241,16 @@ pub fn preprocess_document(
                     && !text.trim_start().starts_with('|')
                     && text.contains(" | ");
                 if is_single_pipe_row {
-                    if pending_table_idx.is_some_and(|pi| pi != idx) {
+                    // A row that starts a table ends the one above it.
+                    if seg.table_start || pending_table_idx.is_some_and(|pi| pi != idx) {
                         flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
                     }
                     pending_table_idx = Some(idx);
-                    pending_table.push((text, loc));
+                    pending_table.push((text, loc, seg.fills));
                 } else {
                     flush_pending(&mut texts, &mut pending_table, &mut pending_table_idx);
-                    texts[idx].1.push(&text, loc);
+                    let sep = texts[idx].1.sep;
+                    texts[idx].1.push_marked(&text, loc, sep, &seg.fills);
                 }
             }
             oa_convert::Content::Image { mime, data } => {

@@ -353,6 +353,27 @@ pub struct LocatedInput {
     /// Set on a table carved out of a document's text: the text is the table alone, and
     /// this says where it sits in the document and what its title names it.
     pub carved: Option<CarvedTable>,
+    /// Table cells the converter filled from a merged cell, in line order.
+    pub copies: Vec<CellCopy>,
+}
+
+/// A table cell filled from a merged cell (an HTML `rowspan`, an XLSX merged range): the
+/// copy on 0-based `line` of the part's text, in column `col`, repeats the cell above it
+/// (`above`) or to its left, back to the merged cell itself, which facts cite instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellCopy {
+    pub line: usize,
+    pub col: usize,
+    pub above: bool,
+}
+
+/// The `meta.warnings` note that says how many merged cells were expanded.
+#[cfg(feature = "documents")]
+pub(crate) fn merged_note(copies: usize) -> String {
+    format!(
+        "tables: {copies} merged cell{} expanded (each copy cites the merged cell)",
+        if copies == 1 { "" } else { "s" }
+    )
 }
 
 /// Where a table carved out of a document's text sits in that text, so its facts cite
@@ -380,6 +401,7 @@ impl LocatedInput {
             restates_prebuilt: false,
             attachments: Vec::new(),
             carved: None,
+            copies: Vec::new(),
         }
     }
 
@@ -618,14 +640,28 @@ fn plain_parts(
             .ok_or_else(|| EngineError::InvalidMedia("input is not readable text".to_string()))?;
         #[cfg(feature = "documents")]
         if text::is_html(&detected_mime) {
-            let md = oa_convert::html_to_markdown(&decoded);
+            let md = oa_convert::html_to_markdown_located(&decoded);
             tracing::info!(
                 html_bytes = decoded.len(),
-                text_bytes = md.len(),
+                text_bytes = md.text.len(),
+                merged_cells = md.fills.len(),
                 "html converted to text"
             );
-            let input = text::preprocess_text(md.as_bytes(), detected_mime, cfg)?;
-            return Ok(vec![LocatedInput::new(input, None)]);
+            let input = text::preprocess_text(md.text.as_bytes(), detected_mime, cfg)?;
+            let mut part = LocatedInput::new(input, None);
+            if !md.fills.is_empty() {
+                part.notes.push(merged_note(md.fills.len()));
+                part.copies = md
+                    .fills
+                    .iter()
+                    .map(|f| CellCopy {
+                        line: f.line as usize,
+                        col: f.col as usize,
+                        above: f.from == oa_convert::FillFrom::Above,
+                    })
+                    .collect();
+            }
+            return Ok(vec![part]);
         }
         let input = text::preprocess_text(decoded.as_bytes(), detected_mime, cfg)?;
         return Ok(vec![LocatedInput::new(input, None)]);
