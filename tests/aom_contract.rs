@@ -544,6 +544,35 @@ fn auto_ontology_mcp_output_matches_the_tool_schemas() {
         "auto_ontology_mcp",
     ]);
     check_contract(&plugin, "cooccurrence plugin");
+
+    // A table whose parent_id points at its own key: a relation from Category to Category.
+    let tree = dir.path().join("categories.csv");
+    std::fs::write(
+        &tree,
+        "category_id,name,parent_id\n1,Electronics,\n2,Phones,1\n3,Laptops,1\n4,Smartphones,2\n",
+    )
+    .unwrap();
+    let tree = json_of(&[
+        tree.to_str().unwrap(),
+        "--offline",
+        "-f",
+        "auto_ontology_mcp",
+    ]);
+    check_contract(&tree, "categories.csv, self-referencing parent_id");
+    let category = tree["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Category")
+        .expect("a Category concept");
+    assert!(
+        category["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["relation"] == "has_parent" && r["target"] == "Category"),
+        "{category:#}"
+    );
 }
 
 fn norm(s: &str) -> String {
